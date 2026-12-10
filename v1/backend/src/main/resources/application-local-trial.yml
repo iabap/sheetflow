@@ -1,0 +1,20 @@
+# Workstation-only, synthetic data. Never activate behind a reverse proxy.
+server:
+  address: 127.0.0.1
+  port: 18766
+  forward-headers-strategy: none
+  servlet:
+    session:
+      cookie:
+        secure: false
+        name: XZFTRIALSESSION
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:13306/confirmation_local?sslMode=REQUIRED
+    username: xzf_trial
+  flyway:
+    clean-disabled: true
+confirmation:
+  local-trial:
+    password: ${APP_TRIAL_PASSWORD:}
+  data-root: ${APP_DATA_ROOT:./local-trial-data}

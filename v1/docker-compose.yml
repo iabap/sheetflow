@@ -1,0 +1,97 @@
+x-container-logging: &container-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        NODE_IMAGE: "${NODE_IMAGE:-docker.io/library/node:22.22.3-bookworm-slim@sha256:e21fc383b50d5347dc7a9f1cae45b8f4e2f0d39f7ade28e4eef7d2934522b752}"
+        MAVEN_IMAGE: "${MAVEN_IMAGE:-docker.io/library/maven:3.9.16-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584}"
+        JAVA_IMAGE: "${JAVA_IMAGE:-docker.io/library/eclipse-temurin:17.0.20_8-jre-noble@sha256:39d618b8fda3408cfe792db2b666c0e3db8ea4ae263ab4d0c3805933e5355f45}"
+    user: "10001:10001"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      DB_URL: "${DB_URL:-jdbc:mysql://mysql:3306/${DB_NAME:-confirmation}?sslMode=REQUIRED}"
+      DB_USER: "${DB_USER:?Set DB_USER in .env}"
+      DB_PASSWORD: "${DB_PASSWORD:?Set DB_PASSWORD in .env}"
+      APP_DATA_ROOT: /data
+      APP_LOG_DIR: /logs
+      APP_COOKIE_SECURE: "true"
+      APP_OIDC_ISSUER: "${APP_OIDC_ISSUER:?Set APP_OIDC_ISSUER in .env}"
+      APP_OIDC_CLIENT_ID: "${APP_OIDC_CLIENT_ID:?Set APP_OIDC_CLIENT_ID in .env}"
+      APP_OIDC_CLIENT_SECRET: "${APP_OIDC_CLIENT_SECRET:?Set APP_OIDC_CLIENT_SECRET in .env}"
+      APP_OIDC_GROUP_CLAIM: "${APP_OIDC_GROUP_CLAIM:-groups}"
+      SPRING_CONFIG_ADDITIONAL_LOCATION: optional:file:/app/config/application.yml
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./logs
+        target: /logs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config
+        target: /app/config
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'test "$$(curl -fsS -o /dev/null -w "%{http_code}" --max-time 4 http://127.0.0.1:8080/actuator/health)" = 200'
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - default
+      - db
+    logging: *container-logging
+
+  mysql:
+    image: "${MYSQL_IMAGE:-docker.io/library/mysql:8.4.10@sha256:8dbcf531a03aade657e181b9cf2f1d1803ce621a1d55610cb44cb531ab7d7db6}"
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: "${DB_NAME:-confirmation}"
+      MYSQL_USER: "${DB_USER:?Set DB_USER in .env}"
+      MYSQL_PASSWORD: "${DB_PASSWORD:?Set DB_PASSWORD in .env}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}"
+      MYSQL_ROOT_HOST: localhost
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP --host=127.0.0.1 --ssl-mode=REQUIRED --connect-timeout=3 --user="$${MYSQL_USER}" --database="$${MYSQL_DATABASE}" --execute="SELECT 1" >/dev/null'
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - db
+    logging: *container-logging
+
+networks:
+  db:
+    internal: true
+
+volumes:
+  mysql-data:

@@ -1,0 +1,23 @@
+# 构建上下文只接收前端源码与后端 POM、源码树。
+**
+!frontend/
+!frontend/**
+!backend/
+!backend/pom.xml
+!backend/src/
+!backend/src/**
+
+# 丢弃开发机产物、仓库元数据及环境/凭据文件。
+**/node_modules
+**/dist
+**/target
+**/coverage
+**/.git
+**/.env
+**/.env.*
+**/.npmrc
+**/*.log
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx

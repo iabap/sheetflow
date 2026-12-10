@@ -1,0 +1,107 @@
+export const LOGIN_PATH = '/login'
+
+export class ApiError extends Error {
+  constructor(message, status = 0) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function request(path, { method = 'GET', body, accept = 'application/json', csrf } = {}) {
+  const headers = new Headers({ Accept: accept })
+  if (csrf) headers.set(csrf.headerName, csrf.token)
+  let response
+  try {
+    response = await fetch(path, { method, body, headers, credentials: 'same-origin', redirect: 'manual', cache: 'no-store' })
+  } catch {
+    throw new ApiError('无法连接到服务，请稍后重试。')
+  }
+  if (response.type === 'opaqueredirect' || response.status === 401 || (response.status >= 300 && response.status < 400)) {
+    throw new ApiError('尚未登录或会话已过期，请先登录。', 401)
+  }
+  if (response.status === 403) throw new ApiError('当前账号没有执行此操作的权限，或安全令牌已失效。请确认权限，必要时重新登录。', 403)
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    const message = [data?.detail, data?.message, data?.error].find(value => typeof value === 'string' && value.trim())
+    const failure=new ApiError(message || `请求未成功（HTTP ${response.status}）。`, response.status)
+    if(response.status===422 && data?.code==='HEADER_MAPPING_REQUIRED') failure.sample=data.sample
+    throw failure
+  }
+  return response
+}
+
+async function json(response) {
+  if (response.status === 204) return null
+  if (!(response.headers.get('Content-Type') || '').includes('json')) {
+    throw new ApiError('服务返回了非 JSON 响应，请确认前端由 Spring 同源提供。')
+  }
+  try {
+    return await response.json()
+  } catch {
+    throw new ApiError('服务返回的 JSON 无法读取。')
+  }
+}
+
+const get = async path => json(await request(path))
+const postResponse = async (path, body, accept) => {
+  // Fetch a fresh session token for each mutation; never retry a POST automatically.
+  const csrf = await get('/api/csrf')
+  if (typeof csrf?.headerName !== 'string' || !csrf.headerName || typeof csrf?.token !== 'string' || !csrf.token) {
+    throw new ApiError('未取得安全令牌，操作未提交。')
+  }
+  return request(path, { method: 'POST', body, csrf, accept })
+}
+const post = async (path, body) => json(await postResponse(path, body))
+
+const batchPath = id => `/api/batches/${encodeURIComponent(id)}`
+const profilePath = id => `/api/profiles/${encodeURIComponent(id)}`
+
+export function downloadName(disposition, fallback) {
+  const extended = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)
+  let name
+  if (extended) {
+    try { name = decodeURIComponent(extended[1].trim()) } catch { /* use ASCII filename */ }
+  }
+  if (!name) name = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(disposition)?.slice(1).find(Boolean)?.trim()
+  return name?.replace(/[\\/\x00-\x1f\x7f]/g, '_') || fallback
+}
+
+async function download(path, accept, fallback) {
+  const response = await request(path, { accept })
+  return saveFile(response, accept, fallback)
+}
+async function saveFile(response, accept, fallback) {
+  const type = response.headers.get('Content-Type') || ''
+  if (!type.includes(accept) && !type.includes('application/octet-stream')) {
+    throw new ApiError('服务未返回预期的文件。')
+  }
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = downloadName(response.headers.get('Content-Disposition') || '', fallback)
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+export const api = {
+  profiles: () => get('/api/profiles'),
+  standardTemplate: id => download('/api/schemes/template/standard?'+new URLSearchParams({profileId:id}),xlsx,'JXLS标准合成母版.xlsx'),
+  validateTemplate: body => post('/api/schemes/template/validate', body),
+  previewTemplate: async body => saveFile(await postResponse('/api/schemes/template/preview', body, xlsx), xlsx, '合成母版预览.xlsx'),
+  logo: id => profilePath(id) + '/logo',
+  publish: (id, body) => post(profilePath(id) + '/versions', body),
+  access: () => get('/api/access'),
+  versions: id => get(profilePath(id)+'/versions'),
+  addSubject: (code,name) => post('/api/subjects',new URLSearchParams({code,name})),
+  inspect: (profileId,kind,file,settings=false) => {const body=new FormData();body.append('profileId',profileId);body.append('kind',kind);body.append('file',file);return post(settings?'/api/schemes/sample-headers':'/api/batches/inspect',body)},
+  batches: (filters={}) => get('/api/batches'+(Object.keys(filters).length?'?'+new URLSearchParams(filters):'')),
+  export: (id,kind) => download(batchPath(id)+'/exports/'+kind,xlsx,kind==='issues'?'异常明细.xlsx':'内测发函台账.xlsx'),
+  batch: id => get(batchPath(id)),
+  preview: body => post('/api/batches', body),
+  generate: id => post(batchPath(id) + '/generate'),
+  download: id => download(batchPath(id) + '/download', 'application/zip', `内测批次-${id}.zip`),
+  sample: kind => download(`/api/samples/${encodeURIComponent(kind)}`, xlsx, `合成样例-${kind}.xlsx`),
+}

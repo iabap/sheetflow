@@ -1,0 +1,37 @@
+// One disposable workbench; never takes a DB URL, existing schema, password or data directory.
+import {spawn,execFileSync} from 'node:child_process'
+import {once} from 'node:events'
+import {randomBytes} from 'node:crypto'
+import net from 'node:net'
+import path from 'node:path'
+import {tmpdir} from 'node:os'
+import {fileURLToPath} from 'node:url'
+import {access,mkdtemp,open,readFile,writeFile,unlink,rm} from 'node:fs/promises'
+import {createInterface} from 'node:readline/promises'
+const v1=fileURLToPath(new URL('../',import.meta.url)),target=path.join(v1,'backend','target'),jar=path.join(target,'confirmation.jar')
+const mysqld=process.env.XZF_ISOLATED_MYSQLD,java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin',process.platform==='win32'?'java.exe':'java'):'java'
+if(!mysqld||!path.isAbsolute(mysqld))throw Error('请将 XZF_ISOLATED_MYSQLD 指向本机 MySQL 8 的 mysqld 可执行文件。')
+await access(jar);await access(mysqld)
+const dir=await mkdtemp(path.join(tmpdir(),'xzf-isolated-ui-')),data=path.join(dir,'mysql'),init=path.join(dir,'bootstrap.sql'),sleep=ms=>new Promise(r=>setTimeout(r,ms)),secret=()=>randomBytes(24).toString('hex')
+const root=secret(),appPwd=secret(),trial=secret(),base=path.dirname(path.dirname(mysqld)),mysql=path.join(path.dirname(mysqld),process.platform==='win32'?'mysql.exe':'mysql')
+async function port(){let s=net.createServer();s.listen(0,'127.0.0.1');await once(s,'listening');let p=s.address().port;await new Promise(r=>s.close(r));if([13306,18766].includes(p))return port();return p}
+const dbPort=await port();let httpPort=await port();while(httpPort===dbPort)httpPort=await port();const url=`http://127.0.0.1:${httpPort}`
+const myArgs=['--no-defaults','--basedir='+base,'--datadir='+data],clientArgs=['--no-defaults','--protocol=TCP','-h127.0.0.1','-P'+dbPort,'-uroot','--connect-timeout=2','-N','-B'];let db,app,owned=false;const children=new Set();
+async function start(exe,args,env,log){const h=await open(path.join(dir,log),'a');try{const c=spawn(exe,args,{env,cwd:dir,windowsHide:true,stdio:['ignore',h.fd,h.fd]});await once(c,'spawn');children.add(c);c.once('exit',()=>children.delete(c));return c}finally{await h.close()}}
+const waitExit=async(c,ms)=>{if(c.exitCode!=null||c.signalCode)return;let timer;try{await Promise.race([once(c,'exit'),new Promise(r=>{timer=setTimeout(r,ms);timer.unref()})])}finally{clearTimeout(timer)}}
+async function stop(c){if(c&&c.exitCode==null&&!c.signalCode){c.kill();await waitExit(c,5000);if(c.exitCode==null&&!c.signalCode){c.kill('SIGKILL');await waitExit(c,3000)}}}
+function sql(q){return execFileSync(mysql,[...clientArgs,'-e',q],{env:{...process.env,MYSQL_PWD:root},stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:4000,windowsHide:true}).trim()}
+let cleaning;function cleanup(){return cleaning??=(async()=>{await stop(app);if(owned&&db?.exitCode==null)try{sql('SHUTDOWN')}catch{}if(db)await waitExit(db,4000);for(const c of [...children])await stop(c);await unlink(init).catch(()=>{});if(!children.size)await rm(dir,{force:true,recursive:true,maxRetries:4,retryDelay:300})})()}
+process.once('SIGINT',()=>cleanup().finally(()=>process.exit(130)));process.once('SIGTERM',()=>cleanup().finally(()=>process.exit(143)))
+try{
+ const setup=await start(mysqld,[...myArgs,'--initialize-insecure'],process.env,'init.log');await waitExit(setup,90000);if(setup.exitCode!==0)throw Error('临时数据库初始化失败')
+ await writeFile(init,`ALTER USER 'root'@'localhost' IDENTIFIED BY '${root}';\nCREATE DATABASE xzf_ui CHARACTER SET utf8mb4;\nCREATE USER 'ui_app'@'localhost' IDENTIFIED BY '${appPwd}';\nGRANT ALL ON xzf_ui.* TO 'ui_app'@'localhost';\n`,{mode:0o600})
+ db=await start(mysqld,[...myArgs,'--port='+dbPort,'--bind-address=127.0.0.1','--mysqlx=OFF','--skip-log-bin','--innodb-buffer-pool-size=64M','--init-file='+init],process.env,'mysql.log')
+ const uuid=/^server-uuid=([a-f0-9-]+)\s*$/im.exec(await readFile(path.join(data,'auto.cnf'),'utf8'))?.[1];if(!uuid)throw Error('临时数据目录未生成实例标识');
+ let reason='UUID mismatch';for(let i=0;i<80&&db.exitCode==null;i++){try{if(sql('SELECT @@server_uuid')===uuid){owned=true;break}}catch(e){reason=/ERROR \d+/.exec(String(e.stderr))?.[0]||String(e.code||e.status)}await sleep(250)}if(!owned){const logs=await readFile(path.join(dir,'mysql.log'),'utf8');throw Error(`临时数据库未就绪：${reason}, exit=${db.exitCode}, diagnostics=${(logs.match(/MY-\d+/g)||[]).slice(-5).join(',')}`);}await unlink(init)
+ const cleanEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>! /^(SPRING_|SERVER_|APP_|DB_|JAVA_TOOL_OPTIONS$|JDK_JAVA_OPTIONS$|_JAVA_OPTIONS$|LOGGING_|MANAGEMENT_)/i.test(k)))
+ const env={...cleanEnv,SPRING_PROFILES_ACTIVE:'local-trial',SERVER_ADDRESS:'127.0.0.1',SERVER_PORT:String(httpPort),SERVER_SERVLET_SESSION_COOKIE_NAME:'XZFUI'+httpPort,SPRING_DATASOURCE_URL:`jdbc:mysql://127.0.0.1:${dbPort}/xzf_ui?sslMode=REQUIRED`,SPRING_DATASOURCE_USERNAME:'ui_app',SPRING_DATASOURCE_PASSWORD:appPwd,APP_DATA_ROOT:path.join(dir,'artifacts'),APP_LOG_DIR:path.join(dir,'logs'),APP_TRIAL_PASSWORD:trial}
+ app=await start(java,['-jar',jar],env,'app.log');let ready=false;for(let i=0;i<150&&app.exitCode==null;i++){try{let r=await fetch(url+'/actuator/health',{signal:AbortSignal.timeout(1500)});if(r.ok&&(await r.json()).status==='UP'){ready=true;break}}catch{}await sleep(400)}if(!ready)throw Error('临时工作台未就绪，请核对 JDK、数据库版本和端口')
+ if(process.argv.includes('--test')){const {verify}=await import('../frontend/e2e/workbench.mjs');await verify({url,trial,target,dir})}
+ else {console.log(`完整合成试用工作台：${url}/login\n账号：trial\n本次临时密码：${trial}\n本窗口按回车后停止服务并清除本次临时数据。`);const rl=createInterface({input:process.stdin,output:process.stdout});try{await rl.question('')}finally{rl.close()}}
+}finally{await cleanup()}

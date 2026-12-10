@@ -1,0 +1,20 @@
+# 本地运行、私密配置及可重建的产物
+__pycache__/
+*.pyc
+node_modules/
+target/
+dist/
+preview-output/
+.env
+.env.*
+!.env.example
+*.log
+*.key
+*.pfx
+*.p12
+*.db
+*.sqlite*
+.context/
+# 旧便携版实际使用的母版只保留本地；从仓库恢复时需另行放回。
+/app/assets/master.xlsx
+/app/xzf/config/constants.yaml

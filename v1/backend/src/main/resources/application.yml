@@ -1,0 +1,68 @@
+server:
+  port: 8080
+  forward-headers-strategy: framework
+  tomcat:
+    accesslog:
+      enabled: true
+      directory: ${APP_LOG_DIR:/logs}
+      prefix: access
+      suffix: .log
+      max-days: 14
+      # 不写查询串（包括 OIDC 回调参数）、请求头、Cookie 或表单。
+      pattern: '%t %m %U %s %D'
+  error:
+    include-message: never
+    include-stacktrace: never
+  servlet:
+    session:
+      timeout: 20m
+      cookie:
+        secure: ${APP_COOKIE_SECURE:true}
+        http-only: true
+        same-site: lax
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 11MB
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+logging:
+  file:
+    name: ${APP_LOG_DIR:/logs}/application.log
+  logback:
+    rollingpolicy:
+      max-file-size: 10MB
+      max-history: 14
+      total-size-cap: 200MB
+confirmation:
+  data-root: ${APP_DATA_ROOT:/data}
+  group-claim: ${APP_OIDC_GROUP_CLAIM:groups}
+---
+spring:
+  config:
+    activate:
+      on-profile: '!local-trial'
+  security:
+    oauth2:
+      client:
+        registration:
+          company:
+            provider: company
+            client-id: ${APP_OIDC_CLIENT_ID}
+            client-secret: ${APP_OIDC_CLIENT_SECRET}
+            authorization-grant-type: authorization_code
+            scope: [openid, profile]
+        provider:
+          company:
+            issuer-uri: ${APP_OIDC_ISSUER}

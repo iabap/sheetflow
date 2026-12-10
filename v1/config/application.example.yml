@@ -1,0 +1,7 @@
+# 复制为同目录的 application.yml，可追加部署设置。
+# 零改动部署仍由 jar 内置配置负责反向代理、健康检查、日志轮转及所有业务配置。
+server:
+  shutdown: graceful
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
