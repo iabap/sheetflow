@@ -1,7 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,matchDetailHeaders,
+import {formatClarificationReply,normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,matchDetailHeaders,
   layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources} from '../src/flow.js'
+
+test('clarification replies combine options and notes in question order and omit unanswered items',()=>{
+  const questions=[{id:'a',question:'拆分字段'},{id:'b',question:'文件命名'},{id:'c',question:'保留科目'},{id:'d',question:'备注'}]
+  const answers={c:{selected:['应收','预收'],custom:'  排除重分类  '},a:{selected:['SAP代码']},d:{custom:'  按日期升序 '}}
+  assert.equal(formatClarificationReply(questions,answers),'1. 拆分字段：SAP代码\n3. 保留科目：应收、预收、排除重分类\n4. 备注：按日期升序')
+  assert.deepEqual(answers.c.selected,['应收','预收'])
+})
+test('blank or missing clarification answers do not produce a message',()=>{
+  assert.equal(formatClarificationReply([{id:'a'},{id:'b'}],{a:{selected:[],custom:'  '}}),'')
+  assert.equal(formatClarificationReply([],{}),'')
+})
 
 test('agent changes are staged and preserve unrelated sheets and sources',()=>{
   const plan=examples.sales.plan

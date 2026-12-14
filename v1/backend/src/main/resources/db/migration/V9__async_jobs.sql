@@ -1,0 +1,23 @@
+CREATE TABLE flow_job (
+    id CHAR(36) PRIMARY KEY,
+    subject_code VARCHAR(64) NOT NULL,
+    template_id BIGINT NULL,
+    template_name VARCHAR(120) NOT NULL,
+    template_revision INT NOT NULL DEFAULT 0,
+    run_mode VARCHAR(16) NOT NULL,
+    created_by VARCHAR(64) NOT NULL,
+    created_by_name VARCHAR(120) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    phase VARCHAR(64) NOT NULL,
+    progress_done INT NOT NULL DEFAULT 0,
+    progress_total INT NOT NULL DEFAULT 0,
+    progress_message VARCHAR(255) NOT NULL DEFAULT '',
+    run_id CHAR(36) NULL,
+    output_filename VARCHAR(255) NULL,
+    error_message VARCHAR(1000) NULL,
+    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    finished_at TIMESTAMP(6) NULL,
+    INDEX ix_flow_job_creator (created_by, created_at),
+    INDEX ix_flow_job_status (status, created_at)
+);

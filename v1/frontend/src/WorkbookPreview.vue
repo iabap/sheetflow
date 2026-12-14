@@ -8,7 +8,7 @@ const emit = defineEmits(['pick','unauthorized','pending','apply'])
 const markup = ref(props.invalid), index = ref(0), loading = ref(false), error = ref('')
 const pages = shallowRef([]), selected = shallowRef(null)
 const page = computed(() => pages.value[index.value])
-const bound=computed(()=>new Map((props.bindings||[]).filter(b=>b.sheet===page.value?.name).map(b=>[b.cell,b.field])))
+const bound=computed(()=>new Map((props.bindings||[]).filter(b=>b.sheet===page.value?.name).map(b=>[b.cell,b.mode==='serial'?(b.field||'')+'{流水号}':b.field])))
 const width = computed(() => page.value.widths.reduce((sum,n) => sum + Math.max(n,32), 0))
 const fields = computed(() => page.value?.lines.flatMap(row => row.cells).filter(marked) || [])
 const editable=computed(()=>!!props.adapter?.editTemplate)
@@ -84,7 +84,7 @@ watch([()=>props.result, markup, () => props.file, () => props.published, () => 
 <section class="book" aria-label="Excel 在线预览">
   <div class="book-bar">
     <div class="sheets" aria-label="工作表">
-      <button type="button" v-for="(s,i) in pages" :key="s.name" :aria-pressed="i===index" @click="index=i">{{s.name}}</button>
+      <button type="button" v-for="(s,i) in pages" :key="s.name" :data-label="s.name" :aria-pressed="i===index" @click="index=i">{{s.name}}</button>
     </div>
     <div v-if="!result" class="toggle">
       <button type="button" :disabled="invalid || !!changes.size" :aria-pressed="!markup" @click="markup=false">填充样张</button>
@@ -144,7 +144,8 @@ watch([()=>props.result, markup, () => props.file, () => props.published, () => 
 .book-bar{border-bottom:1px solid #e4ebe7;background:#fbfdfc}
 .sheets{min-width:0}
 .sheets button,.toggle button{border:0;min-height:30px;height:auto;padding:4px 12px;overflow-wrap:anywhere;background:transparent;font-size:13px;color:var(--secondary);white-space:normal}
-.sheets button{border-radius:99px;transition:background-color .14s,color .14s}
+.sheets button{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;border-radius:99px;transition:background-color .14s,color .14s}
+.sheets button::after{content:attr(data-label);font-weight:600;height:0;overflow:hidden;visibility:hidden;pointer-events:none;user-select:none}
 .sheets button:hover{background:#edf3ef;color:var(--green)}
 .sheets button[aria-pressed=true]{background:var(--soft);color:var(--green);font-weight:600;box-shadow:inset 0 0 0 1px #b8dcc9}
 .toggle{background:var(--bg-subtle);padding:3px;border-radius:7px;gap:0}

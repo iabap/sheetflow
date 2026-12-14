@@ -1,6 +1,7 @@
 <script setup>
+import SerialPicker from './SerialPicker.vue'
 import {computed,ref} from 'vue'
-const props=defineProps({plan:Object,fields:Object,result:Object,layout:Boolean,busy:Boolean,configure:Boolean})
+const props=defineProps({plan:Object,rules:Array,fields:Object,result:Object,layout:Boolean,busy:Boolean,configure:Boolean})
 const emit=defineEmits(['preview','trial','single'])
 const split=computed(()=>props.plan.split)
 const files=computed(()=>props.result?.files||[])
@@ -31,6 +32,7 @@ function token(event){
     <b>分别生成 Excel，打包下载</b>
     <button class="link" @click="emit('single')">改为单一工作簿</button>
   </header>
+  <SerialPicker :config="split" :rules="rules" split/>
   <div class="setup">
     <label>按哪张表生成<select v-model="split.input" aria-label="拆分主表" @change="changeInput">
       <option v-for="name in available" :key="name">{{name}}</option>
@@ -41,12 +43,12 @@ function token(event){
     <label>文件名规则<input v-model="split.pattern" aria-label="文件名规则" maxlength="160" placeholder="{序号}_{分组}"></label>
     <select aria-label="插入命名字段" value="" @change="token">
       <option value="">＋ 插入字段</option>
-      <option value="{序号}">三位序号</option><option value="{分组}">分组值</option>
+      <option v-if="split.serialRule" value="{流水号}">流水号</option><option value="{序号}">三位序号</option><option value="{分组}">分组值</option>
       <option v-for="f in fields[split.input]" :key="f" :value="'{'+f+'}'">{{f}}</option>
     </select>
     <button class="primary" :disabled="!split.field" @click="emit('trial')">预览文件清单</button>
   </div>
-  <small>例如选择客户编号，两个客户会得到两份 Excel，分别只包含各自的数据。文件名可用组内唯一的值，自动添加 .xlsx，重名加编号。每批最多 200 份。</small>
+  <small>例如选择客户编号，两个客户会得到两份 Excel，分别只包含各自的数据。文件名可用组内唯一的值，自动添加 .xlsx，重名加编号。每批最多 2000 份。</small>
   <div v-if="sources.length" class="pairs">
     <b>其他表的对应字段</b>
     <label v-for="src in sources" :key="src">{{src}}

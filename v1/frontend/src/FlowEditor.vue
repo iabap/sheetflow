@@ -39,9 +39,9 @@ function addCol(){
   </div>
   <template v-if="section==='sources'">
     <label class="source-drop" @dragover.prevent @drop.prevent="emit('files',[...$event.dataTransfer.files])">
-      <input type="file" class="sr-file" multiple accept=".xlsx" :aria-label="'为'+item.name+'选择文件'" @change="emit('files',[...$event.target.files]);$event.target.value=''">
+      <input type="file" class="sr-file" multiple accept=".xlsx,.xls,.csv" :aria-label="'为'+item.name+'选择文件'" @change="emit('files',[...$event.target.files]);$event.target.value=''">
       选择或拖入 Excel 文件
-      <small>同一数据源可追加多份同列名的 .xlsx。单份最多 5 MB，合计最多 15 MB。</small>
+      <small>每份 ≤ 50 MB · 合计 ≤ 100 MB · 支持 .xlsx / .xls / .csv</small>
     </label>
     <div v-for="(file,i) in files" :key="i" class="line">
       <button class="link" :title="'下载 '+file.name" @click="download(file)">{{file.name}} ↓</button>

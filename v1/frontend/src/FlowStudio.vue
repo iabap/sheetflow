@@ -1,22 +1,28 @@
 <script setup>
+import FlowJob from './FlowJob.vue'
+import {useFlowJob} from './flowJobs.js'
+import {sourceProblem} from './flowImport.js'
 import FlowIcon from './FlowIcon.vue'
 import {computed,inject,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
-import {operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename} from './flow.js'
+import {readChat,saveChat,operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename} from './flow.js'
 import FlowLayout from './FlowLayout.vue'
 import FlowEditor from './FlowEditor.vue'
 import FlowStart from './FlowStart.vue'
 import FlowGraph from './FlowGraph.vue'
 import WorkbookPreview from './WorkbookPreview.vue'
+import SerialPicker from './SerialPicker.vue'
 import FlowDelivery from './FlowDelivery.vue'
 const FlowCopilot=defineAsyncComponent(()=>import('./FlowCopilot.vue'))
-const transfer=inject('batchTransfer')
 const handoff=inject('flowHandoff')
-const arIndex=ref(0),ledgerIndex=ref(1)
+const visibility=ref('SHARED'),initialVisibility=ref('SHARED'),rules=ref([])
+const notes=ref(''),initialNotes=ref(''),changeNote=ref('')
+const saveModal=ref(null),beforeSave=ref(null)
 const props=defineProps({grants:Object})
 const emit=defineEmits(['dirty','unauthorized'])
 const {busy,error,run}=useApiActions(emit)
+const {job,exporting,submit,cancel}=useFlowJob(emit,error)
 const codes=ref([]),code=ref(''),saved=ref([]),choice=ref('home'),session=ref(0)
 const home=computed(()=>choice.value==='home')
 const starting=ref(false),seed=ref(''),fileVersion=ref(0),initialPlan=ref(''),changesOnly=ref(false)
@@ -38,7 +44,7 @@ function downloadTemplate(){
 }
 const layout=shallowRef(null),layoutOpen=ref(false),layoutInput=ref(null),layoutChanged=ref(false),requestId=ref(0)
 const snapshot=computed(()=>JSON.stringify(plan.value))
-const dirty=computed(()=>home.value?starting.value:!!base.value&&(layoutChanged.value||snapshot.value!==base.value||title.value!==baseName.value))
+const dirty=computed(()=>home.value?starting.value:!!base.value&&(visibility.value!==initialVisibility.value||notes.value!==initialNotes.value||layoutChanged.value||snapshot.value!==base.value||title.value!==baseName.value))
 const item=computed(()=>plan.value[section.value][index.value])
 const tables=computed(()=>[...plan.value.sources,...plan.value.steps.slice(0,section.value==='steps'?index.value:undefined)].map(t=>t.name))
 const resultFor=(result,key,i)=>key==='outputs'?result?.outputs[i]:result?.stages.find(s=>s.name===plan.value[key][i]?.name)
@@ -48,7 +54,10 @@ const fields=shallowRef({})
 const totalFiles=computed(()=>groups.value.flat().length)
 const awaitingProposal=computed(()=>choice.value==='import'&&assistant.value&&!!requestId.value&&initialPlan.value===snapshot.value)
 const isReady=computed(()=>!awaitingProposal.value&&!!current.value&&!current.value.error&&(!layout.value||!!current.value.workbook))
-const savedTitle=computed(()=>title.value===baseName.value&&revision.value?'v'+revision.value:'新模板')
+const isUpgrade=computed(()=>revision.value>0&&title.value===baseName.value)
+const historical=computed(()=>isUpgrade.value&&saved.value.some(t=>t.name===baseName.value&&t.revision>revision.value))
+const canSave=computed(()=>!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||dirty.value))
+const savedTitle=computed(()=>isUpgrade.value?'v'+revision.value:'新模板')
 watch(dirty,v=>emit('dirty',v))
 watch(snapshot,()=>invalidate(),{flush:'sync'})
 function invalidate(reset=false){
@@ -88,6 +97,8 @@ function upload(file){
 function form(definition=snapshot.value){
   const body=new FormData()
   body.set('code',code.value);body.set('plan',definition)
+  body.set('name',title.value||'未命名模板')
+  if(!dirty.value&&revision.value&&saved.value[choice.value])body.set('templateId',saved.value[choice.value].id)
   if(layout.value)body.set('layout',layout.value.file)
   groups.value.forEach((files,i)=>files.forEach(file=>body.append('source'+i,file)))
   return body
@@ -95,25 +106,47 @@ function form(definition=snapshot.value){
 async function previewProposal(changes){
   const next=applyProposal(plan.value,changes)
   const res=await api.flowTrial(form(JSON.stringify(next)))
-  return {error:res.error,outputs:res.outputs.map(o=>({
+  return {error:res.error,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
     sheet:o.name,rows:o.count,before:current.value?.outputs.find(v=>v.name===o.name)?.count
   })),workbook:res.workbook,filled:!!layout.value&&!!res.workbook,files:res.files?.length}
 }
-const context=computed(()=>({seed:seed.value,version:fileVersion.value,preview:previewProposal,
+const chatKey=computed(()=>'flow-chat:'+code.value+':'+(saved.value[choice.value]?.id||choice.value))
+function forgetChat(){
+  assistant.value=false
+  saveChat(chatKey.value,null)
+  history.replaceState({...history.state,flowChat:null},'')
+}
+watch([assistant,chatKey],()=>{
+  // Keep only a navigation pointer and import schema. Files, trials and proposals are never persisted.
+  const flowChat=assistant.value&&!home.value?{code:code.value,id:saved.value[choice.value]?.id,choice:choice.value,
+    user:props.grants.user.username,sources:choice.value==='import'?clone(plan.value.sources):undefined}:null
+  history.replaceState({...history.state,flowChat},'')
+})
+const context=computed(()=>({chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,preview:previewProposal,
   imported:!plan.value.steps.length&&!!initialPlan.value&&initialPlan.value===snapshot.value&&!revision.value}))
+function exportResult(){
+  run('export',()=>submit(api.flowJobCreate(form())))
+}
+watch(job,async result=>{
+  if(result?.status==='COMPLETED'&&(plan.value.split||plan.value).serialRule){
+    notice.value='已导出并分配流水号。再次导出会使用新号码，原文件可从运行记录下载。'
+    try{rules.value=await api.serials()}catch(e){error.value=e.message}
+  }
+})
 function exportData(){
   run('export',()=>{
-    const body=form(JSON.stringify({...plan.value,bindings:[]}))
-    body.delete('layout')
-    return api.flowExport(body)
+    const body=form(JSON.stringify({...plan.value,bindings:[],serialRule:null}))
+    body.delete('layout');body.delete('templateId')
+    return submit(api.flowJobCreate(body))
   })
 }
 function startSplit(){
   const input=(layout.value?plan.value.bindings?.[0]?.input:null)||plan.value.outputs[0]?.input||plan.value.sources[0]?.name
-  plan.value.split={input,field:'',keys:{},pattern:'{序号}_{分组}'}
+  plan.value.split={input,field:'',keys:{},pattern:(plan.value.serialRule?'{流水号}_':'')+'{序号}_{分组}',serialRule:plan.value.serialRule}
 }
 function single(){
   deliveryOpen.value=false
+  plan.value.serialRule=plan.value.split.serialRule
   delete plan.value.split
   trial()
 }
@@ -132,6 +165,7 @@ async function evaluate(i=0){
 }
 function trial(){return run('trial',evaluate)}
 async function load(value){
+  if(!exporting.value)job.value=null
   deliveryOpen.value=false;view.value='edit'
   if(value==='home'){
     choice.value='home';starting.value=false;assistant.value=false;layout.value=null
@@ -148,7 +182,9 @@ async function load(value){
   }
   layout.value=original;layoutChanged.value=false;requestId.value=0
   seed.value='';initialPlan.value='';assistant.value=false
-  arIndex.value=0;ledgerIndex.value=1;choice.value=value
+  visibility.value=initialVisibility.value=record?.visibility||'SHARED'
+  notes.value=initialNotes.value=record?.description||''
+  choice.value=value
   title.value=baseName.value=demo?.title||record?.name||'未命名模板'
   revision.value=record?.revision||0
   plan.value=next;groups.value=files;undo.value=null;session.value++
@@ -165,8 +201,9 @@ async function open(codeValue){
 }
 function begin({plan:next,groups:files,goal,ai,layout:original,reference,sampleTitle}){
   run('import',async()=>{
+    saveChat('flow-chat:'+code.value+':import',null)
     choice.value='import';title.value=baseName.value=sampleTitle||(next.sources.length===1?next.sources[0].name:'合成工作簿')
-    revision.value=0;arIndex.value=0;ledgerIndex.value=1
+    revision.value=0;visibility.value=initialVisibility.value='SHARED';notes.value=initialNotes.value=''
     plan.value=next;groups.value=files;layout.value=original
     if(original&&!reference)plan.value.bindings=[]
     layoutChanged.value=false;session.value++;undo.value=null;requestId.value=0
@@ -185,14 +222,29 @@ function begin({plan:next,groups:files,goal,ai,layout:original,reference,sampleT
   })
 }
 onMounted(()=>run('init',async()=>{
-  codes.value=(await api.profiles()).map(p=>p.subjectCode).filter(c=>props.grants.publishers.includes(c))
-  if(!codes.value.length)throw Error('请先在主体设置中创建可用主体')
+  codes.value=props.grants.publishers
+  rules.value=await api.serials()
+  if(!codes.value.length)throw Error('当前账号没有可用主体')
   const target=handoff.takeStudio()
-  await open(target?.code||codes.value[0])
+  const resume=!target&&history.state?.flowChat
+  const restore=resume&&resume.user===props.grants.user.username&&codes.value.includes(resume.code)
+  await open(target?.code||(restore?resume.code:codes.value[0]))
   if(target?.id){
     const i=saved.value.findIndex(t=>t.id===target.id)
     if(i<0)throw Error('未找到该模板版本')
     await load(String(i))
+  }else if(restore&&readChat('flow-chat:'+code.value+':'+(resume.id||resume.choice))){
+    const value=resume.id?String(saved.value.findIndex(t=>t.id===resume.id)):resume.choice
+    if(value==='-1')return
+    await load(value)
+    if(value==='import'&&resume.sources?.length){
+      plan.value.sources=resume.sources
+      plan.value.outputs=resume.sources.map(s=>output(s.name,s.name))
+      groups.value=resume.sources.map(()=>[])
+      base.value=snapshot.value
+    }
+    if(!totalFiles.value)notice.value='对话已恢复。请重新选择本次试算所需的文件。'
+    assistant.value=true
   }
 }))
 function choose(event,isCode=false){
@@ -202,34 +254,47 @@ function choose(event,isCode=false){
 }
 function switchTo(value,isCode=false){
   if(dirty.value&&!confirm('切换会放弃当前草稿，继续吗？'))return
+  forgetChat()
   run('open',()=>isCode?open(value):load(value))
 }
+function openSave(){
+  beforeSave.value={title:title.value,notes:notes.value,visibility:visibility.value}
+  error.value=''
+  saveModal.value.showModal()
+}
+function cancelSave(){
+  if(busy.value)return
+  title.value=beforeSave.value.title
+  notes.value=beforeSave.value.notes
+  visibility.value=beforeSave.value.visibility
+  changeNote.value=''
+  error.value=''
+  saveModal.value.close()
+  beforeSave.value=null
+}
 function save(){
+  if(!canSave.value||!title.value.trim()||(isUpgrade.value&&!changeNote.value.trim()))return
   return run('save',async()=>{
     const body=form()
-    body.set('name',title.value);body.set('base',title.value===baseName.value?revision.value:0)
+    body.set('name',title.value);body.set('base',isUpgrade.value?revision.value:0)
+    body.set('changeNote',changeNote.value.trim())
+    body.set('visibility',visibility.value);body.set('description',notes.value)
     const v=await api.flowSave(body)
+    initialVisibility.value=visibility.value
+    initialNotes.value=notes.value=notes.value.trim()||(isUpgrade.value?initialNotes.value:'')
+    changeNote.value=''
+    saveModal.value.close()
+    beforeSave.value=null
+    const previousKey=chatKey.value
     revision.value=v.revision;base.value=snapshot.value;baseName.value=title.value
     layoutChanged.value=false
     saved.value=await api.flows(code.value)
     choice.value=String(saved.value.findIndex(t=>t.name===title.value&&t.revision===v.revision))
-    notice.value=''
-  })
-}
-function toBatch(){
-  return run('transfer',async()=>{
-    const packet={code:code.value,remark:title.value+' · '+savedTitle.value}
-    for(const [kind,i] of [['ar',arIndex.value],['ledger',ledgerIndex.value]]){
-      const out=plan.value.outputs[i]
-      if(!out)throw Error('请分别选择两张输出表')
-      const body=form()
-      body.delete('layout')
-      body.set('plan',JSON.stringify({...plan.value,bindings:[],outputs:[out]}))
-      packet[kind]=await api.flowFile(body,out.sheet)
-      if(packet[kind].size>5242880||current.value.outputs[i].count>10000)
-        throw Error('批次文件超过 5 MB 或 10000 行，请先拆分')
+    if(previousKey!==chatKey.value){
+      saveChat(chatKey.value,readChat(previousKey))
+      saveChat(previousKey,null)
     }
-    transfer.send(packet)
+    notice.value=''
   })
 }
 function unique(prefix){
@@ -279,10 +344,8 @@ function changeOp(op){
 }
 function append(files,i=index.value){
   if(files.length===0)return
-  if(totalFiles.value+files.length>32||[...groups.value.flat(),...files].reduce((n,f)=>n+f.size,0)>15*1024*1024){
-    error.value='一次最多 32 份文件，合计不超过 15 MB，请分批处理';return
-  }
-  if(files.some(f=>!f.size||f.size>5242880||!/[.]xlsx$/i.test(f.name))){error.value='请选择每份不超过 5 MB 的非空 .xlsx 文件';return}
+  error.value=sourceProblem([...groups.value.flat(),...files])
+  if(error.value)return
   invalidate(true);undo.value=null
   groups.value[i].push(...files)
   if(groups.value.every(a=>a.length))trial()
@@ -295,6 +358,7 @@ function apply(proposal){
   if(busy.value)return
   undo.value={snapshot:snapshot.value,groups:groups.value.map(a=>a.slice())}
   plan.value=applyProposal(plan.value,proposal)
+  if(!plan.value.instructions?.trim()&&proposal.instructions)plan.value.instructions=proposal.instructions
   while(groups.value.length<plan.value.sources.length)groups.value.push([])
   const key=proposal.outputs?.length?'outputs':proposal.steps.length?'steps':'sources'
   const last=proposal[key]?.at(-1)
@@ -346,24 +410,54 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         <FlowIcon name="sparkle"/>模板助手
       </button>
       <button :disabled="!!busy||!code" @click="trial"><FlowIcon name="trial"/>{{busy==='trial'?'试算中…':'运行试算'}}</button>
-      <button :disabled="!!busy||!isReady||!title.trim()" @click="save"><FlowIcon name="save"/>保存模板</button>
+      <button :disabled="!canSave" @click="openSave"><FlowIcon name="save"/>{{isUpgrade?'升版保存':'保存模板'}}</button>
       <button :disabled="!!busy" :aria-pressed="deliveryOpen" @click="deliveryOpen=!deliveryOpen"><FlowIcon name="settings"/>导出设置</button>
-      <button class="primary" :disabled="!!busy||!isReady" @click="run('export',()=>api.flowExport(form()))"><FlowIcon name="download"/>{{busy==='export'?'正在生成…':plan.split?'导出 ZIP':'导出 Excel'}}</button>
+      <button class="primary" :disabled="!!busy||exporting||!isReady" @click="exportResult"><FlowIcon name="download"/>{{plan.split?'导出 ZIP':'导出 Excel'}}</button>
     </div>
   </header>
+  <FlowJob v-if="job" :job="job" @cancel="cancel" @dismiss="job=null"/>
+  <dialog ref="saveModal" class="save-modal" aria-labelledby="save-title" @cancel.prevent="cancelSave">
+    <form v-if="beforeSave" @submit.prevent="save">
+      <h2 id="save-title">{{isUpgrade?'升版发布 · v'+revision+' → v'+(revision+1):revision?'另存为新模板 · v1':'保存为新模板 · v1'}}</h2>
+      <p v-if="isUpgrade" class="preserve">原版本 v{{revision}} 将完整保留，历史运行记录不受影响。</p>
+      <label>模板名称<input v-model.trim="title" maxlength="80" required :disabled="!!busy"></label>
+      <label>可见范围
+        <select aria-label="模板可见范围" v-model="visibility" :disabled="!!busy">
+          <option value="SHARED">团队共享</option><option value="PRIVATE">仅自己可见</option>
+        </select>
+      </label>
+      <label>模板简介
+        <input v-model="notes" maxlength="200" :disabled="!!busy" placeholder="例如：导入底稿与 FBL5N 明细自动核对并批量生成询证函">
+        <small>显示在模板市场卡片上{{isUpgrade?'，留空会沿用上一版简介':''}}</small>
+      </label>
+      <label>{{isUpgrade?'版本变更说明（必填）':'版本变更说明'}}
+        <textarea v-model="changeNote" :required="isUpgrade" maxlength="500" rows="4" :disabled="!!busy"
+          :placeholder="isUpgrade?'请说明本次调整的规则、字段或版式':'例如：初始版本，完成基础加工与模板标注'"></textarea>
+      </label>
+      <p v-if="error" role="alert" class="problem">{{error}}</p>
+      <footer>
+        <button type="button" :disabled="!!busy" @click="cancelSave">取消</button>
+        <button class="primary" :disabled="!canSave||!title.trim()||(isUpgrade&&!changeNote.trim())">
+          {{isUpgrade?'确认升版至 v'+(revision+1):'确认发布 v1'}}
+        </button>
+      </footer>
+    </form>
+  </dialog>
   <div v-if="!home&&notice" class="notice" role="status">{{notice}}</div>
   <div v-if="!home&&revision&&saved[choice]&&!dirty" class="notice" role="status">
-    已保存 v{{revision}}，可前往「使用模板」日常执行。
+    <span v-if="historical">当前为历史版本 v{{revision}}。可修改名称另存，或前往「使用模板」对比并回滚。</span>
+    <span v-else>已保存 v{{revision}}，可前往「使用模板」日常执行。</span>
     <button class="link" :disabled="!!busy" @click="handoff.toRunner({code,id:saved[choice].id})">去使用模板</button>
   </div>
   <div v-if="awaitingProposal" class="notice" role="status">当前显示导入的资料。请在助手中核对建议，应用后将自动打开最终预览。收起助手可继续手动配置。</div>
   <p v-if="error||current?.error" role="alert" class="problem">{{error||current.error}}</p>
   <div class="single-drawer" v-if="!home&&deliveryOpen&&!plan.split" :inert="!!busy">
+    <SerialPicker :config="plan" :rules="rules"/>
     <b>默认将所有工作表放在一个 Excel 文件中</b>
     <button @click="startSplit">每个客户或部门单独生成一份</button>
     <span>例如 2 位客户分别收到自己的 1 份文件，下载时合并为 ZIP。</span>
   </div>
-  <FlowDelivery v-if="!home&&plan.split" :configure="deliveryOpen" :plan="plan" :fields="fields" :layout="!!layout" :result="current" :busy="!!busy"
+  <FlowDelivery :rules="rules" v-if="!home&&plan.split" :configure="deliveryOpen" :plan="plan" :fields="fields" :layout="!!layout" :result="current" :busy="!!busy"
     @preview="previewFile" @trial="trial" @single="single"/>
   <FlowStart v-if="home&&code" :key="session" :code="code" :saved="saved" :busy="busy" @dirty="starting=$event"
     @open="switchTo" @begin="begin" @unauthorized="emit('unauthorized',$event)"/>
@@ -393,7 +487,7 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         <div class="format" :class="{active:layoutOpen&&!!layout}">
           <small>{{layout?'按 Excel 模板填充 · '+plan.bindings.length+' 处标注':plan.outputs.length+' 张输出表'}} · <span>{{plan.split?'批量打包':'单一工作簿'}}</span></small>
           <button @click="layout?openLayout():layoutInput.click()">{{layout?'查看 Excel 模板':'上传 Excel 模板'}}</button>
-          <button v-if="layout&&!plan.split" class="link" :disabled="!current||!!current.error" @click="exportData">单独导出数据表</button>
+          <button v-if="layout&&!plan.split" class="link" :disabled="exporting||!current||!!current.error" @click="exportData">单独导出数据表</button>
         </div>
       </section>
     </aside>
@@ -432,7 +526,7 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         <b>为已保存的模板补充数据</b>
         <div v-for="(src,i) in plan.sources" :key="i">
           <span>{{src.name}} · {{src.sheet||'第一张表'}} · 第 {{src.header}} 行</span>
-          <label v-if="!groups[i].length"><input class="sr-file" type="file" accept=".xlsx" multiple :aria-label="'补充 '+src.name"
+          <label v-if="!groups[i].length"><input class="sr-file" type="file" accept=".xlsx,.xls,.csv" multiple :aria-label="'补充 '+src.name"
             @change="append([...$event.target.files],i);$event.target.value=''">选择文件</label>
           <small v-else>已选 {{groups[i].length}} 份</small>
         </div>
@@ -449,15 +543,6 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
       </div>
       <FlowEditor :key="session+'-'+section+index" :section="section" :item="item" :fields="fields" :files="groups[index]||[]" :tables="tables"
         @rename="changeName" @op="changeOp" @files="append" @remove-file="removeFile"/>
-      <details v-if="!plan.split&&section==='outputs'&&plan.outputs.length>=2&&grants.operators.includes(code)" class="handoff" :open="choice==='confirmation'">
-        <summary>{{choice==='confirmation'?'将两张结果表用于询证函批次':'更多用途'}}</summary>
-        <div class="actions">
-          <label>底稿 <select aria-label="批次底稿" v-model="arIndex"><option v-for="(o,i) in plan.outputs" :key="i" :value="i">{{o.sheet}}</option></select></label>
-          <label>明细 <select aria-label="批次明细" v-model="ledgerIndex"><option v-for="(o,i) in plan.outputs" :key="i" :value="i">{{o.sheet}}</option></select></label>
-          <button :disabled="!isReady||arIndex===ledgerIndex" @click="toBatch">转入询证函批次</button>
-        </div>
-        <small>使用本主体已发布的询证函设置。转入后核对表头、选择截止日，再执行预检。</small>
-      </details>
       <section class="result">
         <div class="edit-top">
           <h2>试算结果</h2>
@@ -501,3 +586,15 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
 </section>
 </template>
 <style src="./flow.css"></style>
+<style scoped>
+.save-modal{width:min(calc(100% - 24px),510px);max-height:92dvh;padding:24px;border:var(--edge);border-radius:14px;color:inherit;box-shadow:0 16px 52px #10201925}
+.save-modal::backdrop{background:#10201952}
+.save-modal h2{font-size:18px}
+.save-modal form,.save-modal label{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+.save-modal label{gap:6px;font-weight:550}
+.save-modal label :is(input,textarea,select,small){font-weight:400}
+.save-modal textarea{font:inherit;font-weight:400;resize:vertical;padding:10px;border:1px solid var(--border-input);border-radius:6px}
+.save-modal footer{display:flex;justify-content:flex-end;gap:8px;padding-top:16px;border-top:var(--edge)}
+.preserve{background:var(--soft);color:var(--green);padding:10px 12px;border-radius:7px}
+@media(prefers-reduced-motion:no-preference){.save-modal[open]{animation:appear .16s ease-out}}
+</style>

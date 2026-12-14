@@ -41,6 +41,10 @@ try{
  let reason='UUID mismatch';for(let i=0;i<80&&db.exitCode==null;i++){try{if(sql('SELECT @@server_uuid')===uuid){owned=true;break}}catch(e){reason=/ERROR \d+/.exec(String(e.stderr))?.[0]||String(e.code||e.status)}await sleep(250)}if(!owned){const logs=await readFile(path.join(dir,'mysql.log'),'utf8');throw Error(`本地数据库未就绪：${reason}, exit=${db.exitCode}, diagnostics=${(logs.match(/MY-\d+/g)||[]).slice(-5).join(',')}`);}if(!initialized)await unlink(init)
  const cleanEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>! /^(SPRING_|SERVER_|APP_|DB_|JAVA_TOOL_OPTIONS$|JDK_JAVA_OPTIONS$|_JAVA_OPTIONS$|LOGGING_|MANAGEMENT_)/i.test(k)))
  const env={...cleanEnv,SPRING_PROFILES_ACTIVE:'local-trial',SERVER_ADDRESS:'127.0.0.1',SERVER_PORT:String(httpPort),SERVER_SERVLET_SESSION_COOKIE_NAME:'XZFUI'+httpPort,SPRING_DATASOURCE_URL:`jdbc:mysql://127.0.0.1:${dbPort}/xzf_ui?sslMode=REQUIRED`,SPRING_DATASOURCE_USERNAME:'ui_app',SPRING_DATASOURCE_PASSWORD:appPwd,APP_DATA_ROOT:path.join(dir,'artifacts'),APP_LOG_DIR:path.join(dir,'logs'),APP_TRIAL_PASSWORD:trial}
+ if(testing)env.APP_MODEL_ALLOW_PRIVATE_NETWORK=process.argv.includes('--phase3')?'false':'true'
+ else for(const name of ['APP_SECRET_KEY','APP_MODEL_ALLOW_PRIVATE_NETWORK','APP_RETENTION_DAYS']){
+   if(process.env[name])env[name]=process.env[name]
+ }
  // Reuse a running local Ollama. Only stop the process we launched ourselves.
  if(!testing && process.env.XZF_START_OLLAMA!=='0'){
    const present=await fetch('http://127.0.0.1:11434/api/tags',{signal:AbortSignal.timeout(1200)}).then(r=>r.ok).catch(()=>false)
@@ -52,6 +56,16 @@ try{
  }
  if(releaseWeb)await releaseWeb()
  app=await start(java,['-jar',jar],env,'app.log');let ready=false;for(let i=0;i<150&&app.exitCode==null;i++){try{let r=await fetch(url+'/actuator/health',{signal:AbortSignal.timeout(1500)});if(r.ok&&(await r.json()).status==='UP'){ready=true;break}}catch{}await sleep(400)}if(!ready)throw Error('工作台未就绪，请核对 JDK、数据库版本和端口')
- if(testing){const {verify}=await import('../frontend/e2e/workbench.mjs');await verify({url,trial,target,dir})}
+ if(testing&&process.argv.includes('--phase3')){
+   const {verifyPhase3}=await import('../frontend/e2e/phase3.mjs')
+   await verifyPhase3({url,trial,target,ageRun:()=>sql("UPDATE xzf_ui.flow_run SET created_at=NOW() - INTERVAL 120 DAY ORDER BY created_at LIMIT 1")})
+ }
+ else if(testing&&process.argv.includes('--phase2')){
+   process.env.XZF_TEST_URL=url
+   process.env.XZF_TRIAL_PASSWORD=trial
+   process.chdir(path.join(v1,'frontend'))
+   await import('../frontend/e2e/phase2.mjs')
+ }
+ else if(testing){const {verify}=await import('../frontend/e2e/workbench.mjs');await verify({url,trial,target,dir})}
  else {console.log(`本地工作台：${url}/login\n账号：trial\n密码文件：${passwordFile}\n按回车停止服务。已发布的模板和批次会保留。`);const rl=createInterface({input:process.stdin,output:process.stdout});try{await rl.question('')}finally{rl.close()}}
 }finally{await cleanup()}

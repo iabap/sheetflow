@@ -27,8 +27,8 @@ spring:
     password: ${DB_PASSWORD}
   servlet:
     multipart:
-      max-file-size: 5MB
-      max-request-size: 21MB
+      max-file-size: 50MB
+      max-request-size: 120MB
 management:
   endpoints:
     web:
@@ -46,6 +46,10 @@ logging:
       max-history: 14
       total-size-cap: 200MB
 confirmation:
+  secret-key: ${APP_SECRET_KEY:}
+  retention-days: ${APP_RETENTION_DAYS:90}
+  model:
+    allow-private-network: ${APP_MODEL_ALLOW_PRIVATE_NETWORK:false}
   data-root: ${APP_DATA_ROOT:/data}
   group-claim: ${APP_OIDC_GROUP_CLAIM:groups}
 ---

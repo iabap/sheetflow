@@ -1,5 +1,7 @@
 package com.company.confirmation.excel;
 
+import com.company.confirmation.excel.RuntimeOverrides.Overrides;
+
 import java.io.*;
 import java.math.*;
 import java.util.*;
@@ -7,6 +9,8 @@ import java.util.stream.Collectors;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.WorkbookUtil;
 import org.apache.poi.xssf.usermodel.*;
+import org.apache.poi.xssf.streaming.SXSSFWorkbook;
+import org.apache.poi.ss.util.NumberToTextConverter;
 
 /** A closed set of relational operations. Neither a prompt nor a workbook can supply executable expressions. */
 public final class FlowEngine {
@@ -16,8 +20,16 @@ public final class FlowEngine {
                        List<Column> metrics, String field, String fn, String arg, boolean constant, String as,
                        String yes, String no) {}
     public record Output(String sheet, String input, List<Column> columns) {}
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown=true)
     public record Plan(List<Source> sources, List<Step> steps, List<Output> outputs, String instructions,
-                       List<FlowLayout.Binding> bindings, FlowBatch.Split split) {
+                       List<FlowLayout.Binding> bindings, FlowBatch.Split split, String serialRule) {
+        public Plan(List<Source> sources,List<Step> steps,List<Output> outputs,String instructions,List<FlowLayout.Binding> bindings,FlowBatch.Split split){
+            this(sources,steps,outputs,instructions,bindings,split,null);
+        }
+        public String activeRule(){
+            String code=split==null?serialRule:split.serialRule();
+            return code==null||code.isBlank()?null:code;
+        }
         public Plan(List<Source> sources,List<Step> steps,List<Output> outputs,String instructions,List<FlowLayout.Binding> bindings){
             this(sources,steps,outputs,instructions,bindings,null);
         }
@@ -26,7 +38,11 @@ public final class FlowEngine {
     public record Origin(String source, String file, String sheet, int row) {}
     public record Line(List<String> values, List<Origin> origins, int originCount) {}
     public record Sample(String name, List<String> fields, int count, List<Line> rows, List<String> notes) {}
-    public record Preview(List<Sample> stages, List<Sample> outputs, String error, WorkbookView workbook) {}
+    public interface TrialResult {
+        List<Sample> stages();
+        String error();
+    }
+    public record Preview(List<Sample> stages, List<Sample> outputs, String error, WorkbookView workbook) implements TrialResult {}
     private record Data(Map<String,Object> values, List<Origin> origins, int count) {}
     private record Table(List<String> fields, List<Data> rows, List<String> notes) {
         Table(List<String> fields,List<Data> rows){this(fields,rows,List.of());}
@@ -45,7 +61,7 @@ public final class FlowEngine {
     public static final Set<String> COMPARISONS=Set.of("eq","ne","in","notIn","contains","empty","notEmpty","gt","gte","lt","lte");
     public static final Set<String> AGGREGATIONS=Set.of("sum","max","min","count","avg","first");
     private static final MathContext EXCEL_PRECISION=new MathContext(15,RoundingMode.HALF_UP);
-    private static final int MAX_ROWS=30000, MAX_ORIGINS=30;
+    private static final int MAX_ROWS=TabularReader.MAX_ROWS, MAX_ORIGINS=30;
     private static void require(boolean ok,String message) {
         if(!ok) throw new IllegalArgumentException(message);
     }
@@ -57,11 +73,36 @@ public final class FlowEngine {
     private static String display(Object v) {
         return v instanceof BigDecimal d ? d.stripTrailingZeros().toPlainString() : Objects.toString(v,"");
     }
-    private static BigDecimal decimal(Object v,String field) {
-        String s=display(v);
+    private boolean cleanableNumber;
+    boolean hasCleanableNumber(){return cleanableNumber;}
+    static String cleanNumber(String value){
+        return value.replaceAll("[\\p{javaWhitespace}\\p{Zs}]+","")
+                .replaceFirst("^([+-]?)[¥￥$€£]","$1").replaceFirst("元$","");
+    }
+    private BigDecimal decimal(Object v,String field) {
+        String raw=display(v);
+        if(!(v instanceof String))return parseNumber(raw,field);
+        if(overrides.cleanNumbers())return parseNumber(cleanNumber(raw),field);
+        try{return parseNumber(raw,field);}
+        catch(IllegalArgumentException invalid){
+            try{parseNumber(cleanNumber(raw),field);cleanableNumber=true;}
+            catch(IllegalArgumentException ignored){ /* Never replace missing or invalid data. */ }
+            throw invalid;
+        }
+    }
+    private static BigDecimal parseNumber(String s,String field){
         require(s.length()<=48 && s.matches("[-+]?(?:\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.\\d+)?"),
                 "「"+field+"」包含空值或非数字，请先筛选或补齐");
         return new BigDecimal(s.replace(",",""));
+    }
+    // Scan the full input, including rows beyond the 30-row UI sample.
+    Optional<Origin> invalidNumber(String input,String field) {
+        var table=data.get(input);
+        if(table!=null && table.fields.contains(field))for(var row:table.rows){
+            try{decimal(row.values.get(field),field);}
+            catch(IllegalArgumentException invalid){return row.origins.stream().findFirst();}
+        }
+        return Optional.empty();
     }
     private static List<String> distinct(List<String> keys) {
         require(keys!=null && !keys.isEmpty() && keys.size()<=64,"请指定 1–64 个字段");
@@ -82,7 +123,7 @@ public final class FlowEngine {
         if(c.getCellType()==CellType.NUMERIC) {
             if(DateUtil.isCellDateFormatted(c))return c.getLocalDateTimeCellValue().toLocalDate().toString();
             if(Objects.toString(c.getCellStyle().getDataFormatString(),"").matches("0{2,32}"))return format.formatCellValue(c);
-            var number=new BigDecimal(((XSSFCell)c).getRawValue());
+            var number=new BigDecimal(c instanceof XSSFCell xc?xc.getRawValue():NumberToTextConverter.toText(c.getNumericCellValue()));
             require(Math.abs((long)number.scale())<=32 && number.precision()<=32,"数字超出支持范围");
             // Excel displays 15 significant digits. Preserve integral identifiers, including long codes.
             return number.stripTrailingZeros().scale()>0 ? number.round(EXCEL_PRECISION) : number;
@@ -90,29 +131,50 @@ public final class FlowEngine {
         if(c.getCellType()==CellType.BOOLEAN)return String.valueOf(c.getBooleanCellValue());
         throw new IllegalArgumentException(c.getAddress()+" 含公式或错误，请先在 Excel 中粘贴为值");
     }
-    public record SheetHint(String sheet, int header, List<String> fields, boolean hidden, String warning) {}
-
-    private static Map<String,Integer> header(Row row,DataFormatter format,String label) {
-        require(row!=null && row.getLastCellNum()>0,"找不到所选表头行");
-        Map<String,Integer> index=new LinkedHashMap<>();
-        for(var cell:row){
-            String field=display(read(cell,format));
-            if(!field.isEmpty())require(index.put(name(field),cell.getColumnIndex())==null,label+" 存在重复列「"+field+"」");
+    public record PreviewRow(int row, List<String> values) {}
+    public record SheetHint(String sheet, int header, List<String> fields, boolean hidden, String warning,
+                            int rowCount, List<PreviewRow> preview) {
+        public SheetHint(String sheet, int header, List<String> fields, boolean hidden, String warning) {
+            this(sheet,header,fields,hidden,warning,0,List.of());
         }
-        distinct(new ArrayList<>(index.keySet()));
-        return index;
+    }
+
+    private static Object value(Object cell,DataFormatter format){
+        return cell instanceof Cell c?read(c,format):cell;
+    }
+    private static String previewValue(Object cell,DataFormatter format) {
+        try{return display(value(cell,format));}
+        catch(RuntimeException e){return "—";}
+    }
+    private static Map<String,Integer> header(TabularReader.Tab tab,int n,DataFormatter format,String label) {
+        for(var row:tab.rows()){
+            if(row.number()<n)continue;
+            if(row.number()>n)break;
+            Map<String,Integer> index=new LinkedHashMap<>();
+            for(int col=0;col<row.cells().length;col++){
+                String field=display(value(row.get(col),format)).strip();
+                if(!field.isEmpty())require(index.put(name(field),col)==null,label+" 存在重复列「"+field+"」");
+            }
+            distinct(new ArrayList<>(index.keySet()));
+            return index;
+        }
+        throw new IllegalArgumentException("找不到所选表头行");
     }
     // Prefer the first populated row. Skip a single title above a wider row of labels.
-    private static int detectHeader(Sheet sheet){
+    private static int detectHeader(TabularReader.Tab tab){
         int first=0;
-        for(Row row:sheet){
-            int n=row.getRowNum()+1;
+        for(var row:tab.rows()){
+            int n=row.number();
             if(n>100 || first>0&&n>first+5)break;
             int filled=0,strings=0;
-            for(Cell cell:row){
-                if(cell.getCellType()==CellType.BLANK)continue;
-                if(cell.getCellType()==CellType.STRING){
-                    if(cell.getStringCellValue().isBlank())continue;
+            for(Object raw:row.cells()){
+                if(raw==null)continue;
+                if(raw instanceof Cell cell){
+                    if(cell.getCellType()==CellType.BLANK)continue;
+                    if(cell.getCellType()==CellType.STRING)raw=cell.getStringCellValue();
+                }
+                if(raw instanceof String text){
+                    if(text.isBlank())continue;
                     strings++;
                 }
                 filled++;
@@ -126,54 +188,78 @@ public final class FlowEngine {
     public static List<SheetHint> inspect(Upload file, Integer sheetIndex, Integer headerRow) throws IOException {
         var format=new DataFormatter(Locale.CHINA);
         var hints=new ArrayList<SheetHint>();
-        try(var book=ExcelWorkbook.openLayout(new ByteArrayInputStream(file.bytes))){
-            require(sheetIndex==null || sheetIndex>=0&&sheetIndex<book.getNumberOfSheets(),"请选择有效工作表");
+        try(var book=new TabularReader(file,true)){
+            require(sheetIndex==null || sheetIndex>=0&&sheetIndex<book.tabs.size(),"请选择有效工作表");
             require(headerRow==null || headerRow>=1&&headerRow<=100,"表头行须在 1–100 之间");
-            for(int i=0;i<book.getNumberOfSheets();i++){
+            for(int i=0;i<book.tabs.size();i++){
                 if(sheetIndex!=null && sheetIndex!=i)continue;
-                var sheet=book.getSheetAt(i);
-                int n=headerRow==null?detectHeader(sheet):headerRow;
-                boolean hidden=book.isSheetHidden(i)||book.isSheetVeryHidden(i);
-                List<String> fields=List.of();
-                String warning=null;
-                try{fields=List.copyOf(header(sheet.getRow(n-1),format,sheet.getSheetName()).keySet());}
-                catch(IllegalArgumentException e){warning=e.getMessage();}
-                hints.add(new SheetHint(sheet.getSheetName(),n,fields,hidden,warning));
+                var tab=book.tabs.get(i);
+                int n=headerRow==null?detectHeader(tab):headerRow;
+                Map<String,Integer> index;
+                try{index=header(tab,n,format,tab.name());}
+                catch(IllegalArgumentException e){
+                    hints.add(new SheetHint(tab.name(),n,List.of(),tab.hidden(),e.getMessage()));
+                    continue;
+                }
+                int count=0;
+                var preview=new ArrayList<PreviewRow>();
+                for(var row:tab.rows()){
+                    if(row.number()<=n)continue;
+                    var values=index.values().stream().map(col->previewValue(row.get(col),format));
+                    if(preview.size()<10){
+                        var cells=values.toList();
+                        if(cells.stream().allMatch(String::isBlank))continue;
+                        preview.add(new PreviewRow(row.number(),cells));
+                    }else if(values.allMatch(String::isBlank))continue;
+                    require(++count<=MAX_ROWS,"单个数据源最多 "+MAX_ROWS+" 行");
+                }
+                hints.add(new SheetHint(tab.name(),n,List.copyOf(index.keySet()),tab.hidden(),null,count,preview));
             }
         }
         return hints;
     }
+    private long inputBytes;
     private Table source(Source s,List<Upload> files) throws IOException {
         require(files!=null && !files.isEmpty(),"请为「"+s.name+"」选择工作簿");
-        require(s.header>=1 && s.header<=100,"表头行须在 1–100 之间");
+        var rule=overrides.forSource(s.name);
+        int rowNumber=rule.row(s);
+        require(rowNumber>=1 && rowNumber<=100,"表头行须在 1–100 之间");
         List<String> fields=null;
         var rows=new ArrayList<Data>();
         var notes=new ArrayList<String>();
         var format=new DataFormatter(Locale.CHINA);
         var hashes=new HashSet<String>();
         for(var f:files) {
-            require(++fileCount<=32,"每次最多处理 32 份文件");
+            checkCancelled();
+            require(++fileCount<=TabularReader.MAX_FILES,"每次最多处理 64 份文件");
+            require((inputBytes+=f.bytes.length)<=TabularReader.MAX_BATCH_BYTES,"文件合计最多 100 MB");
             require(hashes.add(org.apache.commons.codec.digest.DigestUtils.sha256Hex(f.bytes)),"同一数据源内重复上传了相同文件");
-            try(var book=ExcelWorkbook.openLayout(new ByteArrayInputStream(f.bytes))) {
-                FlowFormula.evaluate(book,true);
-                var sheet=s.sheet==null || s.sheet.isBlank()?book.getSheetAt(0):book.getSheet(s.sheet);
-                require(sheet!=null,f.name+" 找不到工作表「"+s.sheet+"」");
-                var index=header(sheet.getRow(s.header-1),format,f.name);
+            try(var book=new TabularReader(f,false)) {
+                var tab=s.sheet==null||s.sheet.isBlank()?book.tabs.get(0):book.tabs.stream()
+                        .filter(t->t.name().equalsIgnoreCase(s.sheet)).findFirst().orElse(null);
+                require(tab!=null,f.name+" 找不到工作表「"+s.sheet+"」");
+                var index=new LinkedHashMap<String,Integer>();
+                header(tab,rowNumber,format,f.name).forEach((actual,col)->{
+                    String target=rule.aliases().getOrDefault(actual,actual);
+                    require(index.put(target,col)==null,"列名映射后存在重复列「"+target+"」，请检查清洗规则");
+                });
                 if(fields==null)fields=distinct(new ArrayList<>(index.keySet()));
                 require(index.keySet().equals(new HashSet<>(fields)),f.name+" 与同一数据源的首份文件表头不一致");
                 var active=new HashSet<>(index.values());
                 int start=rows.size();
-                for(Row row:sheet) {
-                    if(row.getRowNum()<s.header)continue;
-                    for(var cell:row)if(!active.contains(cell.getColumnIndex())&&!display(read(cell,format)).isBlank())
-                        throw new IllegalArgumentException(f.name+" 的 "+cell.getAddress()+" 对应列缺少表头");
+                for(var row:tab.rows()) {
+                    if(row.number()<=rowNumber)continue;
+                    if(row.number()%256==0)checkCancelled();
+                    for(int col=0;col<row.cells().length;col++)if(!active.contains(col)&&!display(value(row.get(col),format)).isBlank())
+                        throw new IllegalArgumentException(f.name+" 的 "+new org.apache.poi.ss.util.CellAddress(row.number()-1,col)+" 对应列缺少表头");
                     Map<String,Object> values=new LinkedHashMap<>();
-                    for(String field:fields) values.put(field,read(row.getCell(index.get(field)),format));
+                    for(String field:fields)values.put(field,value(row.get(index.get(field)),format));
                     if(values.values().stream().allMatch(v -> display(v).isBlank()))continue;
                     require(rows.size()<MAX_ROWS,"单个数据源最多 "+MAX_ROWS+" 行");
-                    rows.add(new Data(values,List.of(new Origin(s.name,f.name,sheet.getSheetName(),row.getRowNum()+1)),1));
+                    require(cells+(rows.size()+1L)*fields.size()<=TabularReader.MAX_CELLS,"加工数据过多，请拆分工作簿或减少步骤");
+                    rows.add(new Data(values,List.of(new Origin(s.name,f.name,tab.name(),row.number())),1));
                 }
-                notes.add(f.name+" · "+sheet.getSheetName()+" · "+(rows.size()-start)+" 行");
+                notes.add(f.name+" · "+tab.name()+" · "+(rows.size()-start)+" 行");
             }
         }
         return new Table(fields,rows,notes);
@@ -188,7 +274,7 @@ public final class FlowEngine {
         require(!items.isEmpty(),"请填写至少一个比较值，多个值用逗号分隔");
         return items;
     }
-    private static boolean compare(Object a,String fn,Object b,String field) {
+    private boolean compare(Object a,String fn,Object b,String field) {
         return switch(fn) {
             case "eq","ne" -> {
                 boolean equal=a instanceof BigDecimal x && display(b).matches("[-+]?[0-9]+([.][0-9]+)?")
@@ -209,7 +295,7 @@ public final class FlowEngine {
             default -> throw new IllegalArgumentException("请选择有效的比较方式");
         };
     }
-    private static Object calculate(Step s,Object a,Object b) {
+    private Object calculate(Step s,Object a,Object b) {
         if("concat".equals(s.fn)){
             String v=display(a)+display(b);
             require(v.length()<=4096,"拼接结果过长");
@@ -371,7 +457,7 @@ public final class FlowEngine {
             }
             require(matched.add(k)||manyLeft,"左表存在重复匹配，请核对关联方式或先汇总左表");
             long size=(long)out.size()+matches.size();
-            require(size<=MAX_ROWS&&cells+size*fields.size()<=1200000,"关联展开后行数或单元格过多，请增加关联条件或先汇总");
+            require(size<=MAX_ROWS&&cells+size*fields.size()<=TabularReader.MAX_CELLS,"关联展开后行数或单元格过多，请增加关联条件或先汇总");
             for(var other:matches){
                 var values=new LinkedHashMap<>(row.values);
                 extra.forEach((f,dest)->values.put(dest,other.values.get(f)));
@@ -422,6 +508,7 @@ public final class FlowEngine {
         var rows=new ArrayList<Data>();
         try(var formula=new FlowFormula(t.fields,s.arg)){
             for(var line:t.rows){
+                if(rows.size()%256==0)checkCancelled();
                 var values=new LinkedHashMap<>(line.values);
                 values.put(s.as,formula.calculate(line.values,rows.size()+1));
                 rows.add(new Data(values,line.origins,line.count));
@@ -495,10 +582,23 @@ public final class FlowEngine {
     private void put(Map<String,Table> dest,String key,Table table) {
         require(!dest.containsKey(name(key)),"名称重复，请使用不同名称");
         cells+=(long)table.rows.size()*table.fields.size();
-        require(table.rows.size()<=MAX_ROWS && cells<=1200000,"加工数据过多，请拆分工作簿或减少步骤");
+        require(table.rows.size()<=MAX_ROWS && cells<=TabularReader.MAX_CELLS,"加工数据过多，请拆分工作簿或减少步骤");
         dest.put(key,table);
     }
-    public Preview run(Plan plan,List<List<Upload>> files) {
+    private final java.util.function.BooleanSupplier cancelled;
+    private final Overrides overrides;
+    public FlowEngine(){this(Overrides.EMPTY);}
+    public FlowEngine(Overrides overrides){this(()->false,overrides);}
+    public FlowEngine(java.util.function.BooleanSupplier cancelled){this(cancelled,Overrides.EMPTY);}
+    public FlowEngine(java.util.function.BooleanSupplier cancelled,Overrides overrides){
+        this.cancelled=cancelled;
+        this.overrides=Objects.requireNonNull(overrides);
+    }
+    void checkCancelled(){
+        if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+    }
+    public Preview run(Plan plan,List<List<Upload>> files) {return run(plan,files,()->{});}
+    public Preview run(Plan plan,List<List<Upload>> files,Runnable processing) {
         require(data.isEmpty(),"请使用新的试算实例");
         String at="方案";
         String error=null;
@@ -512,7 +612,9 @@ public final class FlowEngine {
                 at=name(src.name);
                 put(data,at,source(src,files.get(i)));
             }
+            processing.run();
             for(var step:plan.steps) {
+                checkCancelled();
                 require(step!=null,"请设置步骤");
                 at=name(step.name);
                 put(data,at,step(step));
@@ -535,7 +637,7 @@ public final class FlowEngine {
         var split=plan.split();
         var inputs=new LinkedHashSet<String>();
         inputs.add(split.input());
-        if(layout)plan.bindings().forEach(b->inputs.add(b.input()));
+        if(layout)plan.bindings().stream().filter(b->!"serial".equals(b.mode())).forEach(b->inputs.add(b.input()));
         else plan.outputs().forEach(o->inputs.add(o.input()));
         var groups=new LinkedHashMap<String,FlowEngine>();
         for(String input:inputs){
@@ -545,13 +647,17 @@ public final class FlowEngine {
             require(t.fields.contains(field),"请为「"+input+"」选择对应的拆分字段");
             var buckets=new LinkedHashMap<String,List<Data>>();
             for(var row:t.rows){
+                checkCancelled();
                 String key=display(row.values.get(field));
-                require(!key.isBlank(),"「"+input+"」的拆分字段「"+field+"」存在空值，请先筛选或补齐");
-                if(main){
-                    groups.computeIfAbsent(key,k->new FlowEngine());
-                    require(groups.size()<=200,"一次最多拆分 200 个文件，请先筛选或分批处理");
+                if(key.isBlank()||!main&&!groups.containsKey(key)){
+                    var origin=row.origins.get(0);
+                    String reason=key.isBlank()?"的拆分字段「"+field+"」存在空值，请先筛选或补齐":"含主表未列出的分组，请核对拆分字段或先筛选";
+                    throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行 · 「"+input+"」"+reason);
                 }
-                require(groups.containsKey(key),"「"+input+"」含主表未列出的分组，请核对拆分字段或先筛选");
+                if(main){
+                    groups.computeIfAbsent(key,k->new FlowEngine(cancelled,overrides));
+                    require(groups.size()<=2_000,"一次最多拆分 2000 个文件，请先筛选或分批处理");
+                }
                 buckets.computeIfAbsent(key,k->new ArrayList<>()).add(row);
             }
             require(!groups.isEmpty(),"拆分主表没有数据");
@@ -577,7 +683,13 @@ public final class FlowEngine {
         require(values.size()==1&&!values.get(0).isBlank(),"文件名字段「"+field+"」在同一组内必须有唯一的非空值");
         return values.get(0);
     }
+    private String serial;
+    public void serial(String value){serial=value;}
     List<Object> values(FlowLayout.Binding binding) {
+        if("serial".equals(binding.mode())){
+            require(serial!=null,"请在导出设置中选择流水号规则");
+            return List.of(Objects.toString(binding.field(),"")+serial);
+        }
         var table=get(binding.input());
         String field=binding.field();
         table.check(field);
@@ -595,51 +707,55 @@ public final class FlowEngine {
         c.setBlank();
         if(v instanceof BigDecimal d && d.stripTrailingZeros().precision()<=15){
             c.setCellValue(d.doubleValue());
-            ((XSSFCell)c).getCTCell().setV(d.toPlainString());
+            if(c instanceof XSSFCell xc)xc.getCTCell().setV(d.toPlainString());
         } else if(v!=null)c.setCellValue(display(v));
     }
 
     public WorkbookView outputView() throws IOException {
-        try(var book=workbook(100)){
+        try(var book=new XSSFWorkbook()){
+            populate(book,100);
             return WorkbookView.read(book,false);
         }
     }
     public byte[] export() throws IOException {
-        try(var book=workbook(MAX_ROWS)){
-            return TemplateEditor.write(book);
-        }
+        var out=new ByteArrayOutputStream();
+        exportTo(out);
+        return out.toByteArray();
     }
-    private XSSFWorkbook workbook(int limit) throws IOException {
-        var book=new XSSFWorkbook();
-        try {
-            var style=book.createCellStyle();
-            var font=book.createFont();font.setBold(true);font.setColor(IndexedColors.WHITE.getIndex());
-            style.setFont(font);style.setFillForegroundColor(IndexedColors.DARK_TEAL.getIndex());
-            style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            for(var e:outputs.entrySet()){
-                var t=e.getValue();
-                var sheet=book.createSheet(e.getKey());
-                var h=sheet.createRow(0);
-                for(int j=0;j<t.fields.size();j++){
-                    Cell c=h.createCell(j);c.setCellValue(t.fields.get(j));c.setCellStyle(style);
-                    sheet.setColumnWidth(j,22*256);
-                }
-                sheet.createFreezePane(0,1);
-                int i=1;
-                for(var row:t.rows){
-                    if(i>limit)break;
-                    var r=sheet.createRow(i++);
-                    int j=0;
-                    for(var f:t.fields){
-                        var c=r.createCell(j++);
-                        writeValue(c,row.values.get(f));
-                    }
+    public void exportTo(OutputStream out)throws IOException{
+        var book=new SXSSFWorkbook(200);
+        try(book){
+            book.setCompressTempFiles(true);
+            populate(book,MAX_ROWS);
+            checkCancelled();
+            book.write(out);
+        }finally{book.dispose();}
+    }
+    private void populate(Workbook book,int limit) {
+        var style=book.createCellStyle();
+        var font=book.createFont();font.setBold(true);font.setColor(IndexedColors.WHITE.getIndex());
+        style.setFont(font);style.setFillForegroundColor(IndexedColors.DARK_TEAL.getIndex());
+        style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+        for(var e:outputs.entrySet()){
+            var t=e.getValue();
+            var sheet=book.createSheet(e.getKey());
+            var h=sheet.createRow(0);
+            for(int j=0;j<t.fields.size();j++){
+                Cell c=h.createCell(j);c.setCellValue(t.fields.get(j));c.setCellStyle(style);
+                sheet.setColumnWidth(j,22*256);
+            }
+            sheet.createFreezePane(0,1);
+            int i=1;
+            for(var row:t.rows){
+                if(i>limit)break;
+                if(i%256==0)checkCancelled();
+                var r=sheet.createRow(i++);
+                int j=0;
+                for(var f:t.fields){
+                    var c=r.createCell(j++);
+                    writeValue(c,row.values.get(f));
                 }
             }
-            return book;
-        } catch (RuntimeException ex) {
-            book.close();
-            throw ex;
         }
     }
 }

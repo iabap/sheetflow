@@ -20,3 +20,52 @@ button,select,input{font:inherit;color:inherit}button:not(.el-button),.control,.
   .shell.wide{width:calc(100% - 16px);margin:8px auto}
   .topbar-inner.wide{width:calc(100% - 20px)}
 }
+
+/* Shared workspace navigation and administration surfaces */
+.topbar{height:54px}
+.topbar .brand{white-space:nowrap;color:#102019}
+.account,.account a,.platform .tools,.platform footer{display:flex;align-items:center;gap:8px}
+.account{min-width:0}
+.account a{min-width:0;background:#f3f7f5;border-radius:18px}
+.account b{max-width:13ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.account small{white-space:nowrap;color:var(--green);font-size:11px}
+.account button{height:30px;background:transparent;border:0;white-space:nowrap;color:#53675c}
+.shell:not(.wide){width:min(calc(100% - 32px),1280px);border:1px solid #dfe6e2;border-radius:12px}
+.platform{--primary:var(--green);--hover:#0a5438;--border-input:#cedbd4;--bg-subtle:#f3f7f5;--secondary:#4b5c55;--muted:#63756a;--ink:#102019;--focus:var(--green);color:var(--ink)}
+.platform :is(input,select){max-width:100%;min-width:0}
+.platform .tools{flex-wrap:wrap}
+.platform .tools button{height:30px;font-size:12px;white-space:nowrap}
+.platform button.danger,.platform [role=alert],.platform .bad{color:#a2452c}
+.platform button.link{border-color:transparent;color:var(--green)}
+.platform button.link:hover{background:var(--soft)}
+.platform .success,.platform [role=status]{color:var(--green)}
+.platform [role=status]{margin-bottom:10px}
+.platform table{border-collapse:collapse;width:100%;font-size:13px}
+.platform th,.platform td{text-align:left;border-bottom:1px solid #e3ebe7;padding:13px 10px;overflow-wrap:anywhere}
+.platform th{color:var(--secondary);background:#f5f8f6;white-space:nowrap;font-weight:550;font-size:12px;padding-block:9px}
+.platform tbody tr:hover{background:#f9fbfa}
+.platform td small{display:block;margin-top:4px}
+.platform time,.platform code{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+.platform time{white-space:nowrap;color:var(--secondary)}
+.platform .tag,.platform code{display:inline-block;font-size:12px;color:var(--secondary);background:#f0f4f2;border-radius:5px;padding:2px 7px;max-width:100%}
+.platform .green,.platform code{color:var(--green);background:var(--soft)}
+.platform dialog{border:1px solid #dfe6e2;color:inherit;border-radius:14px;width:min(calc(100% - 24px),500px);max-height:90dvh;padding:24px;box-shadow:0 16px 52px #10201925;overflow-wrap:anywhere}
+.platform dialog::backdrop{background:#10201952}
+.platform dialog h2{font-size:16px}
+.platform footer{justify-content:flex-end;margin-top:10px}
+@media(prefers-reduced-motion:no-preference){
+  .platform dialog[open]{animation:appear .16s ease-out}
+  .platform button{transition:background-color .15s,border-color .15s}
+  @keyframes appear{from{opacity:0;transform:translateY(6px)}}
+}
+@media(max-width:810px){
+  .topbar{height:auto}
+  .topbar-inner{height:auto;flex-wrap:wrap;gap:5px;padding-block:7px}
+  .topbar nav{order:3;width:100%;justify-content:space-between}
+  .account{max-width:55%;gap:3px}
+  .account a{gap:5px;padding:4px 8px}
+  .account button{padding:0 4px}
+  .shell:not(.wide){width:calc(100% - 16px);margin:8px auto;padding:14px}
+  .platform .section-head{flex-direction:row;align-items:center}
+  .platform dialog{padding:18px}
+}

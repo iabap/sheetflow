@@ -21,7 +21,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(controllers = {WorkbenchController.class, LoginPage.class}, properties = "confirmation.local-trial.password=example-only-not-runtime-3F!")
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class,PlatformDatabase.class})
 @ActiveProfiles("local-trial")
 class LocalTrialSecurityTest {
     @Autowired MockMvc mvc;

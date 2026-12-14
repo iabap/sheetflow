@@ -1,0 +1,1 @@
+ALTER TABLE flow_template ADD COLUMN change_note VARCHAR(500) NOT NULL DEFAULT '';

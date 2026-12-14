@@ -1,0 +1,72 @@
+package com.company.confirmation;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.junit.jupiter.api.Test;
+
+@org.springframework.test.context.TestPropertySource(properties="confirmation.model.allow-private-network=true")
+class ModelConfigTest extends PlatformTest {
+    @Test void maskedCrudAndBothProviders()throws Exception{
+        var a=admin();
+        var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        var requests=new CopyOnWriteArrayList<com.fasterxml.jackson.databind.JsonNode>();
+        var auth=new CopyOnWriteArrayList<String>();
+        server.createContext("/",exchange->{
+            String path=exchange.getRequestURI().getPath();
+            var payload=json.readTree(exchange.getRequestBody());
+            String content=String.valueOf((char)96).repeat(3)+"json\n{\"message\":\"mock-ok\"}\n"+String.valueOf((char)96).repeat(3);
+            var message=Map.of("message",Map.of("content",content));
+            auth.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            requests.add(payload);
+            boolean retry=payload.has("response_format");
+            byte[] data=json.writeValueAsBytes(retry?Map.of("error","unsupported response_format"):switch(path){
+                case "/api/chat" -> message;
+                case "/v1/chat/completions" -> Map.of("choices",List.of(message));
+                case "/api/tags" -> Map.of("models",List.of(Map.of("name","qwen")));
+                default -> Map.of();
+            });
+            exchange.sendResponseHeaders(retry?400:200,data.length);
+            try(var response=exchange.getResponseBody()){response.write(data);}
+        });
+        server.start();
+        try{
+            String base="http://127.0.0.1:"+server.getAddress().getPort();
+            for(String provider:List.of("OLLAMA","OPENAI_COMPAT")){
+                String url=base+(provider.equals("OLLAMA")?"":"/v1")+"/";
+                var data=new HashMap<String,Object>(Map.of("provider",provider,"baseUrl",url,"name","test","modelName","mock",
+                        "apiKey","secret-value","isDefault",true));
+                long id=ok(a,post("/api/models"),data).get("id").asLong();
+                data.put("apiKey","");data.put("name","edited");
+                ok(a,put("/api/models/"+id),data);
+                var list=ok(a,get("/api/models?all=true"),null);
+                assertFalse(list.toString().contains("secret-value"));
+                assertTrue(list.at("/0/hasApiKey").asBoolean());
+                assertEquals("edited",list.at("/0/name").asText());
+                assertTrue(ok(a,post("/api/models/"+id+"/test"),null).get("ok").asBoolean());
+                requests.clear();
+                var response=send(a,post("/api/flows/agent?code=DEMO"),Map.of("state",Map.of("modelId",id),
+                        "messages",List.of(Map.of("content","test")))).andReturn().getResponse().getContentAsString();
+                assertTrue(response.contains("mock-ok"));
+                var body=requests.get(0);
+                assertEquals("mock",body.path("model").asText());
+                if(provider.equals("OLLAMA")){
+                    assertEquals("json",body.path("format").asText());
+                    assertEquals(4000,body.at("/options/num_predict").asInt());
+                    assertEquals("qwen",ok(a,get("/api/models/ollama/tags").param("baseUrl",base),null).get(0).asText());
+                }else{
+                    assertEquals("json_object",body.at("/response_format/type").asText());
+                    assertEquals(4000,body.path("max_tokens").asInt());
+                    assertEquals(2,requests.size());
+                    assertFalse(requests.get(1).has("response_format"));
+                }
+                assertTrue(auth.stream().allMatch("Bearer secret-value"::equals));
+                ok(a,delete("/api/models/"+id),null);
+                assertTrue(ok(a,get("/api/models"),null).at("/0/isDefault").asBoolean());
+            }
+        }finally{server.stop(0);}
+    }
+}

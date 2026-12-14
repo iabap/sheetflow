@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {arrange,importPlan} from '../src/flowImport.js'
+import {arrange,hasSameStructure,importPlan} from '../src/flowImport.js'
 import {applyProposal,normalizeProposal} from '../src/flow.js'
 const row=(name,sheet='销售',index=0)=>({file:{name:name+'.xlsx',size:100},sheet,index,enabled:true,header:2,fields:['编号','金额']})
 test('a repeated single join key is unambiguous but composite keys must be checked',()=>{
@@ -10,6 +10,18 @@ test('a repeated single join key is unambiguous but composite keys must be check
   assert.deepEqual(result.steps[0].match,['编号'])
   assert.deepEqual(result.steps[1],composite)
   assert.equal(step.match.length,2)
+})
+test('merge controls require two enabled sheets with the same nonempty structure',()=>{
+  const contracts={...row('导入底稿'),fields:['合同号','合同金额']}
+  const ledger={...row('FBL5N客户明细账'),header:1,fields:['客户','凭证编号','总帐金额']}
+  assert.equal(hasSameStructure([contracts,ledger]),false)
+  const jan=row('一月订单'),feb=row('二月订单')
+  feb.fields.reverse()
+  assert.equal(hasSameStructure([jan,ledger,feb]),true)
+  for(const change of [{enabled:false},{header:1},{fields:['金额']},{index:1}]){
+    assert.equal(hasSameStructure([jan,{...feb,...change}]),false)
+  }
+  assert.equal(hasSameStructure([{...jan,fields:[]},{...feb,fields:[]}]),false)
 })
 test('first sheets with matching fields can be appended in any column order',()=>{
   const rows=[row('一月'),row('二月','销售2'),row('药品','库存',1)]

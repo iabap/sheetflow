@@ -20,6 +20,9 @@ class FlowRunnerTest {
     @Autowired MockMvc mvc;
     @MockBean JdbcTemplate db;
     @MockBean FlowAssistant assistant;
+    @MockBean SerialService serials;
+    @MockBean FlowRunService runs;
+    @MockBean FlowJobService jobs;
     @MockBean ClientRegistrationRepository clients;
 
     @Test void operatorCanBrowseButCannotDesign() throws Exception {
@@ -37,10 +40,23 @@ class FlowRunnerTest {
         mvc.perform(get("/api/flows/runnable").param("code","DEMO").with(publisher)).andExpect(status().isOk());
         for(String path:List.of("/api/flows/runnable","/api/flows/run/1/layout"))
             mvc.perform(get(path).param("code","OTHER").with(publisher)).andExpect(status().isForbidden());
-        for(String action:List.of("trial","export")){
+        for(String action:List.of("trial","export","diagnose")){
             String path="/api/flows/run/1/"+action;
             mvc.perform(multipart(path).param("code","OTHER").with(publisher).with(csrf())).andExpect(status().isForbidden());
             mvc.perform(multipart(path).param("code","DEMO").with(publisher)).andExpect(status().isForbidden());
         }
+    }
+
+    @Test void runtimeJsonRejectsCoercionUnknownKeysAndOutOfRangeValues()throws Exception{
+        var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
+        var plan=mapper.readValue(FlowDiagnoseTest.GROUP,com.company.confirmation.excel.FlowEngine.Plan.class);
+        for(String bad:List.of("null","[]","{","{}{}"," ".repeat(16001),"{} null","{\"layout\":{}}",
+                "{\"cleanNumbers\":\"false\"}","{\"sources\":null}","{\"cleanNumbers\":true,\"cleanNumbers\":false}",
+                "{\"sources\":{\"其他\":{}}}","{\"sources\":{\"账本\":{\"header\":1.1}}}",
+                "{\"sources\":{\"账本\":{\"header\":\"1\"}}}", "{\"sources\":{\"账本\":{\"header\":101}}}",
+                "{\"sources\":{\"账本\":{\"header\":0}}}","{\"sources\":{\"账本\":{\"other\":1}}}",
+                "{\"sources\":{\"账本\":{\"aliases\":{\"字段\":2}}}}","{\"sources\":{\"账本\":{\"aliases\":{\"字段\":\"a\\nb\"}}}}"))
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,()->
+                    com.company.confirmation.excel.RuntimeOverrides.parse(mapper,bad,plan));
     }
 }

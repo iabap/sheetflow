@@ -46,7 +46,7 @@ class IsolatedFlowTest {
         var args=List.of(exe.toString(),"--no-defaults","--basedir="+exe.getParent().getParent(),"--datadir="+data);
         var setup=new ArrayList<>(args);setup.add("--initialize-insecure");Process prepare=new ProcessBuilder(setup).redirectErrorStream(true).redirectOutput(temp.resolve("initialize.log").toFile()).start();
         try{assertTrue(prepare.waitFor(90,TimeUnit.SECONDS));assertEquals(0,prepare.exitValue(),"isolated MySQL initialize failed");}finally{if(prepare.isAlive())prepare.destroyForcibly().waitFor();}
-        Files.writeString(init,"ALTER USER 'root'@'localhost' IDENTIFIED BY '"+pw+"';\nCREATE DATABASE xzf_isolated CHARACTER SET utf8mb4;\n");var start=new ArrayList<>(args);start.addAll(List.of("--bind-address=127.0.0.1","--mysqlx=OFF","--port="+port,"--skip-log-bin","--init-file="+init,"--innodb-buffer-pool-size=64M"));
+        Files.writeString(init,"ALTER USER 'root'@'localhost' IDENTIFIED BY '"+pw+"';\nCREATE DATABASE xzf_isolated CHARACTER SET utf8mb4;\n");var start=new ArrayList<>(args);start.addAll(List.of("--bind-address=127.0.0.1","--socket="+temp.resolve("mysqld.sock"),"--mysqlx=OFF","--port="+port,"--skip-log-bin","--init-file="+init,"--innodb-buffer-pool-size=64M"));
         Process dbp=new ProcessBuilder(start).redirectErrorStream(true).redirectOutput(temp.resolve("server.log").toFile()).start();String url="jdbc:mysql://127.0.0.1:"+port+"/xzf_isolated?allowPublicKeyRetrieval=true&sslMode=DISABLED&connectTimeout=500";
         try{boolean ready=false;for(int i=0;i<150&&dbp.isAlive();i++){try(var con=DriverManager.getConnection(url,"root",pw);var st=con.createStatement();var rs=st.executeQuery("select @@datadir")){rs.next();assertTrue(Files.isSameFile(data,Path.of(rs.getString(1))));ready=true;break;}catch(java.sql.SQLException notReady){Thread.sleep(200);}}assertTrue(ready,"isolated MySQL did not start");Files.delete(init);
             var ds=new DriverManagerDataSource(url,"root",pw);var db=new JdbcTemplate(ds);Flyway.configure().dataSource(ds).target("1").load().migrate();
@@ -128,7 +128,13 @@ class IsolatedFlowTest {
         var publisher=actor("xzf:DEMO:publisher");
         var operator=actor("xzf:DEMO:operator");
         var other=actor("xzf:0004:operator");
-        var controller=new FlowController(new SecurityConfig.SubjectAccess("groups",false),db,json,new FlowAssistant(json,"unused"));
+        var access=new SecurityConfig.SubjectAccess("groups",false,db);
+        var target=new FlowController(access,db,json,new FlowAssistant(json,"unused"),new SerialService(db),
+                new FlowRunService(db,json,access,temp.toString(),90),null);
+        var factory=new ProxyFactory(target);
+        factory.setProxyTargetClass(true);
+        factory.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(db.getDataSource()),new AnnotationTransactionAttributeSource()));
+        var controller=(FlowController)factory.getProxy();
         mvc=MockMvcBuilders.standaloneSetup(controller).build();
         var source=f("source0",controller.example(publisher,"DEMO","orders1").getBody());
         var layout=f("layout",controller.example(publisher,"DEMO","stock").getBody());
@@ -143,7 +149,7 @@ class IsolatedFlowTest {
                     .put("input","订单").put("field","客户编号").put("mode","first");
             var save=multipart("/api/flows/save").file(source);
             if(custom)save.file(layout);
-            mvc.perform(save.param("code","DEMO").param("name","订单/表").param("base",""+i)
+            mvc.perform(save.param("code","DEMO").param("name","订单/表").param("base",""+i).param("changeNote","调整输出")
                     .param("plan",plan.toString()).principal(publisher)).andExpect(status().isOk());
             var list=result(mvc.perform(get("/api/flows/runnable").param("code","DEMO").principal(operator)),200);
             assertEquals(i+1,list.size());

@@ -30,22 +30,29 @@ class LoginPage {
                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
                 .body("""
                     <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-                    <meta name="viewport" content="width=device-width,initial-scale=1"><title>本机试跑登录 · 询证函工作台</title>
+                    <meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · Excel 工作台</title>
                     <style>
-                    body{margin:0;padding:4rem 1rem;background:#f4f6fa;color:#172640;font:16px system-ui}
-                    main{max-width:26rem;margin:auto;background:white;border-radius:12px;padding:2rem;border:1px solid #dbe3ee}
-                    label{display:block;margin:1rem 0}input{box-sizing:border-box;width:100%%;padding:.65rem;margin-top:.35rem}
-                    button{padding:.7rem 1.1rem;background:#1453a3;color:white;border:0;border-radius:6px;font:inherit}
-                    [role=alert]{color:#b42318}
+                    *{box-sizing:border-box}
+                    body{margin:0;padding:16px;background:#f4f6f5;color:#182f26;font:14px/1.6 system-ui;display:grid;place-items:center;min-height:100svh}
+                    main{width:100%%;max-width:400px;background:white;border-radius:14px;padding:36px 30px 26px;border:1px solid #dfe6e2;box-shadow:0 10px 32px rgba(16,32,25,.07)}
+                    main,footer{text-align:center}h1{font-size:24px;margin:6px 0 0}p,footer{color:#62756b;margin:4px 0 26px;font-size:13px}
+                    label{display:block;text-align:left;margin:16px 0;font-weight:550}
+                    input,button{width:100%%;font:inherit;padding:10px 12px;border-radius:7px;margin-top:6px}
+                    input{border:1px solid #cddad3;font-weight:400}input:focus{outline:3px solid #d9eee5;border-color:#0f6b48}
+                    button{background:#0f6b48;color:white;border:0;cursor:pointer;font-weight:600;transition:background .15s}
+                    button:hover{background:#0a5438}footer{margin:22px 0 0;font-size:12px}
+                    [role=alert]{color:#9c412d;background:#fff2ec;padding:8px;border-radius:6px}
                     </style></head><body><main>
-                    <h1>本机试跑登录</h1><p>仅限合成数据；此页面不使用企业 SSO。</p>
+                    <svg width="44" height="44" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="5" fill="#0f6b48"/>
+                    <path d="M5 7h14M5 12h14M5 17h14M10 7v10" stroke="white" stroke-width="1.5"/></svg>
+                    <h1>Excel 工作台</h1><p>AI 驱动的通用 Excel 数据加工与文档生成平台</p>
                     %s
                     <form method="post" action="/login">
                     <input type="hidden" name="%s" value="%s">
-                    <label>测试账号<input name="username" value="trial" autocomplete="username" required></label>
-                    <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+                    <label>账号<input placeholder="请输入账号" name="username" value="trial" autocomplete="username" required></label>
+                    <label>密码<input placeholder="请输入密码" name="password" type="password" autocomplete="current-password" required></label>
                     <button type="submit">登录工作台</button>
-                    </form></main></body></html>
+                    </form><footer>本机工作区 · 请使用管理员分配的账号</footer></main></body></html>
                     """.formatted(error == null ? "" : "<p role=\"alert\">账号或密码不正确。</p>",
                         HtmlUtils.htmlEscape(csrf.getParameterName()), HtmlUtils.htmlEscape(csrf.getToken())));
     }

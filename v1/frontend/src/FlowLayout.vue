@@ -22,9 +22,13 @@ function pick(at){
   field.value=old?.field||''
   mode.value=old?.mode||(target.value?.across>1||target.value?.down>1?'first':'rows')
 }
+function changeMode(value){
+  if((value==='serial')!==(mode.value==='serial'))field.value=''
+  mode.value=value
+}
 function mark(){
-  if(!field.value||!selected.value||warning.value)return
-  emit('bind',{...selected.value,input:input.value,field:field.value,mode:mode.value})
+  if((mode.value!=='serial'&&!field.value)||!selected.value||warning.value)return
+  emit('bind',{...selected.value,input:mode.value==='serial'?'':input.value,field:field.value,mode:mode.value})
 }
 watch(()=>props.result,v=>{filled.value=!!v},{immediate:true})
 </script>
@@ -57,10 +61,13 @@ watch(()=>props.result,v=>{filled.value=!!v},{immediate:true})
   <div v-if="selected&&!filled" class="binding">
     <b>{{selected.sheet}} · {{selected.cell}}</b>
     <template v-if="!target?.text.startsWith('=')">
+      <label v-if="mode==='serial'">前缀<input v-model="field" aria-label="前缀" placeholder="例如 发函编号："></label>
+      <template v-else>
       <label>取值表<select aria-label="标注取值表" v-model="input" @change="field=''"><option v-for="(_,name) in fields" :key="name">{{name}}</option></select></label>
       <label>字段<select aria-label="标注字段" v-model="field"><option value="">选择字段</option><option v-for="f in fields[input]" :key="f">{{f}}</option></select></label>
-      <label>填入方式<select aria-label="填入方式" v-model="mode"><option v-for="(v,k) in modes" :value="k" :key="k">{{v}}</option></select></label>
-      <button :disabled="!field||!!warning" @click="mark">确认标注</button>
+      </template>
+      <label>填入方式<select aria-label="填入方式"  :value="mode" @change="changeMode($event.target.value)"><option v-for="(v,k) in modes" :value="k" :key="k">{{v}}</option></select></label>
+      <button :disabled="(mode!=='serial'&&!field)||!!warning" @click="mark">确认标注</button>
       <small v-if="target?.text">将替换原内容「{{target.text}}」</small>
     </template>
     <small v-if="warning">{{warning}}</small>

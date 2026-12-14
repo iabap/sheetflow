@@ -138,6 +138,14 @@ function fieldSpelling(columns,name){
   return matches.length===1?matches[0]:name
 }
 
+export function formatClarificationReply(questions,answers){
+  return questions.flatMap(({id,question},i)=>{
+    const {selected=[],custom=''}=answers[id]||{}
+    const parts=[...selected,custom].map(value=>value.trim()).filter(Boolean)
+    return parts.length?[(i+1)+'. '+question+'：'+parts.join('、')]:[]
+  }).join('\n')
+}
+
 export function normalizeProposal(changes,plan,fields){
   if(changes.split&&plan){
     const next=applyProposal(plan,changes)
@@ -173,7 +181,11 @@ export function normalizeProposal(changes,plan,fields){
 
 export function applyProposal(plan,changes){
   const next=clone(plan)
-  if(changes.split)next.split=clone(changes.split)
+  if(changes.split){
+    const rule=next.split?.serialRule||next.serialRule
+    next.split=clone(changes.split)
+    if(rule&&!next.split.serialRule)next.split.serialRule=rule
+  }
   if(changes.replaceOutputs&&changes.outputs?.length)next.outputs=[]
   for(const section of Object.keys(sections)){
     const key=section==='outputs'?'sheet':'name'
@@ -196,7 +208,7 @@ export function applyProposal(plan,changes){
   return next
 }
 
-export const modes={rows:'逐行展开',first:'首行值',sum:'合计',count:'行数'}
+export const modes={rows:'逐行展开',first:'首行值',sum:'合计',count:'行数',serial:'流水号'}
 
 // Check proposed field names before the server runs the actual calculations.
 export function projectedFields(plan,fields,proposal){
@@ -409,4 +421,61 @@ export function reviewChanges(plan,patch){
   }
   const removed=patch.replaceOutputs?plan.outputs.filter(o=>!patch.outputs.some(v=>v.sheet===o.sheet)):[]
   return {changed,kept,removed}
+}
+
+export const emptyOverrides=()=>({sources:{},cleanNumbers:false})
+
+export function mergeFixes(current,fixes){
+  const next=clone(current)
+  const sources=new Map(Object.entries(next.sources))
+  for(const fix of fixes){
+    if(fix.kind==='CLEAN_NUMBERS'){next.cleanNumbers=true;continue}
+    if(!['HEADER','ALIAS'].includes(fix.kind))continue
+    const source=sources.get(fix.source)||{aliases:{}}
+    if(fix.kind==='HEADER')source.header=fix.header
+    else source.aliases={...source.aliases,[fix.actualField]:fix.targetField}
+    sources.set(fix.source,source)
+  }
+  return {...next,sources:Object.fromEntries(sources)}
+}
+
+export function runtimeRules(overrides){
+  const sources=Object.entries(overrides.sources)
+  const list=sources.flatMap(([name,{header,aliases}])=>[
+    ...(header?['表头第 '+header+' 行']:[]),
+    ...Object.entries(aliases).map(([from,to])=>from+'→'+to)
+  ].map(rule=>sources.length>1?name+' · '+rule:rule))
+  if(overrides.cleanNumbers)list.push('数值格式清理')
+  return list.join(' · ')
+}
+
+export function nextRepair(history,error,outdated,closed){
+  if(!error||outdated||closed||history.length>=2)return null
+  return {attempt:history.length+1,error:String(error).slice(0,512)}
+}
+export const healSummary=(history,failed=false)=>failed?'已尝试自动修复 '+history.length+' 次':'已自动修复 '+history.length+' 处试跑问题'
+export const chatMessages=history=>history.filter(m=>['assistant','user'].includes(m?.role)&&!m.repair&&typeof m.content==='string')
+  .slice(-16).map(({id,role,content})=>({id,role,content:content.slice(0,2500)}))
+
+export function readChat(key){
+  try{
+    const raw=sessionStorage.getItem(key)
+    if(!raw||raw.length>64000)return null
+    const {messages,understood,clarification,answers}=JSON.parse(raw)
+    if(!Array.isArray(messages)||!Array.isArray(understood)||!answers||typeof answers!=='object')return null
+    if(clarification&&(!Array.isArray(clarification.questions)||clarification.questions.some(q=>
+      !Array.isArray(answers[q.id]?.selected)||typeof answers[q.id]?.custom!=='string')))return null
+    return {messages:chatMessages(messages),understood:understood.filter(v=>typeof v==='string').slice(0,20),clarification,answers}
+  }catch{return null}
+}
+export function saveChat(key,session){
+  try{
+    if(!session){sessionStorage.removeItem(key);return}
+    const {messages,understood,clarification,answers}=session
+    const data={messages:chatMessages(messages),understood:understood.slice(0,20),clarification,answers}
+    for(const answer of Object.values(answers))if(answer.custom.length>2500)return
+    let text=JSON.stringify(data)
+    while(text.length>64000&&data.messages.length){data.messages.shift();text=JSON.stringify(data)}
+    if(text.length<=64000)sessionStorage.setItem(key,text)
+  }catch{ /* Storage can be unavailable in private windows. */ }
 }

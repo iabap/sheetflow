@@ -1,4 +1,10 @@
 <script setup>
+import {emptyOverrides,mergeFixes,runtimeRules} from './flow.js'
+import TemplateDiff from './TemplateDiff.vue'
+import FlowJob from './FlowJob.vue'
+import {useFlowJob} from './flowJobs.js'
+import {sourceProblem} from './flowImport.js'
+import {author,timestamp} from './platform.js'
 import {computed,inject,nextTick,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
@@ -9,9 +15,85 @@ const props=defineProps({grants:Object})
 const emit=defineEmits(['unauthorized','dirty'])
 const handoff=inject('flowHandoff')
 const {busy,error,run}=useApiActions(emit)
+const {job,exporting,submit,cancel}=useFlowJob(emit,error)
 const codes=ref([]),code=ref(''),templates=shallowRef([]),selected=shallowRef(null)
 const groups=ref([]),over=ref(-1),result=shallowRef(null),preview=ref(null)
-const alert=ref(null)
+const alert=ref(null),diagnosis=shallowRef(null),report=ref(null),collapsed=ref(false),trialFailed=ref(false)
+const query=ref(''),category=ref('全部')
+const filters={
+  全部:()=>true,团队共享:t=>t.visibility==='SHARED',仅自己:t=>t.visibility==='PRIVATE',
+  自定义版式:t=>t.hasLayout,批量打包:t=>t.split,已归档:t=>t.archived
+}
+const cards=computed(()=>{
+  const keyword=query.value.trim().toLowerCase()
+  return Array.from(directory.value.values(),versions=>versions[0]).filter(t=>
+    !!t.archived===(category.value==='已归档')&&filters[category.value](t)&&[t.name,t.description,t.changeNote,t.createdByName,t.createdBy]
+      .some(text=>text?.toLowerCase().includes(keyword)))
+})
+const capabilities=t=>[t.stepCount+' 步加工',t.hasLayout?'自定义版式':t.outputCount+' 张表',t.split?'批量打包':'单一工作簿']
+const verdict=computed(()=>{
+  const {status,issues}=diagnosis.value
+  return status==='PASS'?'体检通过':'发现 '+issues.length+' 项'+(status==='WARN'?'提醒':'异常')
+})
+const compareModal=ref(),editModal=ref(),draft=ref(null),action=ref(''),notice=ref('')
+function filterMarket(label){
+  notice.value=''
+  if(label!=='已归档'){category.value=label;return}
+  run('archiveList',async()=>{
+    templates.value=await api.runnableFlows(code.value,true)
+    category.value=label
+  })
+}
+function compare(target,base){
+  run('compare',async()=>compareModal.value.open(target.name,await api.diffFlow(code.value,target.id,base.id)))
+}
+async function reloadMarket(id){
+  templates.value=await api.runnableFlows(code.value,category.value==='已归档')
+  select(templates.value.find(t=>t.id===id)||null)
+}
+function archive(t){
+  if(!t.archived&&!confirm('确认归档「'+t.name+'」的全部版本？恢复后才能继续运行。'))return
+  run('archive',async()=>{
+    await api.archiveFlow(code.value,t.id,!t.archived)
+    category.value='全部'
+    await reloadMarket()
+    notice.value='已'+(t.archived?'恢复':'归档')+'「'+t.name+'」'
+  })
+}
+function remove(t){
+  if(!confirm('确认永久删除「'+t.name+'」的全部版本？删除后无法恢复。'))return
+  run('delete',async()=>{
+    await api.deleteFlow(code.value,t.id)
+    await reloadMarket()
+    notice.value='已删除「'+t.name+'」'
+  })
+}
+function edit(t,kind){
+  action.value=kind
+  draft.value={id:t.id,revision:t.revision,name:t.name.slice(0,75)+' 副本',visibility:t.visibility,description:t.description,changeNote:''}
+  error.value=''
+  editModal.value.showModal()
+}
+function dismiss(){
+  if(draft.value){draft.value=null;error.value=''}
+}
+function commit(){
+  run(action.value,async()=>{
+    const {id,name,visibility,description,changeNote}=draft.value
+    const result=action.value==='clone'?await api.cloneFlow(code.value,id,{name,visibility,description})
+      :await api.rollbackFlow(code.value,id,changeNote)
+    draft.value=null
+    editModal.value.close()
+    category.value='全部'
+    query.value=''
+    await reloadMarket(result.id)
+    notice.value='已创建「'+result.name+'」v'+result.revision
+  })
+}
+function showMarket(){
+  if(!busy.value)select(null)
+}
+defineExpose({showMarket})
 watch(error,()=>alert.value?.scrollIntoView({block:'nearest'}),{flush:'post'})
 const publisher=computed(()=>props.grants.publishers.includes(code.value))
 const directory=computed(()=>{
@@ -28,12 +110,19 @@ const files=computed(()=>groups.value.flat())
 const ready=computed(()=>groups.value.length>0&&groups.value.every(group=>group.length))
 const requirement=s=>(s.sheet||'第一张表')+' · 第 '+s.header+' 行表头'
 const size=f=>f.size>=1048576?(f.size/1048576).toFixed(1)+' MB':Math.ceil(f.size/1024)+' KB'
+const overrides=ref(emptyOverrides()),chosen=ref([])
+const ruleSummary=computed(()=>runtimeRules(overrides.value))
 function invalidate(){
-  result.value=null
+  overrides.value=emptyOverrides()
+  chosen.value=[]
+  if(!exporting.value)job.value=null
+  result.value=diagnosis.value=null
+  trialFailed.value=false
   error.value=''
   over.value=-1
 }
 function select(template){
+  notice.value=''
   selected.value=template
   groups.value=template?.sources.map(()=>[])||[]
   invalidate()
@@ -42,49 +131,66 @@ async function open(subject,id){
   code.value=subject
   templates.value=[]
   select(null)
+  query.value=''
+  category.value='全部'
   templates.value=await api.runnableFlows(subject)
-  if(!templates.value.length&&!id)return
-  const template=id?templates.value.find(t=>t.id===id):templates.value[0]
+  if(!id)return
+  const template=templates.value.find(t=>t.id===id)
   if(!template)throw Error('未找到该模板版本，请重新选择。')
   select(template)
 }
 onMounted(()=>run('load',async()=>{
   const target=handoff.takeRunner()
   const allowed=new Set([...props.grants.operators,...props.grants.publishers])
-  codes.value=(await api.profiles()).map(p=>p.subjectCode).filter(c=>allowed.has(c))
+  codes.value=[...allowed]
   if(codes.value.length)await open(target?.code||codes.value[0],target?.id)
 }))
 function append(i,list){
   over.value=-1
   if(busy.value||!list.length)return
   const incoming=Array.from(list)
-  if(incoming.some(f=>!f.size||f.size>5*1024*1024||!/[.]xlsx$/i.test(f.name))){
-    error.value='请选择每份不超过 5 MB 的非空 .xlsx 文件。'
-    return
-  }
-  const all=[...files.value,...incoming]
-  if(all.length>32||all.reduce((sum,f)=>sum+f.size,0)>15*1024*1024){
-    error.value='一次最多上传 32 份文件，合计不超过 15 MB。'
-    return
-  }
+  error.value=sourceProblem([...files.value,...incoming])
+  if(error.value)return
   groups.value[i].push(...incoming)
   invalidate()
 }
 function form(){
   const body=new FormData()
   body.set('code',code.value)
+  if(ruleSummary.value)body.set('overrides',JSON.stringify(overrides.value))
   groups.value.forEach((group,i)=>group.forEach(f=>body.append('source'+i,f)))
   return body
 }
-function trial(index=0){
+async function applyFixes(){
+  const rules=mergeFixes(overrides.value,diagnosis.value.fixes.filter(f=>chosen.value.includes(f.id)))
+  if(!exporting.value)job.value=null
+  result.value=null
+  overrides.value=rules
+  await trial(0,false)
+  // Refresh even after a partial repair, keeping the original card in place until the response arrives.
+  await diagnose(true)
+}
+function diagnose(afterFix=false){
+  return run('diagnose',async()=>{
+    try{diagnosis.value=await api.runFlowDiagnose(selected.value.id,form())}
+    catch(e){if(afterFix)diagnosis.value=null;throw e}
+    chosen.value=(diagnosis.value.fixes||[]).map(f=>f.id)
+    collapsed.value=false
+    await nextTick()
+    report.value?.scrollIntoView({block:afterFix&&result.value?'center':'start'})
+  })
+}
+function trial(index=0,scroll=true){
   return run('trial',async()=>{
+    trialFailed.value=true
     const body=form()
     body.set('previewIndex',index)
     const data=await api.runFlowTrial(selected.value.id,body)
     if(data.error||!data.workbook)throw Error(data.error||'未能生成预览，请核对数据文件。')
+    trialFailed.value=false
     result.value=data
     await nextTick()
-    preview.value?.scrollIntoView({block:'start'})
+    if(scroll)preview.value?.scrollIntoView({block:'start'})
   })
 }
 function changePreview(event){
@@ -96,67 +202,143 @@ function changePreview(event){
 
 <template>
 <section class="runner studio panel" :aria-busy="!!busy">
-  <aside class="directory">
-    <div class="rail">
-      <div class="line">
-        <h2><FlowIcon name="sources"/>已保存模板</h2>
+  <TemplateDiff ref="compareModal"/>
+  <dialog ref="editModal" class="lifecycle" aria-labelledby="action-title" @close="dismiss">
+    <form v-if="draft" @submit.prevent="commit">
+      <template v-if="action==='clone'">
+        <h2 id="action-title">克隆模板</h2>
+        <label>新模板名称<input v-model.trim="draft.name" required maxlength="80"></label>
+        <label>可见范围<select v-model="draft.visibility">
+          <option value="SHARED">团队共享</option><option value="PRIVATE">仅自己可见</option>
+        </select></label>
+        <label>模板简介<textarea v-model.trim="draft.description" rows="3" maxlength="400"></textarea></label>
+      </template>
+      <template v-else>
+        <h2 id="action-title">回滚至 v{{draft.revision}}</h2>
+        <p>将沿用此版的规则、版式和可见范围，发布为新版本。所有历史版本均会保留。</p>
+        <label>回滚说明（选填）<textarea v-model.trim="draft.changeNote" rows="3" maxlength="500" :placeholder="'回滚至 v'+draft.revision"></textarea></label>
+      </template>
+      <p role="alert" v-if="error" class="problem">{{error}}</p>
+      <footer class="cluster">
+        <button type="button" :disabled="!!busy" @click="editModal.close()">取消</button>
+        <button class="primary" :disabled="!!busy||!draft.name">{{action==='clone'?'确认克隆':'确认回滚'}}</button>
+      </footer>
+    </form>
+  </dialog>
+  <p v-if="notice" class="feedback" role="status">{{notice}}</p>
+  <FlowJob v-if="job&&!result" :job="job" @cancel="cancel" @dismiss="job=null"/>
+  <div v-if="!selected" class="market">
+    <header class="line">
+      <div>
+        <h1>模板市场</h1>
+        <p>选择已发布的业务模板，上传本期数据即可一键体检、预览与导出。</p>
+      </div>
+      <div class="cluster">
         <select v-if="codes.length>1" aria-label="运行主体" :disabled="!!busy" :value="code"
           @change="run('load',()=>open($event.target.value))">
           <option v-for="c in codes" :key="c">{{c}}</option>
         </select>
+        <button v-if="publisher" class="primary" :disabled="!!busy" @click="handoff.toStudio({code})">＋ 设计新模板</button>
       </div>
-      <div class="entries" :inert="!!busy">
-        <button class="entry" v-for="[name,[latest]] in directory" :key="name"
-          :aria-pressed="selected?.name===name" @click="selected?.name!==name&&select(latest)">
-          <span class="line"><strong>{{name}}</strong><span class="pill">v{{latest.revision}}</span></span>
-          <small>{{latest.sources.length}} 份数据 · {{latest.hasLayout?'自定义版式':latest.outputCount+' 张表'}} · {{latest.split?'批量打包':'单一工作簿'}}</small>
-        </button>
-      </div>
-      <button class="link" v-if="publisher" :disabled="!!busy" @click="handoff.toStudio({code})">＋ 前往设计新模板</button>
-    </div>
-  </aside>
-  <div v-if="!selected" class="intro">
-    <p v-if="busy" role="status">正在读取模板…</p>
-    <p v-else-if="error" class="problem" role="alert">{{error}}</p>
+    </header>
+    <p v-if="error" class="problem" role="alert">{{error}}</p>
+    <div v-if="busy==='load'" class="intro" role="status">正在读取模板…</div>
     <template v-else>
-      <FlowIcon name="sources"/>
-      <h1>还没有已保存的模板</h1>
-      <p>在「Excel 合成」中设计并保存模板后，就可以在这里每次直接拖入新数据，一键生成结果。</p>
-      <button v-if="publisher" class="primary" @click="handoff.toStudio({code})">前往 Excel 合成创建模板</button>
+      <div class="cluster filters">
+        <input class="search-box" v-model="query" type="search" aria-label="搜索模板" placeholder="搜索模板名称、简介或创建人">
+        <div class="cluster" role="group" aria-label="模板分类">
+          <button v-for="(_,label) in filters" :key="label" :aria-pressed="category===label" :disabled="!!busy" @click="filterMarket(label)">{{label}}</button>
+        </div>
+      </div>
+      <div v-if="cards.length" class="market-grid" :inert="!!busy">
+        <article class="market-card" v-for="t in cards" :key="t.id">
+          <div class="cluster">
+            <span class="tile"><FlowIcon name="sources"/></span>
+            <h3>{{t.name}}</h3><span class="pill">v{{t.revision}}</span>
+            <span class="pill scope">{{t.visibility==='PRIVATE'?'仅自己':'团队共享'}}</span>
+          </div>
+          <p class="description"><span v-if="t.archived" class="pill">已归档</span> {{t.description||t.changeNote||'上传本期数据，按已保存的规则生成工作簿。'}}</p>
+          <div class="cluster sources"><span v-for="source in t.sources" :key="source.name">{{source.name}}</span></div>
+          <div class="cluster badges"><span v-for="tag in capabilities(t)" :key="tag">{{tag}}</span></div>
+          <footer class="line">
+            <small>{{t.createdByName}} · <time>{{timestamp(t.createdAt).slice(0,10)}}</time></small>
+            <div class="cluster">
+              <template v-if="t.archived">
+                <button class="link" @click="select(t)">查看详情</button>
+                <button v-if="publisher" class="link danger" :disabled="!!busy" @click="remove(t)">删除</button>
+                <button v-if="publisher" class="primary" :disabled="!!busy" @click="archive(t)">恢复启用</button>
+              </template>
+              <template v-else>
+                <button class="link" v-if="publisher" @click="handoff.toStudio({code,id:t.id})">编辑</button>
+                <button class="primary" @click="select(t)">开始使用</button>
+              </template>
+            </div>
+          </footer>
+        </article>
+      </div>
+      <div class="intro" v-else-if="templates.length||category==='已归档'">
+        <p>没有符合条件的模板</p>
+        <button class="link" @click="query='';category='全部'">清除筛选</button>
+      </div>
+      <div class="intro" v-else-if="!error">
+        <FlowIcon name="sources"/>
+        <h2>还没有已保存的模板</h2>
+        <p>在「Excel 合成」中设计并保存模板后，就可以在这里上传新数据，生成结果。</p>
+        <button v-if="publisher" class="primary" @click="handoff.toStudio({code})">前往 Excel 合成创建模板</button>
+      </div>
     </template>
   </div>
-  <div class="stage" v-else :key="selected.id">
-    <header>
+  <div class="stage" v-else :key="'run-'+selected.id">
+    <header :inert="!!busy">
+      <button class="link back" :disabled="!!busy" @click="showMarket">← 返回模板市场</button>
       <div class="line">
         <div class="cluster">
-          <h1>{{selected.name}}</h1>
-          <select v-if="versions.length>1" :disabled="!!busy" aria-label="模板版本" :value="selected.id"
+          <h1>{{selected.name}}</h1><span class="pill" v-if="selected.archived">已归档</span>
+          <select :disabled="!!busy" aria-label="模板版本" :value="selected.id"
             @change="select(versions.find(t=>t.id===Number($event.target.value)))">
-            <option v-for="t in versions" :key="t.id" :value="t.id">v{{t.revision}}</option>
+            <option v-for="(t,i) in versions" :key="t.id" :value="t.id">v{{t.revision}}{{i===0?' (最新)':''}}</option>
           </select>
-          <span v-else class="pill">v{{selected.revision}}</span>
         </div>
         <div class="cluster">
           <button v-if="selected.hasLayout" :disabled="!!busy" @click="run('layout',()=>api.runFlowLayout(selected.id,code))"><FlowIcon name="download"/>下载参考版式</button>
-          <button v-if="publisher" :disabled="!!busy" @click="handoff.toStudio({code,id:selected.id})"><FlowIcon name="edit"/>在设计台编辑</button>
+          <button v-if="publisher&&!selected.archived" :disabled="!!busy" @click="handoff.toStudio({code,id:selected.id})"><FlowIcon name="edit"/>在设计台编辑</button>
+          <template v-if="publisher">
+            <button :disabled="!!busy" @click="edit(selected,'clone')">克隆</button>
+            <button :disabled="!!busy" @click="archive(selected)">{{selected.archived?'恢复':'归档'}}</button>
+            <button class="danger" :disabled="!!busy" @click="remove(selected)">删除</button>
+          </template>
         </div>
       </div>
       <div class="cluster badges">
-        <span>{{selected.sources.length}} 个数据源</span><span>{{selected.stepCount}} 步自动加工</span>
-        <span>{{selected.split?'按「'+selected.splitField+'」分文件':'单一工作簿'}}</span>
+        <span v-for="tag in capabilities(selected)" :key="tag">{{tag}}</span>
+        <small>{{author(selected)}}</small>
       </div>
+      <p v-if="selected.description">{{selected.description}}</p>
       <details>
         <summary>查看模板说明与输入要求</summary>
         <p v-if="selected.instructions" class="instructions">{{selected.instructions}}</p>
-        <p>共 {{selected.stepCount}} 步自动加工</p>
+        <p v-if="selected.split">按「{{selected.splitField}}」分文件</p>
         <p v-for="s in selected.sources" :key="s.name">{{s.name}} · {{requirement(s)}}</p>
       </details>
     </header>
+    <section class="release">
+      <p><strong>v{{selected.revision}} 变更说明：</strong>{{selected.changeNote||'未填写'}}</p>
+      <details>
+        <summary>查看历史版本（{{versions.length}} 个版本）</summary>
+        <div class="cluster history-row" v-for="(t,i) in versions" :key="t.id">
+          <button class="link" :aria-current="t.id===selected.id" :disabled="!!busy||t.id===selected.id" @click="select(t)">v{{t.revision}}</button>
+          <small>{{author(t)}}</small><span>{{t.changeNote||'未填写'}}</span>
+          <button v-if="versions[i+1]" class="link" :disabled="!!busy" @click="compare(t,versions[i+1])">对比上一版</button>
+          <button v-else-if="i" class="link" :disabled="!!busy" @click="compare(versions[0],t)">与最新版对比</button>
+          <button v-if="i&&publisher&&!t.archived" class="link" :disabled="!!busy" @click="edit(t,'rollback')">回滚此版</button>
+        </div>
+      </details>
+    </section>
 
-    <section class="card">
+    <section v-if="!selected.archived" class="card">
       <div class="line">
         <h2><span class="number">1</span>上传本期数据文件</h2>
-        <small>每份 ≤ 5 MB · 合计 ≤ 15 MB</small>
+        <small>每份 ≤ 50 MB · 合计 ≤ 100 MB · 支持 .xlsx / .xls / .csv</small>
       </div>
       <div class="slots" :inert="!!busy">
         <div v-for="(s,i) in selected.sources" :key="s.name" class="slot">
@@ -166,9 +348,9 @@ function changePreview(event){
           </div>
           <label class="zone" :class="{over:over===i,filled:groups[i].length}"
             @dragover.prevent="over=i" @dragleave="over=-1" @drop.prevent="append(i,$event.dataTransfer.files)">
-            <input class="sr-file" type="file" accept=".xlsx" multiple :aria-label="'上传 '+s.name"
+            <input class="sr-file" type="file" accept=".xlsx,.xls,.csv" multiple :aria-label="'上传 '+s.name"
               @change="append(i,$event.target.files);$event.target.value=''">
-            <FlowIcon name="download"/>{{groups[i].length?'继续添加同结构文件':'选择或拖入 .xlsx 文件'}}
+            <FlowIcon name="download"/>{{groups[i].length?'继续添加同结构文件':'选择或拖入数据文件'}}
           </label>
           <div class="file" v-for="(file,j) in groups[i]" :key="j">
             <FlowIcon name="sources"/><span>{{file.name}}</span><small>{{size(file)}}</small>
@@ -176,15 +358,52 @@ function changePreview(event){
           </div>
         </div>
       </div>
-      <div class="line">
+      <div v-if="ruleSummary" class="line runtime" role="status">
+        <span>已启用本次运行清洗规则：{{ruleSummary}}</span>
+        <button class="link" :disabled="!!busy" @click="invalidate">清除清洗规则</button>
+      </div>
+      <div class="line upload-footer">
         <small>{{files.length?'已选 '+files.length+' 份文件':'同一数据源可追加多份表头相同的文件'}}</small>
         <div class="cluster">
           <button v-if="files.length" class="link" :disabled="!!busy" @click="select(selected)">清空文件</button>
+          <button title="AI 数据体检" class="diagnose" :disabled="!!busy||!ready" @click="diagnose()"><FlowIcon name="sparkle"/>{{busy==='diagnose'?'检查中…':'AI 检查数据'}}</button>
           <button class="primary" :disabled="!!busy||!ready" @click="trial()"><FlowIcon name="trial"/>{{busy==='trial'?'试算中…':'开始试算并预览'}}</button>
         </div>
       </div>
     </section>
-    <p ref="alert" v-if="error" class="problem" role="alert">{{error}}</p>
+    <p ref="alert" v-if="error&&!editModal?.open" class="line problem" role="alert">
+      {{error}}
+      <button class="link" v-if="trialFailed&&ready" :disabled="!!busy" @click="diagnose()"><FlowIcon name="sparkle"/>用 AI 诊断原因</button>
+    </p>
+    <section class="card diagnosis" v-if="diagnosis" ref="report" aria-live="polite">
+      <div class="line">
+        <div class="cluster">
+          <h2 :class="['success',diagnosis.status.toLowerCase()]">{{verdict}}</h2>
+          <span class="pill">{{diagnosis.aiUsed?'AI 体检 · '+diagnosis.modelName:'本地规则引擎'}}</span>
+        </div>
+        <button class="link" :aria-expanded="!collapsed" @click="collapsed=!collapsed">{{collapsed?'展开':'收起'}}</button>
+      </div>
+      <div v-show="!collapsed">
+        <p>{{diagnosis.summary}}</p>
+        <small v-if="diagnosis.note">{{diagnosis.note}}</small>
+        <div v-if="diagnosis.fixes?.length" class="fix-list">
+          <h3>可一键修复（{{diagnosis.fixes.length}} 项）</h3>
+          <label v-for="fix in diagnosis.fixes" :key="fix.id">
+            <input type="checkbox" :value="fix.id" v-model="chosen" :disabled="!!busy">
+            <span><strong>{{fix.label}}</strong><small>{{fix.detail}}</small></span>
+          </label>
+          <div class="line">
+            <small>仅对本次运行生效，原文件和模板保持不变。</small>
+            <button class="primary" :disabled="!!busy||!chosen.length" @click="applyFixes">应用选中修复并重新试算</button>
+          </div>
+        </div>
+        <article v-for="(issue,i) in diagnosis.issues" :key="i" :class="['issue',issue.severity]">
+          <div class="cluster"><strong>{{issue.title}}</strong><small>{{issue.location}}</small></div>
+          <p>{{issue.detail}}</p>
+          <div class="fix"><strong>修复建议</strong> {{issue.suggestion}}</div>
+        </article>
+      </div>
+    </section>
 
     <section ref="preview" v-if="result" class="card results">
       <div class="line">
@@ -192,10 +411,12 @@ function changePreview(event){
           <h2><span class="number">2</span>生成结果与预览</h2>
           <span class="success" role="status">试算通过 · 共 {{selected.split?result.files.length+' 份文件':result.workbook.sheets.length+' 张工作表'}}</span>
         </div>
-        <button class="primary" :disabled="!!busy" @click="run('export',()=>api.runFlowExport(selected.id,form()))">
-          <FlowIcon name="download"/>{{busy==='export'?'正在生成…':selected.split?'导出 ZIP':'导出 Excel'}}
+        <button class="primary" :disabled="!!busy||exporting" @click="run('export',()=>submit(api.flowRunJobCreate(selected.id,form())))">
+          <FlowIcon name="download"/>{{selected.split?'导出 ZIP':'导出 Excel'}}
         </button>
       </div>
+      <FlowJob v-if="job" :job="job" @cancel="cancel" @dismiss="job=null"/>
+      <p v-if="selected.serialRule" class="serial-note">流水号以导出为准。每次导出都会分配新号码，原文件可从<a href="#history">运行记录</a>下载。</p>
       <div v-if="selected.split" class="picker">
         <div class="cluster">
           <label for="run-preview">预览文件</label>
@@ -223,33 +444,77 @@ function changePreview(event){
 
 <style src="./flow.css"></style>
 <style scoped>
-.runner{display:grid;grid-template-columns:272px minmax(0,1fr);min-height:560px;overflow-wrap:anywhere}
-.directory{background:#f9fbfa;padding:21px 12px;border-right:var(--edge);border-radius:12px 0 0 12px;min-width:0}
-.line,.cluster,.runner h2,.runner button:not(.entry),.file,.zone{display:flex;align-items:center;gap:8px}
+.serial-note{color:var(--secondary);margin-bottom:12px;font-size:12px}
+.serial-note a{color:var(--green)}
+.runner{min-height:540px;overflow-wrap:anywhere;padding:26px clamp(16px,2.5vw,40px) 32px}
+.line,.cluster,.runner h2,.runner button,.file,.zone{display:flex;align-items:center;gap:8px}
 .line,.cluster{flex-wrap:wrap;min-width:0}
 .line{justify-content:space-between}
-.rail{position:sticky;top:66px}
-.rail>.line{padding:0 8px 14px}
-.directory h2 svg,.file svg{color:var(--green);flex:none}
-.runner select,.runner button:not(.entry,.primary,.link){height:32px;max-width:100%;font-size:12px;color:var(--secondary)}
-.runner select{min-width:0;text-overflow:ellipsis}
-.directory select{max-width:112px}
-.entries{max-height:calc(100vh - 212px);overflow:auto;scrollbar-width:thin;scrollbar-color:#bfcdc6 transparent}
-.directory .entry{display:block;width:100%;height:auto;text-align:left;border:0;background:transparent;padding:12px 13px;margin-bottom:4px;border-radius:8px}
-.directory .entry:hover{background:#edf3ef}
-.directory .entry[aria-pressed=true]{background:var(--soft);box-shadow:inset 3px 0 var(--green);color:var(--green)}
-.entry strong,.slot strong{font-size:13.5px;font-weight:600}
-.entry small{display:block;margin-top:4px;font-size:11.5px;color:var(--secondary)}
-.rail>.link{margin:14px 0 0 4px}
+.runner h1{font-size:23px}
+.runner header p,.description,.issue p{color:var(--secondary);margin-top:6px}
+.runner small{color:#607269}
+.runner select{min-width:0;max-width:100%;text-overflow:ellipsis}
+.runner select,.stage header button:not(.link){height:32px;color:var(--secondary);font-size:12px}
+.filters{gap:20px;margin:24px 0 20px;border-block:var(--edge);padding:14px 0}
+.filters .search-box{width:min(100%,310px)}
+.filters .cluster{gap:4px}
+.filters button{background:transparent;border:0;border-radius:20px;height:32px;color:var(--secondary)}
+.filters button[aria-pressed=true]{background:var(--soft);color:var(--green);font-weight:600}
+.market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr));gap:16px}
+.market-card{display:flex;flex-direction:column;min-width:0;border:var(--edge);padding:18px;border-radius:12px;box-shadow:0 2px 5px #10201906;transition:box-shadow .16s,border-color .16s}
+.market-card:hover,.market-card:focus-within{border-color:var(--accent-border);box-shadow:0 4px 16px #1020190d}
+.market-card h3{margin:0;font-size:16px;flex:0 1 auto;max-width:100%}
+.market-card .scope{margin-left:auto;color:var(--green);background:var(--soft)}
+.tile{display:grid;place-items:center;background:var(--soft);color:var(--green);width:34px;height:34px;border-radius:9px}
+.tile svg{width:20px;height:20px}
+.description{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;min-height:3.1em;margin:14px 0}
+.sources{gap:5px;margin-bottom:auto}
+.sources span{border:var(--edge);padding:2px 7px;border-radius:5px;font-size:12px;color:var(--green)}
+.market-card footer{border-top:var(--edge);padding-top:14px;gap:6px}
+.market-card footer .cluster{margin-left:auto;gap:4px}
+.market-card footer time{white-space:nowrap}
+.market-card footer button.primary{height:32px;padding:0 12px}
+.stage .back{margin:0 0 12px -6px}
+.release{padding:12px 16px;margin-top:16px;background:#f6f9f7;border-radius:9px;white-space:pre-wrap}
+.release details{margin-top:6px}
+.history-row{padding:8px 0;margin-top:6px;border-top:var(--edge)}
+.history-row span{white-space:pre-wrap;flex:1 1 120px;min-width:0}
+.runner .stage header button.danger,.runner button.danger{color:#a2452c}
+.feedback{color:var(--green);margin-bottom:12px}
+.lifecycle{color:inherit;width:min(460px,calc(100% - 24px));border:var(--edge);border-radius:14px;padding:22px;max-height:90dvh}
+.lifecycle::backdrop{background:#10201952}
+.lifecycle form,.lifecycle label{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.lifecycle label{gap:5px}
+.lifecycle textarea{resize:vertical;border:1px solid var(--border-input);padding:10px;border-radius:6px;font:inherit}
+.lifecycle footer{justify-content:flex-end}
+.runner button.diagnose{color:var(--green);background:#f3faf6;border-color:var(--accent-border);font-weight:550}
+.runner button.diagnose:hover{background:var(--soft)}
+.diagnosis{scroll-margin-top:110px}
+.runtime,.fix-list{background:#f3faf6;border:1px solid var(--accent-border);padding:12px 16px;border-radius:9px;margin:12px 0;color:#0f6b48}
+.runtime{font-size:13px;padding:8px 12px}
+.runtime span{min-width:0}
+.fix-list h3{font-size:15px;margin:0 0 6px}
+.fix-list label{display:flex;align-items:baseline;gap:10px;padding:9px 0;cursor:pointer;color:var(--ink)}
+.fix-list label+label,.fix-list .line{border-top:1px solid #d9e9df}
+.fix-list input{width:15px;height:15px;accent-color:#0f6b48;flex:none;align-self:flex-start;margin:3px 0 0}
+.fix-list small{display:block;line-height:1.6;margin-top:2px}
+.fix-list .line{padding-top:12px}
+@media(max-width:540px){.fix-list .primary{width:100%;justify-content:center}}
+.diagnosis p{margin:9px 0 4px}
+.issue{border-radius:9px;background:#f2f9f5;color:var(--green);padding:14px 16px;margin-top:12px}
+.diagnosis .error{background:#fff3ed;color:#963e25}
+.diagnosis .warn{background:#fff7e6;color:#8c550d}
+.issue small{color:inherit}
+.fix{background:#ffffffd9;padding:9px 12px;margin-top:10px;border-radius:6px}
+.fix strong{margin-right:6px}
+.file svg{color:var(--green);flex:none}
+.slot strong{font-size:13.5px;font-weight:600}
 .pill,.badges span,.success{border-radius:6px;background:#edf2ef;color:var(--secondary);padding:3px 8px;font-size:12px}
 .pill{border-radius:99px;font-size:11px;font-weight:600;padding:2px 8px}
-.entry[aria-pressed=true] .pill{color:var(--green);background:white}
-.intro{display:grid;place-content:center;justify-items:center;gap:14px;padding:32px;text-align:center}
+.intro{min-height:340px;display:grid;place-content:center;justify-items:center;gap:14px;padding:32px;text-align:center}
 .intro svg{width:34px;height:34px;color:var(--green)}
 .intro p{max-width:350px;color:var(--secondary)}
-.stage{padding:24px clamp(16px,2.5vw,40px) 32px;min-width:0}
-.stage h1{font-size:21px}
-.badges{margin:10px 0 12px}
+.badges{margin:12px 0;gap:6px}
 .runner details{font-size:12px;color:var(--secondary)}
 .runner summary{cursor:pointer;width:fit-content}
 .runner summary:hover{color:var(--green)}
@@ -281,13 +546,10 @@ function changePreview(event){
 .results>details{margin-top:16px}
 .counts{border-top:var(--edge);margin-top:8px;padding:8px 0 0}
 @media(max-width:900px){
-  .runner{grid-template-columns:minmax(0,1fr);align-content:start}
-  .directory{padding:14px;border-radius:12px 12px 0 0;border:0;border-bottom:var(--edge)}
-  .rail>.line{padding:0 0 10px}
-  .rail{position:static}
-  .entries{max-height:212px}
-  .rail>.link{margin:4px 0 0}
-  .stage{padding:18px 14px}
+  .runner{padding:18px 14px}
+  .filters{gap:10px}
+  .filters button{font-size:12px;padding:0 7px}
+  .market-card{padding:15px}
   .card{padding:16px 13px;margin-top:16px}
   .results,.problem{scroll-margin-top:132px}
 }
@@ -300,6 +562,9 @@ function changePreview(event){
   .cluster{gap:6px}
   .card>.line>.cluster:last-child{margin-left:auto}
   .badges span{padding:3px 6px}
+  .upload-footer .cluster{display:contents}
+  .upload-footer .diagnose,.upload-footer .primary{flex:1 1 auto;justify-content:center;padding-inline:8px}
+  .upload-footer small{flex:1 1 65%}
   .picker select{width:100%}
 }
 </style>

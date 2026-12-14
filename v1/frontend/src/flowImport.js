@@ -1,5 +1,13 @@
 import {output} from './flow.js'
 
+export function sourceProblem(files){
+  if(files.some(f=>!f.size||f.size>50*1024*1024||!/^.+[.](xlsx?|csv)$/i.test(f.name)))
+    return '请选择每份不超过 50 MB 的非空 .xlsx / .xls / .csv 文件'
+  if(files.length>64||files.reduce((n,f)=>n+f.size,0)>100*1024*1024)
+    return '一次最多 64 份文件，合计不超过 100 MB'
+  return ''
+}
+
 function unique(name,names,max=80){
   let base=name.trim().slice(0,max).trim()||'数据'
   let value=base
@@ -14,11 +22,21 @@ function unique(name,names,max=80){
 function signature(r){
   return JSON.stringify([r.index===0?null:r.sheet,r.header,[...r.fields].sort()])
 }
+export function hasSameStructure(rows){
+  const seen=new Set()
+  for(const r of rows){
+    if(!r.enabled||!r.fields.length)continue
+    const key=signature(r)
+    if(seen.has(key))return true
+    seen.add(key)
+  }
+  return false
+}
 export function arrange(rows,combine){
   const names=new Set(),groups=new Map()
   for(const r of rows){
     const key=signature(r)
-    const base=r.multiple?r.sheet:r.file.name.replace(/\.xlsx$/i,'')
+    const base=r.multiple?r.sheet:r.file.name.replace(/\.(xlsx?|csv)$/i,'')
     if(combine&&r.enabled&&r.fields.length&&groups.has(key))r.name=groups.get(key)
     else {
       r.name=unique(base,names)
@@ -30,8 +48,8 @@ export function arrange(rows,combine){
 export function importPlan(rows){
   const chosen=rows.filter(r=>r.enabled),byName=new Map(),sheetNames=new Set()
   if(!chosen.length)throw Error('请选中至少一张有表头的工作表')
-  if(chosen.length>32||chosen.reduce((n,r)=>n+r.file.size,0)>15*1024*1024)
-    throw Error('所选工作表合计超过 32 份或 15 MB，同一文件每引用一次计一份')
+  const problem=sourceProblem(chosen.map(r=>r.file))
+  if(problem)throw Error(problem+'，同一文件每引用一次计一份')
   for(const row of chosen){
     if(row.warning||!row.fields.length)throw Error('请检查「'+row.sheet+'」的表头行')
     const name=row.name.trim()

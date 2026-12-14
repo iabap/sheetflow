@@ -48,6 +48,17 @@ final class ExcelWorkbook {
 
     private ExcelWorkbook() {}
 
+    // Keep the narrower template/legacy limits. POI ZipSecureFile inflation checks remain enabled.
+    static {org.apache.poi.util.IOUtils.setByteArrayMaxOverride(150_000_000);}
+    static XSSFWorkbook openData(byte[] bytes) throws IOException {
+        preflight(bytes,true,true,true,true);
+        var book=new XSSFWorkbook(new ByteArrayInputStream(bytes));
+        try{
+            checkShape(book,TabularReader.MAX_ROWS+100);
+            return book;
+        }catch(IOException|RuntimeException e){book.close();throw e;}
+    }
+
     static XSSFWorkbook open(InputStream input, String label) throws IOException {
         return open(input, label, false);
     }
@@ -67,10 +78,10 @@ final class ExcelWorkbook {
         byte[] bytes = input.readNBytes(MAX_UPLOAD + 1);
         if (bytes.length > MAX_UPLOAD) throw new IOException(label + "超过 8 MiB 上限");
         try {
-            preflight(bytes, anchored,jxls,layout);
+            preflight(bytes, anchored,jxls,layout,false);
             XSSFWorkbook workbook = new XSSFWorkbook(new ByteArrayInputStream(bytes));
             try {
-                checkShape(workbook);
+                checkShape(workbook,MAX_ROWS);
                 return workbook;
             } catch (IOException | RuntimeException e) {
                 try {
@@ -87,12 +98,14 @@ final class ExcelWorkbook {
         }
     }
 
-    private static void preflight(byte[] bytes, boolean anchored,boolean jxls,boolean layout) throws IOException {
+    private static void preflight(byte[] bytes, boolean anchored,boolean jxls,boolean layout,boolean data) throws IOException {
         XMLInputFactory xml = XMLInputFactory.newDefaultFactory();
         xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
         Set<String> seen = new HashSet<>();
         Limits limits = new Limits();
+        limits.data=data;
+        int maxPart=data?150_000_000:MAX_PART, maxExpanded=data?300_000_000:MAX_EXPANDED;
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes))) {
             for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 String name = entry.getName();
@@ -101,8 +114,8 @@ final class ExcelWorkbook {
                 if (!seen.add(name) || seen.size() > MAX_PARTS || entry.isDirectory() || !(printer || chain || allowedPart(name) || layout && name.matches("xl/media/image[0-9]+[.]jpe?g") || anchored && drawingPart(name) || jxls && notePart(name))) {
                     throw new IOException("只接受无外链、宏、嵌入对象和绘图的普通 .xlsx 文件");
                 }
-                if (entry.getSize() > MAX_PART) throw new IOException("工作簿单个部件解压超过上限");
-                int remaining = Math.min(MAX_PART, MAX_EXPANDED - limits.expanded);
+                if (entry.getSize() > maxPart) throw new IOException("工作簿单个部件解压超过上限");
+                int remaining = Math.min(maxPart, maxExpanded - limits.expanded);
                 byte[] part = zip.readNBytes(remaining + 1);
                 if (part.length > remaining) throw new IOException("工作簿解压超过上限");
                 limits.expanded += part.length;
@@ -147,10 +160,10 @@ final class ExcelWorkbook {
                 }
                 if (event == XMLStreamConstants.END_ELEMENT) depth--;
                 if (event != XMLStreamConstants.START_ELEMENT) continue;
-                if (++nodes > 650_000 || ++depth > 48) throw new IOException("工作簿 XML 结构超过上限");
+                if (++nodes > (limits.data?32_000_000:650_000) || ++depth > 48) throw new IOException("工作簿 XML 结构超过上限");
                 String tag = reader.getLocalName();
-                if (sheet && "c".equals(tag) && ++limits.cells > MAX_WORKBOOK_CELLS) throw new IOException("工作簿单元格超过上限");
-                if (sheet && "row".equals(tag) && ++rows > MAX_ROWS) throw new IOException("工作表行数超过上限");
+                if (sheet && "c".equals(tag) && ++limits.cells > (limits.data?TabularReader.MAX_CELLS:MAX_WORKBOOK_CELLS)) throw new IOException("工作簿单元格超过上限");
+                if (sheet && "row".equals(tag) && ++rows > (limits.data?TabularReader.MAX_ROWS+100:MAX_ROWS)) throw new IOException("工作表行数超过上限");
                 if ("[Content_Types].xml".equals(name) && "Override".equals(tag)
                         && "/xl/workbook.xml".equals(reader.getAttributeValue(null, "PartName"))) {
                     if (limits.xlsx || !XLSX_TYPE.equals(reader.getAttributeValue(null, "ContentType"))) {
@@ -192,12 +205,12 @@ final class ExcelWorkbook {
         }
     }
 
-    private static void checkShape(XSSFWorkbook workbook) throws IOException {
+    private static void checkShape(XSSFWorkbook workbook,int maxRows) throws IOException {
         int count = workbook.getNumberOfSheets();
         if (count < 1 || count > MAX_SHEETS) throw new IOException("仅支持 1–" + MAX_SHEETS + " 张工作表");
         for (int i = 0; i < count; i++) {
             XSSFSheet sheet = workbook.getSheetAt(i);
-            if (sheet.getLastRowNum() >= MAX_ROWS) throw new IOException("工作表最大行号为 " + MAX_ROWS);
+            if (sheet.getLastRowNum() >= maxRows) throw new IOException("工作表最大行号为 " + maxRows);
             for (Row row : sheet) {
                 if (row.getLastCellNum() > MAX_COLS) throw new IOException("工作表最大列数为 " + MAX_COLS);
             }
@@ -237,6 +250,6 @@ final class ExcelWorkbook {
     private static final class Limits {
         private int expanded;
         private int cells;
-        private boolean xlsx;
+        private boolean xlsx,data;
     }
 }

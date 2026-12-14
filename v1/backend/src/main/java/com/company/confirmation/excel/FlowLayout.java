@@ -32,7 +32,7 @@ public final class FlowLayout {
     private static CellAddress address(Binding binding) {
         check(binding!=null && binding.sheet()!=null && binding.cell()!=null &&
                 binding.cell().matches("[A-Z]{1,2}[1-9][0-9]{0,2}") &&
-                binding.field()!=null && binding.mode()!=null,"标注缺少工作表、位置或字段");
+                (binding.field()!=null || "serial".equals(binding.mode())) && binding.mode()!=null,"标注缺少工作表、位置或字段");
         var at=new CellAddress(binding.cell());
         check(at.getRow()<100 && at.getColumn()<64,"标注范围为前 100 行、64 列");
         return at;
@@ -43,9 +43,9 @@ public final class FlowLayout {
         return target.getCell(col,Row.MissingCellPolicy.CREATE_NULL_AS_BLANK);
     }
 
-    private static void expand(XSSFSheet sheet,int row,int count) throws IOException {
+    private static void expand(FlowEngine engine,XSSFSheet sheet,int row,int count) throws IOException {
         int delta=count-1;
-        check(sheet.getLastRowNum()+delta<=30000,"明细展开后超过 30001 行，请先筛选");
+        check(sheet.getLastRowNum()+delta<100_000,"明细展开后超过 100000 行，请先筛选");
         for(var range:sheet.getMergedRegions()){
             check(range.getFirstRow()>row || range.getLastRow()<row,"明细样板行不支持合并区域，请选用普通行");
         }
@@ -53,7 +53,10 @@ public final class FlowLayout {
         int end=sheet.getLastRowNum();
         FlowDecoration.insert(sheet,row,end,delta);
         var policy=new CellCopyPolicy.Builder().copyHyperlink(false).mergedRegions(false).build();
-        for(int i=1;i<=delta;i++)sheet.copyRows(row,row,row+i,policy);
+        for(int i=1;i<=delta;i++){
+            if(i%256==0)engine.checkCancelled();
+            sheet.copyRows(row,row,row+i,policy);
+        }
         // Range tokens preserve quoted text, mixed references and references to other tabs.
         var book=sheet.getWorkbook();
         var parser=XSSFEvaluationWorkbook.create(book);
@@ -74,6 +77,11 @@ public final class FlowLayout {
     }
 
     public byte[] fill(FlowEngine engine,List<Binding> bindings) throws IOException {
+        var out=new ByteArrayOutputStream();
+        fillTo(engine,bindings,out);
+        return out.toByteArray();
+    }
+    public void fillTo(FlowEngine engine,List<Binding> bindings,OutputStream out)throws IOException{
         check(bindings!=null && !bindings.isEmpty() && bindings.size()<=500,"请选择 1–500 个模板单元格进行标注");
         try(var book=new XSSFWorkbook(new ByteArrayInputStream(layout))){
             var grouped=new LinkedHashMap<XSSFSheet,Map<CellAddress,Binding>>();
@@ -107,8 +115,8 @@ public final class FlowLayout {
                 for(var band:counts.descendingMap().entrySet()){
                     int anchor=band.getKey(),count=band.getValue();
                     expanded+=(long)count*sheet.getRow(anchor).getLastCellNum();
-                    check(expanded<=300000,"展开后单元格过多，请减少列数或行数");
-                    expand(sheet,anchor,count);
+                    check(expanded<=TabularReader.MAX_CELLS,"展开后单元格过多，请减少列数或行数");
+                    expand(engine,sheet,anchor,count);
                 }
                 for(var item:entry.getValue().entrySet()){
                     var at=item.getKey();
@@ -116,13 +124,15 @@ public final class FlowLayout {
                     check("rows".equals(b.mode())||!counts.containsKey(at.getRow()),"同一明细行只能使用逐行填入");
                     int row=at.getRow();
                     for(int count:counts.headMap(at.getRow()).values())row+=Math.max(0,count-1);
+                    engine.checkCancelled();
                     var values=engine.values(b);
                     for(int i=0;i<Math.max(1,values.size());i++)
                         FlowEngine.writeValue(cell(sheet,row+i,at.getColumn()),values.isEmpty()?null:values.get(i));
                 }
             }
+            engine.checkCancelled();
             FlowFormula.evaluate(book,false);
-            return TemplateEditor.write(book);
+            book.write(out);
         }
     }
     public WorkbookView preview(FlowEngine engine,List<Binding> bindings) throws IOException {

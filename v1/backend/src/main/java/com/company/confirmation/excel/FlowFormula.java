@@ -39,7 +39,7 @@ final class FlowFormula implements Closeable {
         return true;
     }
 
-    static void evaluate(XSSFWorkbook book,boolean replace){
+    static void evaluate(Workbook book,boolean replace){
         List<Cell> cells=new ArrayList<>();
         for(var sheet:book)for(var row:sheet)for(var cell:row)if(cell.getCellType()==CellType.FORMULA){
             if(!allowed(cell.getCellFormula()))throw new IllegalArgumentException(location(cell)+" 公式不支持，请改用本地函数或粘贴为值");
@@ -53,7 +53,11 @@ final class FlowFormula implements Closeable {
             catch(RuntimeException|StackOverflowError ex){throw new IllegalArgumentException(location(cell)+" 无法计算，请检查函数或引用范围");}
             if(type==CellType.ERROR)throw new IllegalArgumentException(location(cell)+" 公式计算错误 "+FormulaError.forInt(cell.getErrorCellValue()).getString());
         }
-        if(replace)for(var cell:cells)cell.removeFormula();
+        if(replace)for(var cell:cells){
+            // HSSF removeFormula() can reset a BIFF record to column zero.
+            if(book instanceof XSSFWorkbook)cell.removeFormula();
+            else evaluator.evaluateInCell(cell);
+        }
     }
     private static String location(Cell c){return c.getSheet().getSheetName()+"!"+c.getAddress();}
 

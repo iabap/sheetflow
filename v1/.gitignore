@@ -5,6 +5,8 @@
 /config/*
 !/config/application.example.yml
 /data/
+master.key
+.master-*.tmp
 /logs/
 /backups/
 

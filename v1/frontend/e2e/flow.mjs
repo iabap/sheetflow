@@ -1,10 +1,35 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import {examples} from '../src/flow.js'
 import {readFile,writeFile} from 'node:fs/promises'
+function replyToAgent(route,proposal){
+  const {threadId,runId}=route.request().postDataJSON()
+  const messageId='reply-'+runId
+  const events=[
+    {type:'RUN_STARTED',threadId,runId},
+    {type:'TEXT_MESSAGE_START',messageId,role:'assistant'},
+    {type:'TEXT_MESSAGE_CONTENT',messageId,delta:proposal.message},
+    {type:'TEXT_MESSAGE_END',messageId},
+    {type:'STATE_SNAPSHOT',snapshot:{proposal}},
+    {type:'RUN_FINISHED',threadId,runId}
+  ]
+  return route.fulfill({contentType:'text/event-stream',body:events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join('')})
+}
+
 export async function verifyFlow(page,evidence){
   const btn=name=>page.getByRole('button',{name,exact:true})
   const table=page.getByRole('table',{name:'步骤试算结果'})
   const screenshot=name=>page.screenshot({path:path.join(evidence,name+'.png'),animations:'disabled'})
+  async function publish(description){
+    await btn('保存模板').click()
+    const modal=page.getByRole('dialog')
+    await modal.getByText('保存为新模板 · v1').waitFor()
+    await modal.getByLabel('模板简介').fill(description)
+    await modal.getByLabel('版本变更说明').fill('初始版本，完成基础加工')
+    await modal.getByLabel('模板可见范围').selectOption('SHARED')
+    await btn('确认发布 v1').click()
+    await btn('去使用模板').waitFor()
+  }
   await page.locator('a[href="#studio"]').click()
   try{
     await btn('进入工作台').waitFor()
@@ -66,6 +91,10 @@ export async function verifyFlow(page,evidence){
     await btn('← 新建任务').click()
     await btn('用这组文件重新生成方案').click()
     await page.getByText('已选 2 / 2 张表').waitFor()
+    const merge=btn('同结构合并'),separate=btn('各建数据源')
+    assert.equal(await merge.count(),0)
+    assert.equal(await separate.count(),0)
+    assert.equal(await page.locator('.mapping>small').count(),0)
     for(const [i,name,header,count] of [[1,'导入底稿','2',10],[2,'FBL5N客户明细账','1',13]]){
       assert.equal(await page.getByLabel('数据源 '+i,{exact:true}).inputValue(),name)
       assert.equal(await page.getByLabel('表头行 '+i,{exact:true}).inputValue(),header)
@@ -73,13 +102,56 @@ export async function verifyFlow(page,evidence){
     }
     const reuse=page.getByRole('checkbox',{name:/沿用案例的 9 步加工和 16 处标注/})
     assert.equal(await reuse.isChecked(),false)
-    const goal=await page.getByLabel('处理要求').inputValue()
+    const requirement=page.getByLabel('处理要求')
+    const goal=await requirement.inputValue()
     assert.match(goal,/逐笔计算/)
+    assert.equal(await requirement.getAttribute('rows'),'6')
+    assert.equal(await page.locator('.goal small').innerText(),goal.length+' / 1300')
+    assert.equal(await requirement.evaluate(el=>el.offsetHeight),360)
+    const entries=page.locator('.mapping .entry')
+    await entries.first().getByText('Sheet1 · 7 行',{exact:true}).waitFor()
+    await entries.last().getByText('Sheet1 · 13 行',{exact:true}).waitFor()
+    await page.evaluate(()=>window.scrollTo(0,0))
+    await page.screenshot({path:path.join(evidence,'master-intake.png'),fullPage:true,animations:'disabled'})
+    const sourcePreview=page.locator('dialog.source-preview')
+    await entries.first().getByRole('button',{name:'预览数据'}).click()
+    await sourcePreview.waitFor()
+    assert.match(await sourcePreview.innerText(),/导入底稿.xlsx/)
+    assert.equal(await sourcePreview.locator('tbody tr').count(),7)
+    const firstRow=await sourcePreview.locator('tbody tr').first().locator('td').allTextContents()
+    assert.equal(firstRow[0],'第 3 行')
+    assert.equal(firstRow[5],'BFGY25010211')
+    assert.equal(firstRow[9],'100000')
+    await screenshot('intake-preview-modal')
+    await sourcePreview.getByRole('button',{name:'关闭'}).click()
+    await sourcePreview.waitFor({state:'hidden'})
+    assert.equal(await reuse.isChecked(),false)
     await reuse.check()
     assert.match(await page.getByLabel('处理要求').inputValue(),/四舍五入/)
+    assert.equal(await requirement.evaluate(el=>el.offsetHeight),156)
+    await btn('预览版式').click()
+    const layoutPreview=page.locator('dialog.layout-preview')
+    await layoutPreview.getByRole('heading',{name:'master.xlsx'}).waitFor()
+    assert.equal(await layoutPreview.locator('.sheets button').count(),3)
+    for(const name of ['询证函','设备报表','往来明细']){
+      await layoutPreview.getByRole('button',{name,exact:true}).click()
+      await layoutPreview.getByRole('table',{name,exact:true}).waitFor()
+    }
+    await layoutPreview.getByRole('button',{name:'关闭'}).click()
+    await layoutPreview.waitFor({state:'hidden'})
+    assert.ok(await reuse.isChecked())
     await reuse.uncheck()
     assert.equal(await page.getByLabel('处理要求').inputValue(),goal)
-    await screenshot('master-intake')
+    await page.setViewportSize({width:390,height:844})
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
+    await entries.last().getByRole('button',{name:'预览数据'}).click()
+    await sourcePreview.getByText(/共 13 行（预览前 10 行）/).waitFor()
+    assert.equal(await sourcePreview.locator('tbody tr').count(),10)
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
+    await page.keyboard.press('Escape')
+    await sourcePreview.waitFor({state:'hidden'})
+    await page.setViewportSize({width:1440,height:1080})
+    console.log('PASS intake / evaluated workpapers / template sheets / sample state / mobile')
     if(process.env.XZF_TEST_AGENT==='1'){
       const [response]=await Promise.all([
         page.waitForResponse(r=>new URL(r.url()).pathname==='/api/flows/agent',{timeout:140000}),
@@ -91,7 +163,7 @@ export async function verifyFlow(page,evidence){
       assert.ok(!state.plan.split)
       assert.equal(messages.at(-1).content,goal)
       const events=(await response.text()).split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)))
-      const proposal=events.find(e=>e.type==='STATE_SNAPSHOT').snapshot.proposal
+      const proposal=events.find(e=>e.type==='STATE_SNAPSHOT'&&e.snapshot.proposal).snapshot.proposal
       await writeFile(path.join(evidence,'master-proposal.json'),JSON.stringify(proposal,null,2))
       console.log('Case proposal',proposal.message,proposal.steps?.length,proposal.bindings?.length)
       assert.equal(proposal.steps?.length,9)
@@ -112,6 +184,83 @@ export async function verifyFlow(page,evidence){
       const [zip]=await Promise.all([page.waitForEvent('download'),btn('导出 ZIP').click()])
       await zip.saveAs(path.join(evidence,'master-agent.zip'))
     }
+    if(process.env.XZF_TEST_AGENT==='1'){
+      await btn('← 新建任务').click()
+      await btn('用这组文件重新生成方案').click()
+      await page.getByText('已选 2 / 2 张表').waitFor()
+    }
+    // Only the model is mocked. Trial, preview and apply use the uploaded workbooks.
+    const vague='帮我用这两份表按模板出询证函'
+    const initial=['使用导入底稿和 FBL5N 客户明细账','按 master.xlsx 填充三张工作表']
+    const rules=[...initial,'按 SAP代码 对应客户，每位客户一份','保留应收和预收，排除 SA 凭证']
+    const {steps,outputs,bindings,split}=examples.master.plan
+    const empty={mode:'clarify',sources:[],steps:[],outputs:[],bindings:[]}
+    const replies=[
+      {...empty,message:'请先确认客户对应关系和明细范围。',understood:initial,questions:[
+        {id:'key',question:'两张表如何匹配客户？',options:['SAP代码 对应 客户','客户名称匹配'],multi:false},
+        {id:'scope',question:'往来明细保留哪些科目？',options:['应收','预收','票据'],multi:true}
+      ]},
+      {...empty,message:'还需要确认合同的汇总方式。',understood:[...rules,'同一合同按行开票'],questions:[
+        {id:'amount',question:'同合同的已开票金额如何汇总？',options:['取最大值','逐行求和'],multi:false}
+      ]},
+      {mode:'propose',message:'建议按客户拆分，保留模板公式。',understood:rules,questions:[],sources:[],steps,outputs,bindings,split}
+    ]
+    const agentRoute='**/api/flows/agent?*',requests=[]
+    await page.route(agentRoute,route=>{
+      requests.push(route.request().postDataJSON())
+      return replyToAgent(route,replies[requests.length-1])
+    })
+    await requirement.fill(vague)
+    await btn('让助手生成方案').click()
+    const card=page.locator('.clarify-card'),confirmed=page.locator('.confirmed')
+    await card.getByText('请确认关键口径 · 2 项').waitFor()
+    assert.equal(requests[0].messages.at(-1).content,vague)
+    assert.equal(requests[0].state.layout.length,3)
+    assert.deepEqual(await confirmed.locator('li span').allTextContents(),initial)
+    assert.equal(await page.locator('.proposal').count(),0)
+    assert.ok(await btn('提交回答').isDisabled())
+    await btn('客户名称匹配').click()
+    await btn('SAP代码 对应 客户').click()
+    assert.equal(await btn('客户名称匹配').getAttribute('aria-pressed'),'false')
+    for(const name of ['应收','预收'])await btn(name).click()
+    await page.getByLabel('补充说明 2').fill('排除 SA 凭证')
+    await page.evaluate(()=>window.scrollTo(0,0))
+    await screenshot('clarify-card')
+    await page.setViewportSize({width:390,height:844})
+    await card.evaluate(async el=>{
+      el.scrollIntoView({block:'center'})
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    })
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
+    assert.ok(await card.evaluate(el=>el.scrollWidth===el.clientWidth))
+    await screenshot('clarify-mobile')
+    await page.setViewportSize({width:1440,height:1080})
+    await btn('提交回答').click()
+    await card.getByText(/同合同的已开票金额/).waitFor()
+    assert.equal(requests[1].messages[0].content,vague)
+    assert.ok(requests[1].messages[1].content.includes(replies[0].message))
+    assert.match(requests[1].messages[2].content,/SAP代码 对应 客户\n2\..*应收、预收、排除 SA 凭证/)
+    assert.equal(requests[1].state.forcePropose,false)
+    assert.deepEqual(requests[1].state.confirmed,initial)
+    assert.deepEqual(await confirmed.locator('li span').allTextContents(),replies[1].understood)
+    await confirmed.getByRole('button',{name:'移除此口径'}).last().click()
+    await btn('按当前理解直接生成方案').click()
+    await page.locator('.check b, .check .bad').first().waitFor()
+    assert.equal(requests[2].state.forcePropose,true)
+    assert.deepEqual(requests[2].state.confirmed,rules)
+    assert.equal(requests[2].messages.at(-1).content,'请按当前已确认口径直接生成完整方案。')
+    assert.equal(await card.count(),0)
+    assert.match(await page.locator('.check').innerText(),/试跑通过.*已验证版式填充/)
+    const instructions=page.locator('.assistant>details textarea')
+    assert.equal(await instructions.inputValue(),'')
+    await btn('预览建议结果').click()
+    await page.locator('dialog .paper').getByText(customers[0][0],{exact:true}).waitFor()
+    await btn('返回核对').click()
+    await btn('应用并试算').click()
+    await final.getByText(customers[0][0],{exact:true}).waitFor()
+    assert.equal(await instructions.inputValue(),rules.join('；'))
+    await page.unroute(agentRoute)
+    console.log('PASS multi-turn clarification / confirmed rules / force proposal / trial / preview / apply / mobile')
     await page.getByLabel('打开模板').selectOption('statement')
     console.log('PASS master.xlsx / final preview / ledger / ZIP / case files')
 
@@ -128,10 +277,27 @@ export async function verifyFlow(page,evidence){
     })))
     await page.getByLabel('批量导入数据文件').setInputFiles(files)
     await page.getByText('已选 3 / 3 张表').waitFor()
+    assert.ok(await merge.isVisible())
+    assert.ok(await separate.isVisible())
+    const header=page.getByLabel('表头行 1',{exact:true})
+    await header.fill('2')
+    await header.blur()
+    await entries.first().getByText(/· 1 行$/).waitFor()
+    assert.equal(await merge.count(),0)
+    await entries.first().getByRole('button',{name:'预览数据'}).click()
+    await sourcePreview.getByText(/表头第 2 行 · 共 1 行/).waitFor()
+    assert.deepEqual(await sourcePreview.locator('tbody td').allTextContents(),['第 3 行','C02','键盘','360'])
+    await sourcePreview.getByRole('button',{name:'关闭'}).click()
+    await sourcePreview.waitFor({state:'hidden'})
+    await header.fill('1')
+    await header.blur()
+    await entries.first().getByText(/· 2 行$/).waitFor()
+    await merge.waitFor()
     assert.equal(await page.getByLabel('数据源 2',{exact:true}).inputValue(),'一月订单')
-    await btn('各建数据源').click()
+    await separate.click()
     assert.equal(await page.getByLabel('数据源 2',{exact:true}).inputValue(),'二月订单')
-    await btn('同结构合并').click()
+    await merge.click()
+    assert.equal(await page.getByLabel('数据源 2',{exact:true}).inputValue(),'一月订单')
     await screenshot('import')
     await page.setViewportSize({width:390,height:844})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
@@ -217,7 +383,7 @@ export async function verifyFlow(page,evidence){
     const [packed]=await Promise.all([page.waitForEvent('download'),btn('导出 ZIP').click()])
     assert.equal(packed.suggestedFilename(),'批量导出.zip')
     await packed.saveAs(path.join(evidence,'split-sample.zip'))
-    await btn('保存模板').click()
+    await publish('汇总订单与收款，按客户批量生成对账单')
     await page.getByText(/已保存 v1/).waitFor()
     await page.getByLabel('打开模板').selectOption('blank')
     await page.getByLabel('打开模板').selectOption('0')
@@ -256,7 +422,7 @@ export async function verifyFlow(page,evidence){
     await table.getByText('铅笔',{exact:true}).waitFor()
     const [download]=await Promise.all([page.waitForEvent('download'),btn('导出 Excel').click()])
     assert.equal(await download.failure(),null)
-    await btn('保存模板').click()
+    await publish('识别低于补货线的商品，生成采购建议')
     await page.getByText(/已保存 v1/).waitFor()
     await page.getByLabel('打开模板').selectOption('blank')
     await page.getByLabel('打开模板').selectOption('0')
@@ -294,8 +460,22 @@ export async function verifyFlow(page,evidence){
     await page.locator('.layout-editor .paper').getByText('文件夹',{exact:true}).waitFor()
     await page.locator('.layout-editor .paper').getByText('17',{exact:true}).waitFor()
     await screenshot('flow-filled')
-    await btn('保存模板').click()
+    await btn('升版保存').click()
+    const upgrade=page.getByRole('dialog')
+    await upgrade.getByText('升版发布 · v1 → v2').waitFor()
+    const confirmUpgrade=btn('确认升版至 v2')
+    assert.ok(await confirmUpgrade.isDisabled())
+    await upgrade.getByLabel('模板名称').fill('另一份清单')
+    await upgrade.getByText('另存为新模板 · v1').waitFor()
+    assert.ok(await btn('确认发布 v1').isEnabled())
+    await upgrade.getByLabel('模板名称').fill('库存补货清单')
+    await upgrade.getByLabel('版本变更说明（必填）').fill('   ')
+    assert.ok(await confirmUpgrade.isDisabled())
+    await upgrade.getByLabel('版本变更说明（必填）').fill('增加补货筛选阈值')
+    await screenshot('run-upgrade-modal')
+    await confirmUpgrade.click()
     await page.getByText(/已保存 v2/).waitFor()
+    assert.ok(await btn('升版保存').isDisabled())
     await page.getByLabel('打开模板').selectOption('blank')
     await page.getByLabel('打开模板').selectOption('0')
     await btn('查看 Excel 模板').click()
@@ -309,8 +489,48 @@ export async function verifyFlow(page,evidence){
     await page.locator('.saved-item').filter({hasText:'库存补货清单'}).first().getByText('使用').click()
     const version=page.getByLabel('模板版本')
     await version.waitFor()
-    assert.equal(await version.locator('option:checked').innerText(),'v2')
-    await version.selectOption({label:'v1'})
+    assert.equal(await version.locator('option:checked').innerText(),'v2 (最新)')
+    await page.locator('nav a[href="#run"]').click()
+    const market=page.locator('.market-grid')
+    await market.waitFor()
+    const cards=market.locator('.market-card')
+    assert.equal(await cards.count(),2)
+    const stockCard=cards.filter({hasText:'库存补货清单'})
+    for(const text of ['v2','管理员','识别低于补货线的商品','商品','团队共享'])
+      assert.ok((await stockCard.innerText()).includes(text))
+    assert.equal(await stockCard.locator('.sources').innerText(),'商品')
+    const search=page.getByLabel('搜索模板')
+    await search.fill('采购建议')
+    assert.equal(await cards.count(),1)
+    await search.fill('管理员')
+    assert.equal(await cards.count(),2)
+    await search.fill('')
+    await btn('批量打包').click()
+    assert.equal(await cards.count(),1)
+    await btn('仅自己').click()
+    await page.getByText('没有符合条件的模板').waitFor()
+    await btn('自定义版式').click()
+    assert.equal(await cards.count(),2)
+    await btn('团队共享').click()
+    assert.equal(await cards.count(),2)
+    await btn('全部').click()
+    await page.evaluate(()=>window.scrollTo(0,0))
+    await screenshot('market-shared')
+    await page.setViewportSize({width:390,height:844})
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
+    await page.evaluate(async()=>{
+      window.scrollTo(0,0)
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    })
+    await page.screenshot({path:path.join(evidence,'market-mobile.png'),fullPage:true,animations:'disabled'})
+    await page.setViewportSize({width:1440,height:1080})
+    await stockCard.getByText('开始使用').click()
+    assert.deepEqual(await version.locator('option').allTextContents(),['v2 (最新)','v1'])
+    await page.getByText('查看历史版本（2 个版本）').click()
+    await page.locator('.history-row').getByText('增加补货筛选阈值').waitFor()
+    await screenshot('run-history-versions')
+    await btn('v1').click()
+    assert.equal(await version.locator('option:checked').innerText(),'v1')
     assert.equal(await btn('下载参考版式').count(),0)
     async function fresh(key,name){
       const response=await page.request.get(new URL('/api/flows/example?code=DEMO&key='+key,page.url()).href)
@@ -318,13 +538,38 @@ export async function verifyFlow(page,evidence){
       return {name:name+'.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:await response.body()}
     }
     const run=btn('开始试算并预览')
-    await page.getByLabel('上传 商品').setInputFiles(await fresh('stock','本月库存'))
+    // Force offline fallback on this disposable instance, independent of installed models.
+    const url=new URL(page.url()).origin
+    const csrf=await (await page.request.get(url+'/api/csrf')).json()
+    const headers={[csrf.headerName]:csrf.token}
+    const offline=await page.request.post(url+'/api/models',{headers,data:{provider:'OPENAI_COMPAT',name:'隔离体检',
+      modelName:'offline',baseUrl:'http://127.0.0.1:1/v1',isDefault:true}})
+    assert.ok(offline.ok())
+    const model=await offline.json()
+    const stockUpload=page.getByLabel('上传 商品')
+    await stockUpload.setInputFiles(await fresh('orders1','错误的库存表'))
+    await run.click()
+    await page.getByRole('alert').getByText('用 AI 诊断原因').click()
+    await page.locator('.diagnosis .error').first().waitFor()
+    assert.match(await page.locator('.diagnosis').innerText(),/请补充「库存」列/)
+    await screenshot('run-ai-diagnose')
+    await btn('收起').click()
+    assert.ok(await page.locator('.issue').first().isHidden())
+    await btn('清空文件').click()
+    assert.equal(await page.locator('.diagnosis').count(),0)
+    await stockUpload.setInputFiles(await fresh('stock','本月库存'))
+    await btn('AI 检查数据').click()
+    await page.getByText('体检通过',{exact:true}).waitFor()
+    await page.getByText('本地规则引擎',{exact:true}).waitFor()
+    await screenshot('run-ai-pass')
+    assert.ok((await page.request.delete(url+'/api/models/'+model.id,{headers})).ok())
+    console.log('PASS upgrade / marketplace filters / history / local diagnosis ERROR and PASS / mobile width')
     await run.click()
     await page.locator('.runner .paper').getByText('铅笔',{exact:true}).waitFor()
     const [single]=await Promise.all([page.waitForEvent('download'),btn('导出 Excel').click()])
     assert.equal(single.suggestedFilename(),'库存补货清单_v1.xlsx')
     assert.equal(await single.failure(),null)
-    await version.selectOption({label:'v2'})
+    await version.selectOption({label:'v2 (最新)'})
     assert.ok(await run.isDisabled())
     assert.equal(await page.locator('.runner .paper').count(),0)
     await btn('在设计台编辑').click()
@@ -340,18 +585,10 @@ export async function verifyFlow(page,evidence){
     await page.route(endpoint,route=>{
       if(completed)return route.fulfill({status:503,body:'unavailable'})
       completed=true
-      const {threadId,runId}=route.request().postDataJSON()
-      const events=[
-        {type:'RUN_STARTED',threadId,runId},
-        {type:'TEXT_MESSAGE_START',messageId:'reply',role:'assistant'},
-        {type:'TEXT_MESSAGE_CONTENT',messageId:'reply',delta:message},
-        {type:'TEXT_MESSAGE_END',messageId:'reply'},
-        {type:'STATE_SNAPSHOT',snapshot:{proposal:{message}}},
-        {type:'RUN_FINISHED',threadId,runId}
-      ]
-      return route.fulfill({contentType:'text/event-stream',body:events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join('')})
+      return replyToAgent(route,{message})
     })
     const [request]=await Promise.all([page.waitForRequest(endpoint),btn('AI 标注与配置').click()])
+    assert.ok(request.postDataJSON().state.modelId)
     const prompt=request.postDataJSON().messages.at(-1).content
     assert.match(prompt,/返回 bindings/)
     assert.match(prompt,/A8\(合同号\)/)
@@ -368,8 +605,11 @@ export async function verifyFlow(page,evidence){
     assert.equal(await composer.inputValue(),'')
     assert.doesNotMatch(await page.locator('.thread').innerText(),/返回 bindings/)
     const manual='请核对合同金额'
+    const alternate=page.getByLabel('当前模型')
+    await alternate.selectOption({label:'DeepSeek · 数据助手'})
     await composer.fill(manual)
-    await btn('发送要求').click()
+    const [manualRequest]=await Promise.all([page.waitForRequest(endpoint),btn('发送要求').click()])
+    assert.equal(manualRequest.postDataJSON().state.modelId,Number(await alternate.inputValue()))
     await bubble.filter({hasText:manual}).waitFor()
     await page.getByText(/助手连接失败/).waitFor()
     assert.equal(await composer.inputValue(),manual)
@@ -378,7 +618,20 @@ export async function verifyFlow(page,evidence){
     await btn('收起').click()
     console.log('PASS automatic prompt stays in model request / clean failed retry / verbatim manual messages')
 
-    await btn('保存模板').click()
+    await btn('单元格标注').click()
+    await btn('询证函 F2').click()
+    await page.getByLabel('填入方式').selectOption('serial')
+    await page.getByLabel('前缀',{exact:true}).fill('发函编号：')
+    await btn('确认标注').click()
+    await btn('导出设置').click()
+    await page.getByLabel('流水号规则',{exact:true}).selectOption('LETTER_NO')
+    assert.match(await page.getByLabel('文件名规则').inputValue(),/\{流水号\}/)
+    await btn('预览文件清单').click()
+    await page.getByText('发函编号：KDJD-'+new Date().getFullYear()+'-0001',{exact:true}).waitFor()
+    await publish('导入底稿与 FBL5N 明细自动核对并批量生成询证函')
+    const [studio]=await Promise.all([page.waitForEvent('download'),btn('导出 ZIP').click()])
+    const studioPath=path.join(evidence,'studio-serial.zip')
+    await studio.saveAs(studioPath)
     await btn('去使用模板').click()
     await page.getByRole('heading',{name:'企业往来询证函'}).waitFor()
     assert.equal(new URL(page.url()).hash,'#run')
@@ -437,41 +690,10 @@ export async function verifyFlow(page,evidence){
     assert.equal(new URL(page.url()).hash,'#studio')
     console.log('PASS saved versions / drop and append / Excel / three sheets / switched customer / ZIP / mobile / edit')
 
-    // Only the navigation grant is simulated here. Backend tests use an operator-only principal.
-    await page.locator('a[href="#run"]').click()
-    await run.waitFor()
-    await page.route('**/api/access',route=>route.fulfill({json:{operators:['DEMO'],publishers:[]}}))
-    await page.reload()
-    await run.waitFor()
-    assert.equal(await page.locator('a[href="#studio"],a[href="#settings"]').count(),0)
-    assert.equal(await btn('在设计台编辑').count(),0)
-    assert.equal(await btn('＋ 前往设计新模板').count(),0)
-    await page.unroute('**/api/access')
-    await page.reload()
-    await btn('在设计台编辑').waitFor()
-    console.log('PASS operator-only navigation and runner controls')
+    return {studioPath,zipPath}
   }catch(error){
     await screenshot('flow-error')
     console.error((await page.locator('body').innerText()).slice(-1100))
     throw error
   }
-}
-
-export async function verifyHandoff(page){
-  const btn=name=>page.getByRole('button',{name,exact:true})
-  await page.locator('a[href="#studio"]').click()
-  await btn('进入工作台').waitFor()
-  await page.getByLabel('打开模板').selectOption('confirmation')
-  await btn('转入询证函批次').click()
-  await page.getByText(/应收底稿.xlsx/).waitFor()
-  await page.locator('input[type=date]').fill('2026-10-31')
-  const [res]=await Promise.all([page.waitForResponse(r=>new URL(r.url()).pathname==='/api/batches'&&r.request().method()==='POST'),btn('上传并执行预检').click()])
-  assert.equal(res.status(),201)
-  const batch=await res.json()
-  assert.equal(batch.eligibleCount,1)
-  assert.equal(batch.report.letters[0].balance,'1100.00')
-  assert.equal(batch.report.letters[0].ledgerNet,'1100.00')
-  assert.equal(batch.report.letters[0].arLines[0].invoiced,1000)
-  assert.equal(batch.report.letters[0].arLines[1].invoiced,350)
-  console.log('PASS four-file workflow → 2 mapped workbooks → batch 1100.00')
 }

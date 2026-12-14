@@ -42,9 +42,46 @@ class FlowEngineTest {
         var hint=FlowEngine.inspect(input,null,null).get(0);
         assertThat(hint.header()).isEqualTo(2);
         assertThat(hint.fields()).containsExactly("编号","价格");
-        assertThat(FlowEngine.inspect(input,0,1).get(0).fields()).containsExactly("价目表");
+        var changed=FlowEngine.inspect(input,0,1).get(0);
+        assertThat(changed.fields()).containsExactly("价目表");
+        assertThat(changed.rowCount()).isEqualTo(2);
+        assertThat(changed.preview()).containsExactly(new PreviewRow(2,List.of("编号")),new PreviewRow(3,List.of("01")));
         var bad=book("重复.xlsx",new Object[]{"价格","价格"},new Object[]{"01","10"});
         assertThat(FlowEngine.inspect(bad,null,null).get(0).warning()).contains("重复列");
+    }
+    @Test void inspectsMasterWorkpapersWithEvaluatedBalancesAndLimitedPreview() throws IOException {
+        var contracts=FlowEngine.inspect(new Upload("导入底稿.xlsx",FlowMasterExample.contracts()),null,null).get(0);
+        assertThat(contracts.header()).isEqualTo(2);
+        assertThat(contracts.rowCount()).isEqualTo(7);
+        assertThat(contracts.preview()).extracting(PreviewRow::row).containsExactly(3,4,5,6,7,8,9);
+        int balance=contracts.fields().indexOf("应收账款余额");
+        assertThat(contracts.preview()).extracting(r->r.values().get(balance))
+                .containsExactly("100000","300000","20000","200000","200000","350000","1170000");
+
+        var ledger=FlowEngine.inspect(new Upload("FBL5N客户明细账.xlsx",FlowMasterExample.ledger()),null,null).get(0);
+        assertThat(ledger.header()).isEqualTo(1);
+        assertThat(ledger.rowCount()).isEqualTo(13);
+        assertThat(ledger.preview()).hasSize(10);
+        assertThat(ledger.preview().get(0).values()).hasSize(13).contains("BFGY25010211");
+        assertThat(ledger.preview().get(9).row()).isEqualTo(11);
+    }
+    @Test void inspectionSkipsBlanksAndKeepsOtherSheetsReadableWithUnsupportedFormulas() throws IOException {
+        try(var b=new XSSFWorkbook();var out=new ByteArrayOutputStream()){
+            var sheet=b.createSheet("明细");
+            var header=sheet.createRow(0);
+            header.createCell(0).setCellValue("编号");
+            header.createCell(2).setCellValue("金额");
+            sheet.createRow(1).createCell(0).setCellValue("  ");
+            sheet.createRow(3).createCell(2).setCellValue(42);
+            var other=b.createSheet("其他");
+            other.createRow(0).createCell(0).setCellValue("公式");
+            other.createRow(1).createCell(0).setCellFormula("RAND()");
+            b.write(out);
+            var hints=FlowEngine.inspect(new Upload("数据.xlsx",out.toByteArray()),null,null);
+            assertThat(hints.get(0).rowCount()).isEqualTo(1);
+            assertThat(hints.get(0).preview()).containsExactly(new PreviewRow(4,List.of("","42")));
+            assertThat(hints.get(1).preview()).containsExactly(new PreviewRow(2,List.of("—")));
+        }
     }
     @Test void dedupThenNumericSortKeepsLastSourceAndBlanksAtEnd() throws IOException {
         var prices=book("报价.xlsx",new Object[]{"单号","价格"},new Object[]{"A",3},new Object[]{"B",2},

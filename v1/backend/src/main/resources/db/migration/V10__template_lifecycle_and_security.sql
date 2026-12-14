@@ -1,0 +1,4 @@
+ALTER TABLE flow_template ADD COLUMN archived BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE flow_template ADD COLUMN archived_at TIMESTAMP NULL;
+ALTER TABLE flow_template ADD COLUMN archived_by VARCHAR(64) NULL;
+ALTER TABLE ai_model_config MODIFY COLUMN api_key VARCHAR(1024) NULL;

@@ -9,6 +9,7 @@ export class ApiError extends Error {
 
 async function request(path, { method = 'GET', body, accept = 'application/json', csrf } = {}) {
   const headers = new Headers({ Accept: accept })
+  if (typeof body === 'string') headers.set('Content-Type','application/json')
   if (csrf) headers.set(csrf.headerName, csrf.token)
   let response
   try {
@@ -43,13 +44,13 @@ async function json(response) {
 }
 
 const get = async path => json(await request(path))
-const postResponse = async (path, body, accept) => {
+const postResponse = async (path, body, accept, method='POST') => {
   // Fetch a fresh session token for each mutation; never retry a POST automatically.
   const csrf = await get('/api/csrf')
   if (typeof csrf?.headerName !== 'string' || !csrf.headerName || typeof csrf?.token !== 'string' || !csrf.token) {
     throw new ApiError('未取得安全令牌，操作未提交。')
   }
-  return request(path, { method: 'POST', body, csrf, accept })
+  return request(path, { method, body, csrf, accept })
 }
 const post = async (path, body) => json(await postResponse(path, body))
 
@@ -86,10 +87,37 @@ async function saveFile(response, accept, fallback) {
 }
 
 const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+async function mutate(path,method,data){
+  return json(await postResponse('/api/'+path,JSON.stringify(data),'application/json',method))
+}
 export const api = {
+  logout:()=>postResponse('/logout'),
+  models:(all=false)=>get('/api/models'+(all?'?all=true':'')),
+  tags:baseUrl=>get('/api/models/ollama/tags?'+new URLSearchParams({baseUrl})),
+  testModel:id=>mutate('models/'+id+'/test','POST'),
+  serials:()=>get('/api/serials'),
+  users:()=>get('/api/users'),
+  changePassword:data=>mutate('users/me/password','POST',data),
+  saveSetting:(type,data)=>mutate(type+(data.id?'/'+data.id:''),data.id?'PUT':'POST',data),
+  removeSetting:(type,id)=>mutate(type+'/'+id,'DELETE'),
+  flowJobCreate:body=>post('/api/flows/jobs',body),
+  flowRunJobCreate:(id,body)=>post('/api/flows/run/'+id+'/jobs',body),
+  flowJobs:()=>get('/api/flows/jobs'),
+  flowJob:id=>get('/api/flows/jobs/'+id),
+  flowJobCancel:id=>post('/api/flows/jobs/'+id+'/cancel'),
+  storage:()=>get('/api/flows/runs/storage'),
+  cleanup:olderThanDays=>mutate('flows/runs/cleanup','POST',{olderThanDays}),
+  runs:filters=>get('/api/flows/runs?'+new URLSearchParams(filters)),
+  archive:run=>download('/api/flows/runs/'+run.id+'/download',run.outputType==='ZIP'?'application/zip':xlsx,run.outputFilename),
   csrf: () => get('/api/csrf'),
-  flows: code => get('/api/flows?'+new URLSearchParams({code})),
-  runnableFlows: code => get('/api/flows/runnable?'+new URLSearchParams({code})),
+  flows:(code,includeArchived=false)=>get('/api/flows?'+new URLSearchParams({code,includeArchived})),
+  runnableFlows:(code,includeArchived=false)=>get('/api/flows/runnable?'+new URLSearchParams({code,includeArchived})),
+  archiveFlow:(code,id,archived)=>mutate('flows/'+id+'/archive?'+new URLSearchParams({code,archived}),'POST'),
+  deleteFlow:(code,id)=>mutate('flows/'+id+'?'+new URLSearchParams({code}),'DELETE'),
+  cloneFlow:(code,id,data)=>mutate('flows/'+id+'/clone?'+new URLSearchParams({code}),'POST',data),
+  rollbackFlow:(code,id,changeNote)=>mutate('flows/'+id+'/rollback?'+new URLSearchParams({code}),'POST',{changeNote}),
+  diffFlow:(code,id,compareTo)=>get('/api/flows/'+id+'/diff?'+new URLSearchParams({code,compareTo})),
+  runFlowDiagnose: (id,body) => post('/api/flows/run/'+id+'/diagnose',body),
   runFlowTrial: (id,body) => post('/api/flows/run/'+id+'/trial',body),
   runFlowExport: async (id,body) => {
     const response=await postResponse('/api/flows/run/'+id+'/export',body,xlsx+', application/zip')
@@ -119,10 +147,6 @@ export const api = {
   },
   flowTrial: body => post('/api/flows/trial',body),
   flowSave: body => post('/api/flows/save',body),
-  flowFile: async (body,name) => {
-    const res=await postResponse('/api/flows/export',body,xlsx)
-    return new File([await res.blob()],name+'.xlsx',{type:xlsx})
-  },
   flowExport: async body => {
     const split=!!JSON.parse(body.get('plan')).split
     const type=split?'application/zip':xlsx
