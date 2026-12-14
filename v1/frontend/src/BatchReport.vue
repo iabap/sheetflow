@@ -20,7 +20,7 @@ const issueRows=computed(()=>new Set(issues.value.map(i=>[i.source,i.sheet,i.row
         <h2>{{ batch.status === 'GENERATED' ? '生成结果' : '预检结果' }}</h2>
         <p>批次 {{ batch.businessNo || '旧版记录' }} · {{ batch.subjectName }} · 方案版本 {{ batch.version }} · 截止日期 {{ batch.cutoff }}</p>
       </div>
-      <slot name="actions" :eligible-count="eligibleCount" />
+      <slot name="actions" />
     </div>
     <template v-if="report">
       <dl class="metrics">
@@ -37,12 +37,14 @@ const issueRows=computed(()=>new Set(issues.value.map(i=>[i.source,i.sheet,i.row
         <el-table-column prop="customer" label="客户编码" min-width="120" />
         <el-table-column prop="name" label="客户名称" min-width="155" />
         <el-table-column label="合同数" width="70" align="right"><template #default="{row}">{{new Set(row.arLines.map(a=>a.contract).filter(Boolean)).size}}</template></el-table-column>
+        <el-table-column label="已发货" min-width="110" align="right"><template #default="{row}">{{amount(row.shippedAmount)}}</template></el-table-column>
+        <el-table-column label="未发货" min-width="110" align="right"><template #default="{row}">{{amount(row.unshippedAmount)}}</template></el-table-column>
         <el-table-column label="应收余额" min-width="125" align="right"><template #default="{ row }">{{ amount(row.balance) }}</template></el-table-column>
         <el-table-column prop="ledgerRows" label="明细行数" min-width="95" align="right" />
         <el-table-column label="明细净额" min-width="125" align="right"><template #default="{ row }">{{ amount(row.ledgerNet) }}</template></el-table-column>
         <el-table-column label="校验状态" min-width="105"><template #default="{ row }"><span class="status" :class="{pass:row.state==='通过',warn:row.state==='告警',blocked:row.state==='阻断'}">{{row.state}}</span></template></el-table-column>
       </el-table>
-      <p class="hint">未发货 / 已发货金额未拆分，不能将其视为零。勾稽差额仅汇总可核对的合同；存在缺失金额时显示「—」。</p><p v-if="!issues.length" class="issue-empty">异常明细 (0) · 本批次未检出阻断或异常行</p><h3 v-else>异常明细 <small>{{ issues.length }} 条</small></h3>
+      <p class="hint">同函同合同合并后，有发货日期即计入已发货。明细行数为匹配的原流水笔数，明细净额独立核对。</p><p v-if="!issues.length" class="issue-empty">异常明细 (0) · 本批次未检出阻断或异常行</p><h3 v-else>异常明细 <small>{{ issues.length }} 条</small></h3>
       <el-table v-if="issues.length" :data="issues" empty-text="未记录异常" max-height="460">
         <el-table-column prop="rule" label="规则" min-width="140" />
         <el-table-column prop="source" label="来源" min-width="110" />

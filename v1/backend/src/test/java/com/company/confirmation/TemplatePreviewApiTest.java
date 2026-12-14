@@ -61,6 +61,20 @@ class TemplatePreviewApiTest {
         if (dir != null) Files.write(Files.createDirectories(Path.of(dir)).resolve(name), bytes);
     }
 
+    @Test void inlinePreviewUsesPublisherScopeAndDistinguishesSampleFromUpload() throws Exception {
+        mvc.perform(multipart("/api/schemes/template/view").param("profileId", "42")
+                .param("templateMode", "JXLS_3").with(oidcLogin()).with(csrf()))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.sheets[0].name").value("询证函"))
+                .andExpect(jsonPath("$.sheets[1].lines[10].cells[4].text").value("143,000.50"));
+        mvc.perform(multipart("/api/schemes/template/view")
+                .file(new MockMultipartFile("template", "custom.xlsx", XLSX, template(true)))
+                .param("profileId", "42").param("templateMode", "ANCHOR_V1")
+                .with(oidcLogin()).with(csrf())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sheets[0].name").value("合成回函"));
+        verify(service,times(2)).requireTemplatePublisher(any(),eq(42L));
+    }
+
     @Test void alternateLayoutReturnsItsOwnFilledWorkbook() throws Exception {
         byte[] input = template(true);
         submit("validate", input).andExpect(status().isOk()).andExpect(jsonPath("$.valid").value(true))

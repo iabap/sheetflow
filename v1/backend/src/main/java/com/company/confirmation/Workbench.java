@@ -3,6 +3,7 @@ package com.company.confirmation;
 import com.company.confirmation.SecurityConfig.SubjectAccess;
 import com.company.confirmation.excel.ExcelEngine;
 import com.company.confirmation.excel.ExcelEngine.Report;
+import com.company.confirmation.excel.WorkbookView;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -43,11 +44,11 @@ import org.springframework.web.server.ResponseStatusException;
 class Workbench {
     private static final Logger LOG = LoggerFactory.getLogger(Workbench.class);
     private static final String PROFILE = "SELECT p.*,s.code,s.active FROM profile_version p JOIN subject s ON s.id=p.subject_id";
-    private static final String BATCH = "SELECT b.*,p.subject_name,p.version_no,s.code FROM batch b "
+    private static final String BATCH = "SELECT b.*,p.subject_name,p.version_no,p.rules_json,s.code FROM batch b "
             + "JOIN profile_version p ON p.id=b.profile_id JOIN subject s ON s.id=p.subject_id";
     private static final Set<String> COLUMN_KEYS = Set.of("ar.group", "ar.customer", "ar.name", "ar.contract", "ar.amount",
-            "ar.received", "ar.balance", "ar.invoiced", "ar.shipDate", "ledger.customer", "ledger.contract", "ledger.amount",
-            "ledger.account", "ledger.date", "ledger.text");
+            "ar.received", "ar.balance", "ar.invoiced", "ar.shipDate", "ar.zone", "ar.model", "ledger.customer", "ledger.contract", "ledger.amount",
+            "ledger.account", "ledger.date", "ledger.text", "ledger.type", "ledger.voucher", "ledger.reversal");
     private final JdbcTemplate db;
     private final NamedParameterJdbcTemplate named;
     private final ObjectMapper json;
@@ -69,11 +70,22 @@ class Workbench {
                        String accounts, String columns,boolean active,String templateMode,String rules) {}
     private record Profile(ProfileView view, long subjectId, String logoKey, String templateKey, String mode, String anchors,String templateDigest) {}
 
+    byte[] publishedTemplate(Authentication actor, long profileId, String mode) throws IOException {
+        var version = profile(profileId);
+        access.requirePublisher(actor, version.view().subjectCode());
+        if (!mode.equals(version.mode()) || version.templateKey() == null) throw bad("当前版本没有可预览的模板");
+        byte[] bytes = Files.readAllBytes(artifact(version.templateKey()));
+        if ("JXLS_3".equals(mode) && !digest(bytes).equals(version.templateDigest())) throw bad("模板与发布版本不一致");
+        return bytes;
+    }
+
     void requireTemplatePublisher(Authentication actor, long profileId) {
         access.requirePublisher(actor, profile(profileId).view().subjectCode());
     }
     record BatchView(UUID id, String subjectName, long profileId, int version, LocalDate cutoff,
-                     String status, Instant createdAt, Report report,String businessNo,String remark,String createdBy,String subjectCode,Integer eligibleCount,Integer letterCount,String eligibleAmount) {}
+                     String status, Instant createdAt, Report report, String businessNo, String remark,
+                     String createdBy, String subjectCode, Integer eligibleCount, Integer letterCount,
+                     String eligibleAmount, boolean allOrNothing) {}
     private record Batch(BatchView view, String subjectCode, String artifactKey) {}
 
     List<ProfileView> profiles(Authentication actor) {
@@ -109,7 +121,7 @@ class Workbench {
         Profile p = profile(id);
         access.requirePublisher(actor, p.view().subjectCode());
         String mode = requestedMode == null ? p.mode() : requestedMode;
-        if (!Set.of("LEGACY", "ANCHOR_V1","JXLS_3").contains(mode) || !mode.equals(p.mode()) && template == null) throw bad("切换母版模式须上传对应的母版");
+        if (!Set.of("LEGACY", "ANCHOR_V1","JXLS_3").contains(mode) || !mode.equals(p.mode()) && template == null) throw bad("请选择要发布的模板");
         String anchors = p.anchors();
         rules=rules==null?p.view.rules():toJson(ruleMap(rules));
         name = text(name, 100, true);
@@ -123,16 +135,16 @@ class Workbench {
             try {
                 if (mode.equals("JXLS_3")) {
                     var check=com.company.confirmation.excel.JxlsTemplate.validate(template);
-                    if(!check.isValid()) throw bad("JXLS 母版未通过校验，请核对字段、批注及零行/多行样张");
+                    if(!check.isValid()) throw bad("模板未通过校验，请核对字段、批注及零行/多行样张");
                     anchors=toJson(check);
                 } else if (mode.equals("ANCHOR_V1")) {
                     var check = com.company.confirmation.excel.AnchorTemplate.validate(template);
-                    if (!check.isValid()) throw bad("母版校验未通过，请先查看锚点报告");
+                    if (!check.isValid()) throw bad("模板校验未通过，请先查看锚点报告");
                     com.company.confirmation.excel.AnchorTemplate.preview(template);
                     anchors = toJson(check);
                 } else { excel.validateTemplate(new ByteArrayInputStream(template)); anchors=null; }
             }
-            catch (IOException | IllegalArgumentException e) { throw bad("母版不符合内测版模板要求"); }
+            catch (IOException | IllegalArgumentException e) { throw bad("模板不符合内测版模板要求"); }
         }
         db.queryForObject("SELECT id FROM subject WHERE id=? FOR UPDATE", Long.class, p.subjectId());
         Integer last = db.queryForObject("SELECT version_no FROM profile_version WHERE subject_id=? ORDER BY version_no DESC LIMIT 1 FOR UPDATE", Integer.class, p.subjectId());
@@ -146,6 +158,58 @@ class Workbench {
         return created;
     }
 
+    private Report process(byte[] ar, byte[] ledger, Map<String,String> columns, Set<String> accounts,
+                           Map<String,Boolean> rules, boolean jxls) {
+        try {
+            return excel.preview(new ByteArrayInputStream(ar), new ByteArrayInputStream(ledger), columns, accounts,
+                    rules.getOrDefault("warnBalance", false), rules.getOrDefault("blockUnmatched", false),
+                    jxls, ExcelEngine.Processing.from(rules));
+        } catch (ExcelEngine.HeaderMismatch e) {
+            throw new MappingRequired(e);
+        } catch (IOException | IllegalArgumentException e) {
+            throw bad("无法解析输入工作簿，请检查文件、表头和格式");
+        }
+    }
+
+    record TrialContract(int row, String contract, String amount, String received, String balance, String invoiced, String shipDate) {}
+    record TrialPosting(int row, String contract, String date, String account, String type, String amount, String text) {}
+    record Trial(int groups, int blocked, boolean batchBlocked, int issueCount, List<ExcelEngine.Issue> issues,
+                 String group, String customer, int arRows, int ledgerRows, String balance, String net, WorkbookView book,
+                 List<TrialContract> contracts, List<TrialPosting> postings) {}
+
+    Trial trial(Authentication actor, long id, String name, LocalDate cutoff, byte[] ar, byte[] ledger,
+                String columns, String accounts, String config, byte[] template) throws IOException {
+        var profile = profile(id).view();
+        access.requirePublisher(actor, profile.subjectCode());
+        if (cutoff.getYear() < 1900 || cutoff.getYear() > 9999) throw bad("截止日超出支持范围");
+        var rules = ruleMap(config);
+        boolean builtIn = ar == null && ledger == null;
+        if (!builtIn && (ar == null || ledger == null)) throw bad("请同时选择底稿和明细账");
+        var report = process(builtIn ? sample("trial-ar") : ar, builtIn ? sample("trial-ledger") : ledger,
+                builtIn ? Map.of() : columnMap(columns), accountSet(text(accounts, 900, true)), rules, true);
+        var letters = report.letters();
+        int blocked = (int) letters.stream().filter(ExcelEngine.Letter::blocked).count();
+        boolean batchBlocked = blocked > 0 && rules.getOrDefault("allOrNothing", false);
+        var first = letters.stream().filter(l -> !l.blocked()).findFirst().orElse(null);
+        WorkbookView book = null;
+        if (first != null && !batchBlocked) {
+            try {
+                book = WorkbookView.trial(template, first, profile.subjectCode(), text(name, 100, true), cutoff);
+            } catch (IOException | IllegalArgumentException e) {
+                throw bad("无法填入试算结果，请核对模板标注和金额精度");
+            }
+        }
+        return new Trial(letters.size(), blocked, batchBlocked, report.issues().size(), report.issues().stream().limit(10).toList(),
+                first == null ? null : first.group(), first == null ? null : first.name(),
+                first == null ? 0 : first.arLines().size(), first == null ? 0 : first.ledgerRows(),
+                first == null ? null : first.balance().toPlainString(), first == null ? null : first.ledgerNet().toPlainString(), book,
+                book == null ? List.of() : first.arLines().stream().limit(10).map(r -> new TrialContract(r.row(),
+                        r.contract(), r.amount().toPlainString(), r.received().toPlainString(), r.balance().toPlainString(),
+                        r.invoiced() == null ? null : r.invoiced().toPlainString(), r.shipDate())).toList(),
+                book == null ? List.of() : first.ledgerLines().stream().limit(10).map(r -> new TrialPosting(r.row(),
+                        r.contract(), r.date(), r.account(), r.type(), r.amount().toPlainString(), r.text())).toList());
+    }
+
     @Transactional
     public BatchView create(Authentication actor, long id, LocalDate cutoff, byte[] ar, byte[] ledger,String remark,String mapping) {
         Profile selected=profile(id); ProfileView p = selected.view();
@@ -154,12 +218,7 @@ class Workbench {
         if(!p.active()) throw conflict("主体已停用");
         var overrides=new java.util.HashMap<>(columnMap(p.columns())); var adhoc=columnMap(mapping); overrides.putAll(adhoc);
         var rules=ruleMap(p.rules()); remark=text(remark,240,false);
-        Report report;
-        try {
-            report = excel.preview(new ByteArrayInputStream(ar), new ByteArrayInputStream(ledger), overrides, accountSet(p.accounts()),Boolean.TRUE.equals(rules.get("warnBalance")),Boolean.TRUE.equals(rules.get("blockUnmatched")));
-        } catch (ExcelEngine.HeaderMismatch e){throw new MappingRequired(e);} catch (IOException | IllegalArgumentException e) {
-            throw bad("无法解析输入工作簿，请检查文件、表头和格式");
-        }
+        Report report = process(ar, ledger, overrides, accountSet(p.accounts()), rules, "JXLS_3".equals(selected.mode()));
         UUID bid = UUID.randomUUID();
         LocalDate day=LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
         db.update("INSERT INTO batch_sequence(subject_id,business_day,seq) VALUES(?,?,1) ON DUPLICATE KEY UPDATE seq=seq+1",selected.subjectId(),day);
@@ -194,17 +253,19 @@ class Workbench {
         if ("GENERATED".equals(b.view().status())) return b.view();
         BatchView v = b.view();
         if (v.report().letters().stream().allMatch(letter -> letter.blocked())) throw conflict("没有可生成的试跑函件");
+        if (v.allOrNothing() && v.report().letters().stream().anyMatch(letter -> letter.blocked())) {
+            throw conflict("此方案要求整批通过才能生成");
+        }
         Profile p = profile(v.profileId());
-        if(Boolean.TRUE.equals(ruleMap(p.view.rules()).get("allOrNothing")) && v.report().letters().stream().anyMatch(l->l.blocked()))throw conflict("此方案要求整批通过才能生成");
         String key = store(".zip", out -> {
             try (var template = p.templateKey() == null ? null : Files.newInputStream(artifact(p.templateKey()))) {
                 if ("JXLS_3".equals(p.mode())) {
-                    if(template==null)throw new IOException("锁定方案缺少 JXLS 母版");byte[] bytes=template.readAllBytes();
-                    if(!digest(bytes).equals(p.templateDigest()))throw new IOException("母版文件与锁定版本不一致");
+                    if(template==null)throw new IOException("锁定方案缺少模板");byte[] bytes=template.readAllBytes();
+                    if(!digest(bytes).equals(p.templateDigest()))throw new IOException("模板文件与锁定版本不一致");
                     excel.renderJxls(v.report(),p.view().subjectCode(),p.view().subjectName(),v.businessNo(),v.cutoff(),bytes,out);return;
                 }
                 if ("ANCHOR_V1".equals(p.mode())) {
-                    if (template == null) throw new IOException("锁定方案缺少母版");
+                    if (template == null) throw new IOException("锁定方案缺少模板");
                     excel.renderAnchored(v.report(),p.view().subjectName(),v.cutoff(),template.readAllBytes(),out); return;
                 }
                 byte[] logo = p.logoKey() == null ? null : Files.readAllBytes(artifact(p.logoKey()));
@@ -225,14 +286,14 @@ class Workbench {
     }
 
     byte[] export(Authentication actor,UUID id,String kind)throws IOException {
-        if(kind.equals("register")){try(var zip=new java.util.zip.ZipFile(download(actor,id).toFile())){var e=zip.getEntry("测试发函台账.xlsx");if(e==null||e.getSize()<0||e.getSize()>10_000_000)throw missing();try(var in=zip.getInputStream(e)){return in.readAllBytes();}}}
+        if(kind.equals("register")){try(var zip=new java.util.zip.ZipFile(download(actor,id).toFile())){var e=zip.getEntry("发函台账.xlsx");if(e==null)e=zip.getEntry("测试发函台账.xlsx");if(e==null||e.getSize()<0||e.getSize()>10_000_000)throw missing();try(var in=zip.getInputStream(e)){return in.readAllBytes();}}}
         if(!kind.equals("issues"))throw missing();var report=find(actor,id).view.report();try(var w=new org.apache.poi.xssf.usermodel.XSSFWorkbook();var out=new ByteArrayOutputStream()){
             var s=w.createSheet("异常明细");var h=s.createRow(0);var labels=List.of("规则","来源","工作表","原始行号","说明");for(int i=0;i<labels.size();i++)h.createCell(i).setCellValue(labels.get(i));
             int n=1;for(var issue:report.issues()){var r=s.createRow(n++);r.createCell(0).setCellValue(issue.rule());r.createCell(1).setCellValue(issue.source());r.createCell(2).setCellValue(issue.sheet());r.createCell(3).setCellValue(issue.row());r.createCell(4).setCellValue(issue.message());}s.setColumnWidth(4,80*256);w.write(out);return out.toByteArray();}
     }
 
     byte[] sample(String kind) throws IOException {
-        if (!Set.of("ar", "ledger").contains(kind)) throw missing();
+        if (!Set.of("ar", "ledger", "trial-ar", "trial-ledger").contains(kind)) throw missing();
         return excel.sample(kind);
     }
 
@@ -265,7 +326,11 @@ class Workbench {
         }
         return new Batch(new BatchView(UUID.fromString(r.getString("id")), r.getString("subject_name"), r.getLong("profile_id"),
                 r.getInt("version_no"), r.getObject("cutoff", LocalDate.class), r.getString("status"),
-                r.getTimestamp("created_at").toInstant(), report,r.getString("business_no"),r.getString("remark"),r.getString("created_by"),r.getString("code"),r.getObject("eligible_count",Integer.class),r.getObject("letter_count",Integer.class),r.getString("eligible_amount")), r.getString("code"), r.getString("artifact_key"));
+                r.getTimestamp("created_at").toInstant(), report, r.getString("business_no"), r.getString("remark"),
+                r.getString("created_by"), r.getString("code"), r.getObject("eligible_count", Integer.class),
+                r.getObject("letter_count", Integer.class), r.getString("eligible_amount"),
+                Boolean.TRUE.equals(ruleMap(r.getString("rules_json")).get("allOrNothing"))),
+                r.getString("code"), r.getString("artifact_key"));
     }
 
     private void audit(Authentication actor, String subject, String action, String object) {
@@ -312,7 +377,7 @@ class Workbench {
             return out.toByteArray();
         } catch (IOException e) { throw bad("无法解码 PNG"); }
     }
-    private Map<String,Boolean> ruleMap(String value){if(value==null||value.isBlank())return Map.of();try{var node=json.readTree(value);if(!node.isObject()||value.length()>600)throw bad("规则配置无效");var m=new java.util.HashMap<String,Boolean>();var it=node.fields();while(it.hasNext()){var e=it.next();if(!Set.of("warnBalance","blockUnmatched","allOrNothing").contains(e.getKey())||!e.getValue().isBoolean())throw bad("未知规则或规则值无效");m.put(e.getKey(),e.getValue().booleanValue());}return m;}catch(JsonProcessingException e){throw bad("规则 JSON 无效");}}
+    private Map<String,Boolean> ruleMap(String value){if(value==null||value.isBlank())return Map.of();try{var node=json.readTree(value);if(!node.isObject()||value.length()>600)throw bad("规则配置无效");var m=new java.util.HashMap<String,Boolean>();var it=node.fields();while(it.hasNext()){var e=it.next();if(!Set.of("warnBalance","blockUnmatched","allOrNothing","sumInvoices","disableTextMatch","keepLedgerRows").contains(e.getKey())||!e.getValue().isBoolean())throw bad("未知规则或规则值无效");m.put(e.getKey(),e.getValue().booleanValue());}return m;}catch(JsonProcessingException e){throw bad("规则 JSON 无效");}}
     private Map<String,String> columnMap(String value) {
         if (value == null || value.isBlank()) return Map.of();
         if (value.length() > 4000) throw bad("表头配置过长");

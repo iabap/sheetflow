@@ -1,5 +1,7 @@
 package com.company.confirmation;
 
+import com.company.confirmation.excel.WorkbookView;
+import com.company.confirmation.excel.TemplateEditor;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -68,25 +70,102 @@ class WorkbenchController {
     Object validateTemplate(Authentication actor,@RequestParam long profileId,@RequestParam MultipartFile template,@RequestParam(defaultValue="ANCHOR_V1") String templateMode) throws IOException {
         service.requireTemplatePublisher(actor,profileId); requireXlsx(template);
         try {return jxlsMode(templateMode)?com.company.confirmation.excel.JxlsTemplate.validate(template.getBytes()):com.company.confirmation.excel.AnchorTemplate.validate(template.getBytes());}
-        catch (IOException | IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"母版不是受支持的普通 XLSX，请检查文件结构及附件"); }
+        catch (IOException | IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"模板不是受支持的普通 XLSX，请检查文件结构及附件"); }
     }
 
     @PostMapping(path="/schemes/template/preview", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
-    ResponseEntity<byte[]> previewTemplate(Authentication actor,@RequestParam long profileId,@RequestParam MultipartFile template,@RequestParam(defaultValue="ANCHOR_V1") String templateMode,@RequestParam(defaultValue="3") int rows) throws IOException {
-        service.requireTemplatePublisher(actor,profileId); requireXlsx(template);
+    ResponseEntity<byte[]> previewTemplate(Authentication actor, @RequestParam long profileId,
+            @RequestParam(required=false) MultipartFile template, @RequestParam(defaultValue="false") boolean published,
+            @RequestParam(defaultValue="ANCHOR_V1") String templateMode, @RequestParam(defaultValue="3") int rows) throws IOException {
+        byte[] bytes = previewSource(actor, profileId, template, templateMode, published);
         try { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(XLSX)
-                .header(HttpHeaders.CONTENT_DISPOSITION,attachment("合成母版预览.xlsx"))
-                .body(jxlsMode(templateMode)?com.company.confirmation.excel.JxlsTemplate.preview(template.getBytes(),rows):com.company.confirmation.excel.AnchorTemplate.preview(template.getBytes())); }
-        catch (IOException | IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"无法生成样张，请先运行母版校验并核对公式和版式"); }
+                .header(HttpHeaders.CONTENT_DISPOSITION,attachment("询证函预览样张.xlsx"))
+                .body(jxlsMode(templateMode)?com.company.confirmation.excel.JxlsTemplate.preview(bytes,rows):com.company.confirmation.excel.AnchorTemplate.preview(bytes)); }
+        catch (IOException | IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"无法生成样张，请先运行模板校验并核对公式和版式"); }
     }
 
-    private static boolean jxlsMode(String mode){if(mode.equals("JXLS_3"))return true;if(mode.equals("ANCHOR_V1"))return false;throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"未知母版协议");}
+    private static boolean jxlsMode(String mode){if(mode.equals("JXLS_3"))return true;if(mode.equals("ANCHOR_V1"))return false;throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"不支持此模板格式");}
+    private static byte[] standardBytes() throws IOException {
+        try (var in = new org.springframework.core.io.ClassPathResource("templates/jxls-standard.xlsx").getInputStream()) {
+            return in.readAllBytes();
+        }
+    }
+
     @GetMapping("/schemes/template/standard")
-    ResponseEntity<byte[]> standard(Authentication actor,@RequestParam long profileId)throws IOException{
-        service.requireTemplatePublisher(actor,profileId);try(var in=new org.springframework.core.io.ClassPathResource("templates/jxls-standard.xlsx").getInputStream()){
-            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(XLSX).header(HttpHeaders.CONTENT_DISPOSITION,attachment("JXLS标准合成母版.xlsx")).body(in.readAllBytes());}}
+    ResponseEntity<byte[]> standard(Authentication actor, @RequestParam long profileId) throws IOException {
+        service.requireTemplatePublisher(actor, profileId);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(XLSX)
+                .header(HttpHeaders.CONTENT_DISPOSITION, attachment("询证函标准模板.xlsx")).body(standardBytes());
+    }
+
+    @PostMapping(path="/schemes/template/view", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<WorkbookView> viewTemplate(Authentication actor, @RequestParam long profileId,
+            @RequestParam(required=false) MultipartFile template, @RequestParam String templateMode,
+            @RequestParam(defaultValue="false") boolean published, @RequestParam(defaultValue="false") boolean markup,
+            @RequestParam(defaultValue="3") int rows) throws IOException {
+        byte[] bytes = previewSource(actor, profileId, template, templateMode, published);
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(WorkbookView.create(bytes, jxlsMode(templateMode), rows, markup));
+        } catch (IOException | IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无法预览，请核对模板格式、批注和公式");
+        }
+    }
+
+    @PostMapping(path="/schemes/trial", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<Workbench.Trial> trial(Authentication actor, @RequestParam long profileId,
+            @RequestParam String subjectName, @RequestParam @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate cutoff,
+            @RequestParam String columns, @RequestParam String accounts, @RequestParam String rules,
+            @RequestParam(required=false) MultipartFile ar, @RequestParam(required=false) MultipartFile ledger,
+            @RequestParam(required=false) MultipartFile template, @RequestParam(defaultValue="false") boolean published) throws IOException {
+        byte[] source = previewSource(actor, profileId, template, "JXLS_3", published);
+        if (ar != null) requireXlsx(ar);
+        if (ledger != null) requireXlsx(ledger);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.trial(actor, profileId, subjectName,
+                cutoff, optional(ar), optional(ledger), columns, accounts, rules, source));
+    }
+
+    @PostMapping(path="/schemes/template/layout", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<byte[]> importLayout(Authentication actor, @RequestParam long profileId,
+            @RequestParam MultipartFile template) throws IOException {
+        service.requireTemplatePublisher(actor, profileId);
+        requireXlsx(template);
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(XLSX)
+                    .body(TemplateEditor.layout(template.getBytes()));
+        } catch (IOException | RuntimeException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无法导入版式，请检查是否有外部链接、宏、加密或不支持的工作表内容");
+        }
+    }
+
+    @PostMapping(path="/schemes/template/edit", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<byte[]> editTemplate(Authentication actor, @RequestParam long profileId,
+            @RequestParam(required=false) MultipartFile template, @RequestParam(defaultValue="false") boolean published,
+            @RequestPart("edits") java.util.List<TemplateEditor.Edit> edits) throws IOException {
+        byte[] source = previewSource(actor, profileId, template, "JXLS_3", published);
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(XLSX)
+                    .body(TemplateEditor.apply(source, edits));
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
+        } catch (RuntimeException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无法修改该单元格，请检查模板结构和标注位置");
+        }
+    }
+
+    private byte[] previewSource(Authentication actor, long profileId, MultipartFile template,
+                                 String mode, boolean published) throws IOException {
+        if (published && template == null) return service.publishedTemplate(actor, profileId, mode);
+        service.requireTemplatePublisher(actor, profileId);
+        if (published || (template == null && !jxlsMode(mode)))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请指定一份模板");
+        if (template == null) return standardBytes();
+        requireXlsx(template);
+        return template.getBytes();
+    }
+
     private static void requireXlsx(MultipartFile f) {
-        if (f.isEmpty() || f.getOriginalFilename()==null || !f.getOriginalFilename().toLowerCase(java.util.Locale.ROOT).endsWith(".xlsx")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"请选择非空 .xlsx 母版");
+        if (f.isEmpty() || f.getOriginalFilename()==null || !f.getOriginalFilename().toLowerCase(java.util.Locale.ROOT).endsWith(".xlsx")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"请选择非空 .xlsx 模板");
     }
 
     @PostMapping(path="/batches", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -109,7 +188,13 @@ class WorkbenchController {
     Object detail(Authentication actor, @PathVariable UUID id) { return service.detail(actor,id); }
 
     @PostMapping("/batches/{id}/generate")
-    Object generate(Authentication actor, @PathVariable UUID id) throws IOException { return service.generate(actor,id); }
+    Object generate(Authentication actor, @PathVariable UUID id) throws IOException {
+        try {
+            return service.generate(actor, id);
+        } catch (com.company.confirmation.excel.JxlsTemplate.PrecisionException e) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, e.getMessage(), e);
+        }
+    }
 
     @GetMapping("/batches/{id}/download")
     ResponseEntity<FileSystemResource> download(Authentication actor, @PathVariable UUID id) throws IOException {

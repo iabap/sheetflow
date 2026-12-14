@@ -63,11 +63,126 @@ class IsolatedFlowTest {
             byte[] renamed=change(ar,w->w.getSheetAt(0).getRow(2).getCell(6).setCellValue("合成布局余额"));var scan=result(mvc.perform(multipart("/api/batches/inspect").file(f("file",renamed)).param("profileId",""+profile).param("kind","auto").principal(actor)),200);assertEquals("ar",scan.path("kind").asText());assertEquals("ar.balance",scan.at("/missing/0").asText());assertEquals(2,batch(renamed,ledger,"{\"ar.balance\":\"合成布局余额\"}","纠偏").path("eligibleCount").asInt());
             assertEquals(1,work.batches(actor,"DEMO","GENERATED","十月").size());assertTrue(work.batches(actor,"0004",null,null).isEmpty());assertFalse(work.versions(actor,profile).get(0).columns().contains("合成布局余额"));
             byte[] standard=mvc.perform(get("/api/schemes/template/standard").param("profileId",""+profile).principal(actor)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+            int beforeTrial = db.queryForObject("SELECT COUNT(*) FROM batch", Integer.class);
+            var trial = result(mvc.perform(multipart("/api/schemes/trial")
+                    .file(f("ar", renamed)).file(f("ledger", ledger)).file(f("template", standard))
+                    .param("profileId", ""+profile).param("subjectName", "试算主体").param("cutoff", "2026-10-31")
+                    .param("columns", "{\"ar.balance\":\"合成布局余额\"}").param("accounts", "1122010020")
+                    .param("rules", "{\"keepLedgerRows\":true}").principal(actor)), 200);
+            assertEquals("600.00", trial.path("balance").asText());
+            assertEquals(4, trial.at("/contracts/0/row").asInt());
+            assertEquals(2, trial.path("postings").size());
+            assertEquals("设备报表", trial.at("/book/sheets/1/name").asText());
+            assertEquals(beforeTrial, db.queryForObject("SELECT COUNT(*) FROM batch", Integer.class));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->
+                    work.trial(actor("xzf:DEMO:operator"), profile, "试算", java.time.LocalDate.of(2026,10,31),
+                            ar, ledger, "{}", "1122010020", "{}", standard));
+            mvc.perform(multipart("/api/schemes/trial").file(f("ar", ar))
+                    .param("profileId", ""+profile).param("subjectName", "试算主体").param("cutoff", "2026-10-31")
+                    .param("columns", "{}").param("accounts", "1122010020").param("rules", "{}").principal(actor))
+                    .andExpect(status().isBadRequest());
             mvc.perform(multipart("/api/schemes/template/validate").file(f("template",standard)).param("profileId",""+profile).param("templateMode","JXLS_3").principal(actor)).andExpect(status().isOk()).andExpect(jsonPath("$.valid").value(true));
             mvc.perform(multipart("/api/schemes/template/preview").file(f("template",standard)).param("profileId",""+profile).param("templateMode","JXLS_3").param("rows","0").principal(actor)).andExpect(status().isOk());
             var published=result(mvc.perform(multipart("/api/profiles/"+profile+"/versions").file(f("template",standard)).param("templateMode","JXLS_3").param("subjectName","合成主体").param("title","内测").param("accounts","1122010020,2204010020").principal(actor)),201);profile=published.path("id").asLong();assertEquals(3,published.path("version").asInt());var jb=batch(ar,ledger,"{}","JXLS核对");UUID jid=UUID.fromString(jb.path("id").asText());work.generate(actor,jid);
-            try(var zip=new ZipFile(work.download(actor,jid).toFile());var x=new XSSFWorkbook(zip.getInputStream(zip.getEntry("测试样张-001.xlsx")))){assertEquals("0000009001",x.getSheet("函面").getRow(2).getCell(0).getStringCellValue());assertNotNull(zip.getEntry("测试发函台账.xlsx"));}
+            try(var zip=new ZipFile(work.download(actor,jid).toFile());var x=new XSSFWorkbook(zip.getInputStream(zip.getEntry("询证函/TEST-A 合成客户甲-询证函.xlsx")))){assertEquals("客户编码：0000009001",x.getSheet("询证函").getRow(2).getCell(5).getStringCellValue());assertNotNull(zip.getEntry("发函台账.xlsx"));}
             assertArrayEquals(prior,Files.readAllBytes(work.download(actor,old)));
+
+            byte[] largeAr = change(ar, w -> {
+                var sheet = w.getSheetAt(0);
+                for (int i = 0; i < 11; i++) {
+                    var row = sheet.createRow(5 + i);
+                    var values = List.of("TEST-A", "0000009001", "合成客户甲", "LARGE-" + i,
+                            "999999999999.99", "0", "999999999999.99");
+                    for (int j = 0; j < values.size(); j++) row.createCell(j).setCellValue(values.get(j));
+                }
+            });
+            var precision = batch(largeAr, ledger, "{}", "精度阻断");
+            assertEquals(1, precision.path("eligibleCount").asInt());
+            assertEquals("JXLS-PRECISION", precision.at("/report/issues/0/rule").asText());
+            mvc.perform(post("/api/batches/" + precision.path("id").asText() + "/generate").principal(actor))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("GENERATED"));
+
+            var strict = result(mvc.perform(multipart("/api/profiles/" + profile + "/versions")
+                    .param("subjectName", "合成主体").param("title", "内测").param("accounts", "1122010020,2204010020")
+                    .param("rules", "{\"allOrNothing\":true}").principal(actor)), 201);
+            profile = strict.path("id").asLong();
+            var strictBatch = batch(change(ar, w -> w.getSheetAt(0).getRow(3).getCell(6).setCellValue(590)),
+                    ledger, "{}", "整批锁定");
+            assertEquals(1, strictBatch.path("eligibleCount").asInt());
+            String strictId = strictBatch.path("id").asText();
+            mvc.perform(multipart("/api/profiles/" + profile + "/versions").param("subjectName", "合成主体")
+                    .param("title", "内测").param("accounts", "1122010020,2204010020").param("rules", "{}")
+                    .principal(actor)).andExpect(status().isCreated());
+            mvc.perform(get("/api/batches/" + strictId).principal(actor)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.allOrNothing").value(true));
+            mvc.perform(post("/api/batches/" + strictId + "/generate").principal(actor)).andExpect(status().isConflict());
+            mvc.perform(get("/api/batches/" + missing.path("id").asText()).principal(actor)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.allOrNothing").value(false));
+            mvc.perform(post("/api/batches/" + missing.path("id").asText() + "/generate").principal(actor))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("GENERATED"));
+            verifyRunner(db);
         }finally{if(dbp.isAlive()){try(var con=DriverManager.getConnection(url,"root",pw);var st=con.createStatement()){st.execute("SHUTDOWN");}catch(java.sql.SQLException ignored){} if(!dbp.waitFor(15,TimeUnit.SECONDS)) dbp.destroyForcibly().waitFor();} Files.deleteIfExists(init);}
+    }
+
+    private void verifyRunner(JdbcTemplate db) throws Exception {
+        var publisher=actor("xzf:DEMO:publisher");
+        var operator=actor("xzf:DEMO:operator");
+        var other=actor("xzf:0004:operator");
+        var controller=new FlowController(new SecurityConfig.SubjectAccess("groups",false),db,json,new FlowAssistant(json,"unused"));
+        mvc=MockMvcBuilders.standaloneSetup(controller).build();
+        var source=f("source0",controller.example(publisher,"DEMO","orders1").getBody());
+        var layout=f("layout",controller.example(publisher,"DEMO","stock").getBody());
+        for(int i=0;i<4;i++){
+            boolean split=(i&1)!=0,custom=(i&2)!=0;
+            var plan=json.createObjectNode();
+            plan.putArray("sources").addObject().put("name","订单").put("sheet","示例").put("header",1);
+            plan.putArray("steps");
+            plan.putArray("outputs").addObject().put("sheet","订单结果").put("input","订单").putArray("columns");
+            if(split)plan.putObject("split").put("input","订单").put("field","客户编号");
+            if(custom)plan.putArray("bindings").addObject().put("sheet","示例").put("cell","A1")
+                    .put("input","订单").put("field","客户编号").put("mode","first");
+            var save=multipart("/api/flows/save").file(source);
+            if(custom)save.file(layout);
+            mvc.perform(save.param("code","DEMO").param("name","订单/表").param("base",""+i)
+                    .param("plan",plan.toString()).principal(publisher)).andExpect(status().isOk());
+            var list=result(mvc.perform(get("/api/flows/runnable").param("code","DEMO").principal(operator)),200);
+            assertEquals(i+1,list.size());
+            var latest=list.get(0);
+            assertEquals(i+1,latest.get("revision").asInt());
+            assertEquals(custom,latest.get("hasLayout").asBoolean());
+            assertEquals(split,latest.get("split").asBoolean());
+            assertEquals("订单",latest.at("/sources/0/name").asText());
+            assertFalse(latest.has("definition")||latest.has("layout"));
+            String path="/api/flows/run/"+latest.get("id").asLong();
+            for(String action:List.of("/trial","/export")){
+                mvc.perform(multipart(path+action).file(source).param("code","0004").principal(other)).andExpect(status().isBadRequest());
+                mvc.perform(multipart(path+action).file(source).file(layout).param("code","DEMO").principal(operator)).andExpect(status().isBadRequest());
+            }
+            mvc.perform(get(path+"/layout").param("code","0004").principal(other)).andExpect(status().isBadRequest());
+            mvc.perform(get(path+"/layout").param("code","DEMO").principal(operator)).andExpect(status().is(custom?200:400));
+            var preview=result(mvc.perform(multipart(path+"/trial").file(source).param("code","DEMO").param("plan","invalid")
+                    .param("previewIndex",split?"1":"0").principal(operator)),200);
+            assertTrue(preview.path("error").isNull(),preview.toString());
+            assertEquals(custom?"示例":"订单结果",preview.at("/workbook/sheets/0/name").asText());
+            if(split)assertEquals("C02",preview.at("/files/1/key").asText());
+            var download=mvc.perform(multipart(path+"/export").file(source).param("code","DEMO").principal(operator))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var disposition=org.springframework.http.ContentDisposition.parse(download.getHeader("Content-Disposition"));
+            assertEquals("订单_表_v"+(i+1)+(split?".zip":".xlsx"),disposition.getFilename());
+            var bytes=new ByteArrayInputStream(download.getContentAsByteArray());
+            if(split){
+                try(var zip=new ZipInputStream(bytes)){
+                    for(String key:List.of("C01","C02")){
+                        assertTrue(zip.getNextEntry().getName().contains(key));
+                        try(var book=new XSSFWorkbook(new ByteArrayInputStream(zip.readAllBytes()))){
+                            assertEquals(key,book.getSheetAt(0).getRow(custom?0:1).getCell(0).getStringCellValue());
+                        }
+                    }
+                    assertNull(zip.getNextEntry());
+                }
+            }else try(var book=new XSSFWorkbook(bytes)){
+                assertEquals("C01",book.getSheetAt(0).getRow(custom?0:1).getCell(0).getStringCellValue());
+            }
+        }
     }
 }

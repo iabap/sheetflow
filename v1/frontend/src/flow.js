@@ -1,0 +1,412 @@
+export const operations={
+  formula:'Excel 公式',subtotal:'多层分组小计',sort:'排序',dedup:'去重',ledger:'流水余额与小计',
+  group:'分组汇总',join:'关联两表',filter:'筛选行',calc:'计算列',if:'条件分类',append:'纵向追加',select:'选列与改名'
+}
+export const functions={
+  oneToOne:'一对一',oneToMany:'一对多',manyToOne:'多对一',manyToMany:'多对多',asc:'文本升序',desc:'文本降序',numAsc:'数值升序',numDesc:'数值降序',first:'首个非空值',last:'保留末行',
+  sum:'求和',max:'最大值',min:'最小值',avg:'平均值',count:'计数',
+  add:'加',sub:'减',mul:'乘',div:'除',concat:'拼接',coalesce:'为空时填入',
+  eq:'等于',ne:'不等于',in:'属于任一值',notIn:'不属于任一值',contains:'包含',gt:'大于',gte:'大于等于',lt:'小于',lte:'小于等于',empty:'为空',notEmpty:'不为空'
+}
+export const sections={sources:'数据源',steps:'加工步骤',outputs:'输出表'}
+export const source=name=>({name,sheet:'',header:1})
+export const output=(sheet,input)=>({sheet,input,columns:[]})
+export const clone=value=>JSON.parse(JSON.stringify(value))
+export const blank=()=>({instructions:'',sources:[source('数据源 1')],steps:[],outputs:[output('结果','数据源 1')]})
+export const masterGoal=`请用这两份表按 master.xlsx 生成企业往来询证函，每位客户一份。保留已识别的表头，用以下九步处理。
+1. 导入底稿只保留合同号非空的行，排除表尾合计，称为“有效底稿”。
+2. 对有效底稿做“合同汇总”，按询证函编号、SAP代码、客户名称、合同号分组。合同金额、收款合计、应收账款余额分别求和，已开票金额取最大值（同一合同的开票额会重复）。车间发货日期取首个非空值，全空则留空。沿用这五列原名。
+3. 在合同汇总上“计算未开票”，用合同金额减去已开票金额，新增未开票金额。
+4、5. 从“计算未开票”分别筛出车间发货日期非空的“已发货合同”和日期为空的“未发货合同”。
+6. FBL5N客户明细账只保留“总账科目”属于“1122010020,2204010020”任一值的记录，称为“应收预收科目”。
+7. 从应收预收科目保留凭证类型不等于 SA 的行，称为“剔除重分类”。
+8. 将剔除重分类后的记录“按凭证日期排序”，升序。
+9. 用排序结果“逐合同计算余额”，按客户、付款参考分组，逐笔计算总帐金额，正数记借方、负数记贷方，摘要列用“文本”，每份合同的小计也写在“文本”列。
+只输出“合同与开票”和“合同流水”，分别取“计算未开票”和“逐合同计算余额”的全部列。
+模板标注共 16 处，保留原公式。
+询证函填四个单值。F2 取“计算未开票”首行的询证函编号，B3 取“计算未开票”首行的客户名称。F10 对已发货合同的应收账款余额求和，F12 对未发货合同的应收账款余额求和。
+设备报表逐行展开“计算未开票”，A8 合同号，B8 留空，C8 合同金额，D8 收款合计，E8 应收账款余额，F8 已开票金额，G8 未开票金额。
+往来明细第 8 行只用“逐合同计算余额”逐行展开。A8 取“凭证日期”，B8 取“文本”。取这一步新增的三列，C8 填“借方”，D8 填“贷方”，E8 填“滚动余额”。
+往来明细 E9 填一个合计值，对“剔除重分类”的总帐金额求和。
+以“计算未开票”的 SAP代码 分文件，文件名用 {客户名称}_{分组}_询证函。“逐合同计算余额”和“剔除重分类”均用客户列对应 SAP代码。请注意原表的“总账科目”和“总帐金额”用字不同。`
+const equipment='计算未开票',ledger='逐合同计算余额'
+export const examples={
+ master:{
+  title:'企业往来询证函',layout:'master',
+  files:[[['masterImport','导入底稿']],[['masterFbl5n','FBL5N客户明细账']]],
+  plan:{instructions:masterGoal,sources:[{...source('导入底稿'),header:2},source('FBL5N客户明细账')],
+    steps:[
+      {name:'有效底稿',op:'filter',input:'导入底稿',field:'合同号',fn:'notEmpty',constant:true,arg:''},
+      {name:'合同汇总',op:'group',input:'有效底稿',keys:['询证函编号','SAP代码','客户名称','合同号'],
+        metrics:[['合同金额','sum'],['收款合计','sum'],['应收账款余额','sum'],['已开票金额','max'],['车间发货日期','first']].map(([field,fn])=>({field,fn,as:field}))},
+      {name:equipment,op:'calc',input:'合同汇总',field:'合同金额',fn:'sub',constant:false,arg:'已开票金额',as:'未开票金额'},
+      {name:'已发货合同',op:'filter',input:equipment,field:'车间发货日期',fn:'notEmpty',arg:'',constant:true},
+      {name:'未发货合同',op:'filter',input:equipment,field:'车间发货日期',fn:'empty',arg:'',constant:true},
+      {name:'应收预收科目',op:'filter',input:'FBL5N客户明细账',field:'总账科目',fn:'in',arg:'1122010020,2204010020',constant:true},
+      {name:'剔除重分类',op:'filter',input:'应收预收科目',field:'凭证类型',fn:'ne',arg:'SA',constant:true},
+      {name:'按凭证日期排序',op:'sort',input:'剔除重分类',field:'凭证日期',fn:'asc'},
+      {name:ledger,op:'ledger',input:'按凭证日期排序',keys:['客户','付款参考'],field:'总帐金额',arg:'文本'}
+    ],
+    outputs:[output('合同与开票',equipment),output('合同流水',ledger)],
+    split:{input:equipment,field:'SAP代码',pattern:'{客户名称}_{分组}_询证函',keys:{[ledger]:'客户',剔除重分类:'客户'}},
+    bindings:[
+      ['询证函','F2',equipment,'询证函编号','first'],['询证函','B3',equipment,'客户名称','first'],
+      ['询证函','F10','已发货合同','应收账款余额','sum'],['询证函','F12','未发货合同','应收账款余额','sum'],
+      ...['合同号','合同金额','收款合计','应收账款余额','已开票金额','未开票金额'].map((f,i)=>['设备报表','ACDEFG'[i]+'8',equipment,f,'rows']),
+      ...['凭证日期','文本','借方','贷方','滚动余额'].map((f,i)=>['往来明细','ABCDE'[i]+'8',ledger,f,'rows']),
+      ['往来明细','E9','剔除重分类','总帐金额','sum']
+    ].map(([sheet,cell,input,field,mode])=>({sheet,cell,input,field,mode}))
+  }
+ },
+ sales:{
+  title:'销售与回款核对',
+  files:[[['orders1','一月订单'],['orders2','二月订单']],[['receipts','回款记录']],[['clients','客户名册']]],
+  plan:{instructions:'核对客户订单和回款。按客户编号汇总后再关联，重点检查未收款项。',
+   sources:['订单','回款','客户名册'].map(source),
+   steps:[
+    {name:'订单汇总',op:'group',input:'订单',keys:['客户编号'],metrics:[{field:'订单金额',fn:'sum',as:'销售额'}]},
+    {name:'回款汇总',op:'group',input:'回款',keys:['客户编号'],metrics:[{field:'收款金额',fn:'sum',as:'已收款'}]},
+    {name:'核对回款',op:'join',input:'订单汇总',right:'回款汇总',keys:['客户编号'],match:['客户编号']},
+    {name:'补充客户信息',op:'join',input:'核对回款',right:'客户名册',keys:['客户编号'],match:['编码']},
+    {name:'计算未收款',op:'calc',input:'补充客户信息',field:'销售额',fn:'sub',arg:'已收款',constant:false,as:'未收款'}
+   ],outputs:[output('客户回款表','计算未收款'),output('订单明细','订单')]
+  }
+ },
+ confirmation:{
+  title:'询证函底稿整理',files:[[['contractA','一部底稿'],['contractB','二部底稿']],[['invoice','开票记录']],[['ledger','往来明细']]],
+  plan:{instructions:'按客户与合同号汇总开票记录，和底稿逐一关联。保留函组编号及明细账字段。',
+    sources:['合同底稿','开票记录','往来明细'].map(source),
+    steps:[
+      {name:'按合同汇总开票',op:'group',input:'开票记录',keys:['客户','合同号'],metrics:[{field:'开票金额',fn:'sum',as:'已开票金额'}]},
+      {name:'补充开票金额',op:'join',input:'合同底稿',right:'按合同汇总开票',keys:['SAP代码','合同号'],match:['客户','合同号']}
+    ],outputs:[output('应收底稿','补充开票金额'),output('客户明细账','往来明细')]
+  }
+ },
+ stock:{
+  title:'库存补货清单',files:[[['stock','商品库存']]],
+  plan:{instructions:'协助采购人员分析库存，只列出低于补货线的商品。',sources:[source('商品')],
+   steps:[{name:'库存不足',op:'filter',input:'商品',field:'库存',fn:'lt',arg:'补货线',constant:false},
+    {name:'建议补货',op:'calc',input:'库存不足',field:'补货线',fn:'sub',arg:'库存',constant:false,as:'补货数量'}],
+   outputs:[output('采购建议','建议补货')]
+  }
+ }
+}
+
+examples.statement={
+  title:'分客户生成对账单',files:examples.sales.files,layout:'statement',
+  plan:{...clone(examples.sales.plan),
+    split:{input:'计算未收款',field:'客户编号',pattern:'{序号}_{分组}_{客户名称}_对账单',keys:{}},
+    bindings:[
+      ['B2','计算未收款','客户编号','first'],['B3','计算未收款','客户名称','first'],
+      ['A6','订单','商品','rows'],['B6','订单','订单金额','rows'],
+      ['A10','回款','客户编号','rows'],['B10','回款','收款金额','rows']
+    ].map(([cell,input,field,mode])=>({sheet:'客户对账单',cell,input,field,mode}))
+  }
+}
+
+export function newStep(op,name,input,right){
+  const step={name,op,input}
+  if(op==='formula')return {...step,arg:'',as:name}
+  if(op==='subtotal')return {...step,keys:[],match:[],field:''}
+  if(op==='ledger')return {...step,keys:[],field:'',arg:''}
+  if(op==='sort')return {...step,field:'',fn:'numDesc'}
+  if(op==='dedup')return {...step,keys:[],fn:'first'}
+  if(op==='group')return {...step,keys:[],metrics:[{field:'',as:'合计',fn:'sum'}]}
+  if(op==='join')return {...step,right,fn:'oneToOne',keys:[''],match:['']}
+  if(op==='append')return {...step,right}
+  if(op==='select')return {...step,metrics:[]}
+  if(op==='calc')return {...step,field:'',fn:'add',arg:'',constant:false,as:name}
+  return {...step,field:'',fn:'eq',constant:true,arg:'',...(op==='if'?{yes:'是',no:'否',as:name}:{})}
+}
+
+export function rename(plan,from,to){
+  if(!from || from===to)return
+  if(plan.split){
+    if(plan.split.input===from)plan.split.input=to
+    plan.split.keys=Object.fromEntries(Object.entries(plan.split.keys||{}).map(([k,v])=>[k===from?to:k,v]))
+  }
+  for(const item of [...plan.steps,...plan.outputs,...(plan.bindings||[])]){
+    if(item.input===from)item.input=to
+    if(item.right===from)item.right=to
+  }
+}
+
+// Only reconcile a variant spelling when exactly one real column matches.
+function fieldSpelling(columns,name){
+  if(!columns||!name||columns.includes(name)||!/[帐账]/.test(name))return name
+  const matches=columns.filter(c=>c?.replaceAll('帐','账')===name.replaceAll('帐','账'))
+  return matches.length===1?matches[0]:name
+}
+
+export function normalizeProposal(changes,plan,fields){
+  if(changes.split&&plan){
+    const next=applyProposal(plan,changes)
+    const split=next.split
+    const referenced=new Set([...next.outputs,...(next.bindings||[])].map(item=>item.input))
+    const stages=new Set([...next.sources,...next.steps].map(s=>s.name))
+    const stage=name=>stages.has(name)?name:next.outputs.find(o=>o.sheet===name)?.input||name
+    split.input=stage(split.input)
+    split.pattern=split.pattern||'{序号}_{分组}'
+    const keys=new Map()
+    for(const [name,field] of Object.entries(split.keys||{})){
+      const input=stage(name)
+      if(input===split.input||!referenced.has(input))continue
+      if(keys.has(input)&&keys.get(input)!==field)throw Error('拆分字段冲突，请核对「'+input+'」')
+      keys.set(input,field)
+    }
+    split.keys=Object.fromEntries(keys)
+    changes={...changes,split}
+  }
+  if(!changes.steps?.length)return changes
+  const columns=fields?projectedFields(plan,fields,changes):{}
+  const steps=changes.steps.map(s=>{
+    if(s.field)s={...s,field:fieldSpelling(columns[s.input],s.field)}
+    if(s.op==='group'&&s.metrics)return {...s,metrics:s.metrics.map(c=>c.as==null&&c.field?{...c,as:c.field}:c)}
+    if(s.op!=='join'||!s.keys?.length||!s.match?.length)return s
+    // A repeated copy of the same single join key adds no condition.
+    if(new Set(s.keys).size===1&&new Set(s.match).size===1)
+      return {...s,keys:[s.keys[0]],match:[s.match[0]]}
+    return s
+  })
+  return {...changes,steps}
+}
+
+export function applyProposal(plan,changes){
+  const next=clone(plan)
+  if(changes.split)next.split=clone(changes.split)
+  if(changes.replaceOutputs&&changes.outputs?.length)next.outputs=[]
+  for(const section of Object.keys(sections)){
+    const key=section==='outputs'?'sheet':'name'
+    for(const item of changes[section]||[]){
+      const index=next[section].findIndex(v=>v[key]===item[key])
+      let value=clone(item)
+      if(section==='sources')value={...source(item.name),...value}
+      if(section==='outputs')value={...output(item.sheet,item.input),...value}
+      if(section==='steps')value={...newStep(item.op,item.name,item.input,item.right),...value}
+      if(index<0)next[section].push(value)
+      else next[section][index]=value
+    }
+  }
+  for(const binding of changes.bindings||[]){
+    const list=next.bindings??=[]
+    const i=list.findIndex(b=>b.sheet===binding.sheet&&b.cell===binding.cell)
+    if(i<0)list.push(clone(binding))
+    else list[i]=clone(binding)
+  }
+  return next
+}
+
+export const modes={rows:'逐行展开',first:'首行值',sum:'合计',count:'行数'}
+
+// Check proposed field names before the server runs the actual calculations.
+export function projectedFields(plan,fields,proposal){
+  const columns=Object.assign(Object.create(null),fields)
+  for(const s of applyProposal(plan,proposal).steps){
+    const left=columns[s.input]
+    if(!left)continue
+    let names=left
+    if(['calc','if','formula'].includes(s.op))names=[...left,s.as]
+    if(s.op==='ledger')names=[...left,'借方','贷方','滚动余额']
+    if(s.op==='select'&&s.metrics?.length)names=s.metrics.map(c=>c.as||c.field)
+    if(s.op==='group')names=[...(s.keys||[]),...(s.metrics||[]).map(c=>c.as)]
+    if(s.op==='join'&&columns[s.right]){
+      const extra=columns[s.right].filter(f=>!s.match?.includes(f))
+      names=[...left,...extra.map(f=>left.includes(f)?s.right+'.'+f:f)]
+    }
+    columns[s.name]=names
+  }
+  return columns
+}
+
+export function suggestionProblem(book,b,columns,marks,automatic){
+  const reason=bindingProblem(book,b,true)
+  if(reason)return reason
+  if(!columns[b.input]?.includes(b.field))return '取值表中没有这个字段，请先指定来源或计算步骤'
+  if(automatic&&b.mode==='rows'&&marks.some(v=>v.sheet===b.sheet&&v.cell!==b.cell&&v.mode==='rows'&&rowNumber(v)===rowNumber(b)&&
+    v.input===b.input&&v.field===b.field&&!bindingProblem(book,v,true)))
+    return '同一个字段被分配到多个明细列，请说明各列的取值规则'
+  return ''
+}
+
+// An output is a projection of a stage. Resolve it to the actual field before
+// showing the suggestion. Only calc/if/formula preserve both row order and all inputs.
+export function resolveBindingSources(plan,fields,proposal){
+  if(!proposal?.bindings?.length)return proposal
+  const next=applyProposal(plan,proposal)
+  const marks=proposal.bindings.map(b=>{
+    if(Object.hasOwn(fields,b.input))return {...b,field:fieldSpelling(fields[b.input],b.field)}
+    const out=next.outputs.find(o=>o.sheet===b.input)
+    if(!out)return {...b}
+    const col=out.columns?.find(c=>c.as===b.field)
+    return {...b,input:out.input,field:col?.field||b.field}
+  })
+  for(const rows of detailBands(marks)){
+    if(new Set(rows.map(b=>b.input)).size<2)continue
+    for(const candidate of rows){
+      const upstream=new Set([candidate.input])
+      let step=next.steps.find(s=>s.name===candidate.input)
+      while(step&&['calc','if','formula'].includes(step.op)&&!upstream.has(step.input)){
+        upstream.add(step.input)
+        step=next.steps.find(s=>s.name===step.input)
+      }
+      if(rows.every(b=>upstream.has(b.input))){
+        for(const b of rows)b.input=candidate.input
+        break
+      }
+    }
+  }
+  return {...proposal,bindings:marks}
+}
+
+const placeholder=value=>/^x{2,}/i.test(value)&&!/(合计|小计|汇总|总计)/.test(value)
+const rowNumber=b=>Number(b.cell.match(/\d+$/)[0])
+export function detailBands(marks){
+  const bands=new Map()
+  for(const b of marks){
+    if(b.mode!=='rows')continue
+    const key=JSON.stringify([b.sheet,rowNumber(b)])
+    if(!bands.has(key))bands.set(key,[])
+    bands.get(key).push(b)
+  }
+  return [...bands.values()].sort((a,b)=>rowNumber(a[0])-rowNumber(b[0]))
+}
+
+// For a one-click suggestion, match a unique header row against the chosen stage.
+// Never infer a different stage, override manual annotations or reinterpret a custom prompt.
+export function matchDetailHeaders(book,fields,plan,proposal){
+  if(!book||!proposal?.bindings||!proposal.bindings.length)return proposal
+  let marks=proposal.bindings.map(b=>{
+    const target=book.sheets.find(s=>s.name===b.sheet)?.lines.flatMap(l=>l.cells).find(c=>c.address===b.cell)
+    return b.mode==='rows'&&placeholder(target?.text.trim())?{...b,mode:'first'}:b
+  })
+  for(const sheet of book.sheets){
+    const same=b=>b.sheet===sheet.name
+    const existing=(plan.bindings||[]).filter(same)
+    const bands=detailBands([...existing,...marks.filter(same)])
+    for(const rows of bands.length?bands:[[]]){
+      const output=proposal.outputs?.find(s=>s.sheet===sheet.name)||plan.outputs.find(s=>s.sheet===sheet.name)
+      const input=rows[0]?.input||output?.input
+      if(!Object.hasOwn(fields,input)||rows.some(b=>b.input!==input))continue
+      const candidates=[]
+      for(const [i,line] of sheet.lines.entries()){
+        if(!sheet.lines[i+1]||rows.some(b=>rowNumber(b)!==i+2))continue
+        const headers=line.cells.filter(c=>c.across===1&&c.down===1&&fields[input].includes(c.text.trim()))
+        if(headers.length>=2&&new Set(headers.map(c=>c.text.trim())).size===headers.length)candidates.push({i,headers})
+      }
+      if(candidates.length!==1)continue
+      const {i,headers}=candidates[0]
+      for(const h of headers){
+        const cell=h.address.replace(/\d+$/,String(i+2))
+        const b={sheet:sheet.name,cell,input,field:h.text.trim(),mode:'rows'}
+        if(existing.some(v=>v.cell===cell)||bindingProblem(book,b,true))continue
+        marks=marks.filter(v=>!same(v)||v.cell!==cell)
+        marks.push(b)
+      }
+    }
+  }
+  return {...proposal,bindings:marks}
+}
+
+export function layoutHints(book){
+  if(!book)return []
+  return book.sheets.map(s=>{
+    const labels={},formulas=[],merges=[]
+    for(const row of s.lines)for(const c of row.cells){
+      const text=c.text.trim().replace(/\d{4}[.\/-]\d{1,2}[.\/-]\d{1,2}/g,'…')
+      if(c.across>1||c.down>1)merges.push([c.address,c.across,c.down])
+      if(text.startsWith('='))formulas.push(c.address)
+      else if(text && text.length<=24 && !/[0-9]{4,}|@|公司|联系人|电话|地址|邮编/.test(text) && !/^[-+.,…0-9% ]+$/.test(text)
+        && Object.keys(labels).length<65)labels[c.address]=text
+    }
+    return {sheet:s.name,rows:s.lines.length,columns:s.widths.length,labels,formulas:formulas.slice(0,60),merges:merges.slice(0,40)}
+  })
+}
+
+// Give the model the actual destination coordinates, not just the labels above them.
+export function layoutPrompt(book){
+  const hints=layoutHints(book)
+  const lines=['复用已有步骤，按下面的模板位置逐表建议标注，返回 bindings。明细用 rows 逐列对应表头，优先用已有加工结果，必要时增加计算步骤。保留已有公式和输出，不另加合计。跳过不确定的字段。']
+  for(const [i,s] of book.sheets.entries()){
+    const labels=hints[i].labels
+    const placeholders=Object.entries(labels).filter(([,v])=>placeholder(v))
+    if(placeholders.length)lines.push(s.name+'：首行值 first '+placeholders.map(([k,v])=>k+'('+v+')').join('、')+'。')
+    for(let j=0;j<s.lines.length-1;j++){
+      const next=s.lines[j+1].cells
+      if(next.some(c=>c.across>1||c.down>1))continue
+      const targets=[]
+      for(const c of s.lines[j].cells){
+        const label=labels[c.address]
+        if(!label||/[:：]/.test(label)||c.across>1||c.down>1)continue
+        const dest=c.address.replace(/\d+$/,String(j+2))
+        if(next.some(d=>d.address===dest&&!d.text.trim()))targets.push(dest+'('+label+')')
+      }
+      if(targets.length>=2)lines.push(s.name+'：明细 '+targets.join('、')+'。')
+    }
+  }
+  return lines.join('\n').slice(0,1500)
+}
+export function bindingProblem(book,b,automatic=false){
+  const sh=book?.sheets.find(s=>s.name===b.sheet)
+  const target=sh?.lines.flatMap(r=>r.cells).find(c=>c.address===b.cell)
+  if(!target)return '位置不在可标注范围内'
+  const value=target.text.trim()
+  const row=Number(b.cell.match(/\d+/)[0])-1
+  if(value.startsWith('='))return '此处已有公式，请选择空白格'
+  if(automatic&&value&&!placeholder(value))return '此处已有内容，如需替换请手动标注'
+  if(automatic&&b.mode==='sum'){
+    const column=b.cell.match(/^[A-Z]+/)[0]
+    const before=sh.lines[row-1]
+    // Adjacent sections may each have their own subtotal immediately below the input.
+    const next=sh.lines[row+1]?.cells.find(c=>c.address===column+(row+2))
+    const ownSubtotal=next?.text.replaceAll('$','').toUpperCase()==='=SUM('+b.cell+':'+b.cell+')'
+    if(!ownSubtotal&&before?.cells.some(c=>c.address===column+row&&c.text.startsWith('=SUM(')))
+      return '上一行已有合计公式'
+  }
+  if(b.mode==='rows'){
+    const merged=sh.lines.some((line,i)=>i<=row&&line.cells.some(c=>
+      (c.across>1||c.down>1)&&i+c.down>row))
+    if(merged)return '明细样板行不能包含合并区域'
+  }
+  return ''
+}
+export function description(s){
+  if(s.sheet!==undefined && !s.op)return s.input?'输出 '+s.input+' · '+(s.columns?.map(c=>c.as||c.field).join('、')||'全部列'):(s.sheet||'第一张表')+' · 第 '+s.header+' 行表头'
+  const fn=functions[s.fn]||''
+  if(s.op==='formula')return s.input+' 用 '+s.arg+' 计算「'+s.as+'」'
+  if(s.op==='subtotal')return s.input+' 按 '+s.keys?.join(' → ')+' 逐层小计 '+s.match?.join('、')
+  if(s.op==='ledger')return s.input+' 按 '+(s.keys||[]).join('、')+' 逐笔累计「'+s.field+'」，正数记借方、负数记贷方，每组末尾加小计'
+  if(s.op==='dedup')return s.input+' 按 '+(s.keys||[]).join('、')+' 去重，'+(s.fn==='first'?'保留首行':fn)
+  if(s.op==='group')return s.input+' 按 '+(s.keys?.join('、')||'全表')+' 汇总 '+s.metrics?.map(c=>(c.field||'行')+functions[c.fn]+' → '+c.as).join('，')
+  if(s.op==='join')return s.input+' 与 '+s.right+' 按 '+s.keys?.join('、')+' = '+s.match?.join('、')+' '+(fn||'一对一')+'关联'
+  if(s.op==='append')return s.input+' + '+s.right
+  if(s.op==='select')return s.input+' · '+s.metrics?.map(c=>c.field+' → '+(c.as||c.field)).join('，')
+  return [s.input,s.field,fn,s.constant?'“'+(s.arg??'')+'”':s.arg,s.op==='if'?s.yes+' / '+s.no:'',s.as?'→ '+s.as:''].filter(Boolean).join(' ')
+}
+
+// Compare normalized values for display only. The server still verifies the full proposed configuration.
+function canonical(value){
+  if(Array.isArray(value))return value.map(canonical)
+  if(!value||typeof value!=='object')return value
+  const entries=Object.entries(value).filter(([,v])=>v!=null).sort(([a],[b])=>a.localeCompare(b))
+  return Object.fromEntries(entries.map(([k,v])=>[k,canonical(v)]))
+}
+export function reviewChanges(plan,patch){
+  const same=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b))
+  const kept=[],changed={}
+  for(const key of [...Object.keys(sections),'bindings']){
+    const id=v=>key==='outputs'?v.sheet:key==='bindings'?v.sheet+'!'+v.cell:v.name
+    const previous=new Map((plan[key]||[]).map(v=>[id(v),v]))
+    const normalize=v=>key==='steps'?{...newStep(v.op,v.name,v.input,v.right),...v}:v
+    changed[key]=(patch[key]||[]).filter(v=>{
+      const old=previous.get(id(v))
+      if(!old||!same(normalize(old),normalize(v)))return true
+      kept.push(id(v));return false
+    })
+  }
+  if(patch.split){
+    if(same(plan.split,patch.split))kept.push('文件分组与命名')
+    else changed.split=patch.split
+  }
+  const removed=patch.replaceOutputs?plan.outputs.filter(o=>!patch.outputs.some(v=>v.sheet===o.sheet)):[]
+  return {changed,kept,removed}
+}

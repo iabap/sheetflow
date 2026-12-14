@@ -1,0 +1,146 @@
+<script setup>
+import {computed} from 'vue'
+import {functions,operations} from './flow.js'
+const props=defineProps({section:String,item:Object,tables:Array,fields:Object,files:Array})
+const emit=defineEmits(['rename','files','remove-file','op'])
+const left=computed(()=>props.fields[props.item.input]||[])
+const right=computed(()=>props.fields[props.item.right]||[])
+const methods=computed(()=>props.item.op==='calc'?['add','sub','mul','div','coalesce','concat']:['eq','ne','gt','gte','lt','lte','contains','in','notIn','empty','notEmpty'])
+const cols=computed(()=>props.section==='outputs'?props.item.columns:props.item.metrics)
+function download(file){
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(file);link.download=file.name;link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+}
+function move(list,i,d){
+  if(i+d<0 || i+d>=list.length)return
+  list.splice(i+d,0,list.splice(i,1)[0])
+}
+function addCol(){
+  const list=cols.value
+  const field=left.value.find(f=>!list.some(c=>c.field===f))||''
+  list.push(props.item.op==='group'?{field,fn:'sum',as:field+'合计'}:{field,as:''})
+}
+</script>
+<template>
+<div class="editor">
+  <div class="grid">
+    <label v-if="section==='outputs'">工作表名称<input v-model="item.sheet" maxlength="31"></label>
+    <label v-else>{{section==='steps'?'步骤名称':'数据源名称'}}<input :value="item.name" maxlength="80" @change="emit('rename',$event.target.value.trim());$event.target.value=item.name"></label>
+    <template v-if="section==='sources'">
+      <label>工作表名称<input v-model="item.sheet" placeholder="留空取第一张表"></label>
+      <label>表头行号<input v-model.number="item.header" type="number" min="1" max="100"></label>
+    </template>
+    <template v-else>
+      <label v-if="section==='steps'">操作<select :value="item.op" @change="emit('op',$event.target.value)"><option v-for="(label,key) in operations" :value="key" :key="key">{{label}}</option></select></label>
+      <label>{{item.op==='join'?'左表':'输入表'}}<select v-model="item.input"><option v-for="t in tables" :key="t">{{t}}</option></select></label>
+      <label v-if="['join','append'].includes(item.op)">右表<select v-model="item.right"><option v-for="t in tables" :key="t">{{t}}</option></select></label>
+    </template>
+  </div>
+  <template v-if="section==='sources'">
+    <label class="source-drop" @dragover.prevent @drop.prevent="emit('files',[...$event.dataTransfer.files])">
+      <input type="file" class="sr-file" multiple accept=".xlsx" :aria-label="'为'+item.name+'选择文件'" @change="emit('files',[...$event.target.files]);$event.target.value=''">
+      选择或拖入 Excel 文件
+      <small>同一数据源可追加多份同列名的 .xlsx。单份最多 5 MB，合计最多 15 MB。</small>
+    </label>
+    <div v-for="(file,i) in files" :key="i" class="line">
+      <button class="link" :title="'下载 '+file.name" @click="download(file)">{{file.name}} ↓</button>
+      <button class="link" @click="emit('remove-file',i)">移除</button>
+    </div>
+  </template>
+  <template v-if="item.op==='join'">
+    <div v-for="(_,i) in item.keys" :key="i" class="line">
+      <input v-model="item.keys[i]" list="left-fields" placeholder="左表字段" aria-label="左表字段">
+      <span>对应</span>
+      <input v-model="item.match[i]" list="right-fields" placeholder="右表字段" aria-label="右表字段">
+      <button class="link" @click="item.keys.splice(i,1);item.match.splice(i,1)">移除</button>
+    </div>
+    <button class="link" @click="item.keys.push('');item.match.push('')">＋ 添加关联条件</button>
+    <div class="line"><label>匹配方式 <select :value="item.fn||'oneToOne'" @change="item.fn=$event.target.value">
+      <option v-for="k in ['oneToOne','oneToMany','manyToOne','manyToMany']" :key="k" :value="k">{{functions[k]}}</option>
+    </select></label></div>
+    <p>保留全部左表记录。{{item.fn==='manyToMany'?'同一编号左边 2 行、右边 3 行会生成 6 行，金额可能重复。':item.fn==='oneToMany'?'一条主记录可匹配多条明细，主记录金额将重复出现。':item.fn==='manyToOne'?'多条明细可匹配同一条主记录，右表金额将重复出现。':'同一编号只匹配一次，重复时停止试算。'}}</p>
+  </template>
+  <p v-if="item.op==='append'">两张表按列名对齐，保留全部行。需要统一列名时，先添加「选列与改名」。</p>
+  <div class="grid second" v-if="item.op==='sort'">
+    <label>排序列<input list="left-fields" v-model="item.field"></label>
+    <label>排序方式<select v-model="item.fn"><option v-for="f in ['numDesc','numAsc','asc','desc']" :key="f" :value="f">{{functions[f]}}</option></select></label>
+  </div>
+  <div v-if="item.op==='ledger'" class="grid second">
+    <label>带正负号的金额列<input list="left-fields" v-model="item.field"></label>
+    <label>摘要列<input list="left-fields" v-model="item.arg"></label>
+  </div>
+  <p v-if="item.op==='ledger'">按上一张表的顺序累计，正数记借方、负数记贷方。小计显示在每组末尾，请用原始金额核对净额。</p>
+  <template v-if="item.op==='formula'">
+    <div class="grid second"><label>新列名<input v-model="item.as"></label>
+      <label>插入字段<select value="" @change="if($event.target.value)item.arg+='['+$event.target.value+']';$event.target.value=''"><option value="">选择列…</option><option v-for="field in left" :key="field">{{field}}</option></select></label>
+    </div>
+    <label>本行 Excel 公式<input v-model="item.arg" style="width:100%" maxlength="2048" placeholder="=ROUND([单价]*[数量],2)"></label>
+    <p>用 [列名] 引用当前行。可组合 IF、ROUND、MAX 等本地函数，试算后查看每一行的结果。</p>
+  </template>
+  <template v-if="item.op==='subtotal'">
+    <p>从外到内选择分组列，例如客户 → 合同。每层小计只累计原始明细。总计请取上游表。</p>
+    <div class="line"><label>小计文字写入 <input v-model="item.field" list="left-fields" placeholder="例如摘要"></label></div>
+    <div class="line"><span>求和列</span><button class="column-chip" v-for="(field,i) in item.match" :key="field" @click="item.match.splice(i,1)">{{field}} ×</button>
+      <select aria-label="添加求和列" value="" @change="if($event.target.value)item.match.push($event.target.value);$event.target.value=''">
+        <option value="">添加求和列…</option><option v-for="field in left.filter(f=>!item.match.includes(f))" :key="field">{{field}}</option>
+      </select></div>
+  </template>
+  <template v-if="['ledger','group','dedup','subtotal'].includes(item.op)">
+    <div class="line">
+      <span>{{item.op==='dedup'?'去重依据':'分组列'}}</span>
+      <button class="column-chip" v-for="(field,i) in item.keys" :key="i" @click="item.keys.splice(i,1)">{{field}} ×</button>
+      <select aria-label="添加分组列" value="" @change="if($event.target.value)item.keys.push($event.target.value);$event.target.value=''">
+        <option value="">添加分组列…</option>
+        <option v-for="field in left.filter(f=>!item.keys.includes(f))" :key="field">{{field}}</option>
+      </select>
+      <select v-if="item.op==='dedup'" aria-label="重复时保留" v-model="item.fn"><option value="first">保留首行</option><option value="last">保留末行</option></select>
+      <small v-else-if="!item.keys.length">{{item.op==='group'?'当前汇总全表':'请选择分组列'}}</small>
+    </div>
+  </template>
+  <template v-if="cols">
+    <div v-for="(c,i) in cols" :key="i" class="line">
+      <input v-if="c.fn!=='count'" list="left-fields" v-model="c.field" aria-label="来源列" placeholder="来源列">
+      <select v-if="item.op==='group'" v-model="c.fn" aria-label="汇总方式"><option v-for="f in ['sum','max','min','avg','count','first']" :value="f" :key="f">{{functions[f]}}</option></select>
+      <span>→</span>
+      <input v-model="c.as" placeholder="输出列名" aria-label="输出列名">
+      <button v-if="i" class="link" @click="move(cols,i,-1)">上移</button>
+      <button class="link" @click="cols.splice(i,1)">移除</button>
+    </div>
+    <button class="link" @click="addCol">＋ {{item.op==='group'?'添加汇总指标':'选择输出列'}}</button>
+    <small v-if="item.op!=='group'">未指定时保留全部列。可调整顺序、改名。</small>
+  </template>
+  <div class="grid second" v-if="['calc','if','filter'].includes(item.op)">
+    <label>来源列<input list="left-fields" v-model="item.field"></label>
+    <label>运算方式<select v-model="item.fn"><option v-for="f in methods" :value="f" :key="f">{{functions[f]}}</option></select></label>
+    <template v-if="!['empty','notEmpty'].includes(item.fn)">
+      <label>比较或计算对象<select v-model="item.constant"><option :value="false">另一列</option><option :value="true">固定值</option></select></label>
+      <label>{{item.constant?'固定值':'另一列'}}<input :list="item.constant?undefined:'left-fields'" v-model="item.arg"></label>
+    </template>
+    <template v-if="item.op==='if'"><label>满足时填入<input v-model="item.yes"></label><label>否则填入<input v-model="item.no"></label></template>
+    <label v-if="item.op!=='filter'">新增列名<input v-model="item.as"></label>
+    <small v-if="['in','notIn'].includes(item.fn)">多个值用中文或英文逗号分隔。</small>
+    <small v-if="item.fn==='div'">除法四舍五入保留 6 位小数。</small>
+  </div>
+  <datalist id="left-fields"><option v-for="f in left" :key="f" :value="f"/></datalist>
+  <datalist id="right-fields"><option v-for="f in right" :key="f" :value="f"/></datalist>
+</div>
+</template>
+<style scoped>
+.editor{background:#fafcfb;border:1px solid #e4ebe7;border-radius:10px;padding:16px 18px;overflow-wrap:anywhere}
+.editor label,.editor .line>span{font-size:12px;font-weight:550;color:var(--secondary);max-width:100%}
+.editor button.column-chip{height:auto;min-height:28px;padding:3px 10px;font-size:12px;color:var(--green);background:var(--soft);border-color:var(--accent-border);border-radius:99px;white-space:normal;overflow-wrap:anywhere}
+.editor button.column-chip:hover{background:#dbf0e4;border-color:#8abca4}
+.editor .line button.link{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(152px,100%),1fr));gap:10px}
+.grid label{display:grid;gap:5px;min-width:0;font-size:12px;color:var(--secondary)}
+.editor input,.editor select{min-width:0;width:100%;height:32px;font-weight:400;font-size:13px;color:var(--ink)}
+.line,.second,.editor p{margin-top:12px}
+.line{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.line>input,.line>select{flex:1;max-width:100%;min-width:min(100%,100px)}
+.line span{overflow-wrap:anywhere}
+.editor p{color:var(--secondary);font-size:12px}
+.source-drop{display:grid;text-align:center;gap:4px;margin-top:14px;cursor:pointer;background:var(--bg-canvas);padding:14px;border:1px dashed var(--border-input);border-radius:6px}
+.source-drop:focus-within,.source-drop:hover{border-color:var(--green);background:var(--soft)}
+@media(max-width:720px){.editor{padding:12px}}
+</style>

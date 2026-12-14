@@ -33,6 +33,7 @@ public class ExcelEngine {
     private static final Set<String> DEFAULT_ACCOUNTS = Set.of("1122010020", "2204010020");
     private static final int MAX_GROUPS = 250;
     private static final int MAX_TEXT = 1024;
+    private static final Pattern CONTRACT = Pattern.compile("\\b(BFGY[A-Z0-9]{6,}|[A-Z]{2,6}[0-9]{6,})\\b");
     private static final Pattern DECIMAL = Pattern.compile("[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\\.[0-9]+)?");
     private static final List<DateTimeFormatter> DATE_FORMATS = List.of(DateTimeFormatter.ISO_LOCAL_DATE,
             DateTimeFormatter.BASIC_ISO_DATE, DateTimeFormatter.ofPattern("uuuu/M/d").withResolverStyle(java.time.format.ResolverStyle.STRICT),
@@ -46,14 +47,16 @@ public class ExcelEngine {
             required("ar.received", "收款合计"),
             required("ar.balance", "应收账款余额", "应收帐款余额", "余额"),
             optional("ar.invoiced", "已开票金额", "累计开票"),
-            optional("ar.shipDate", "车间发货日期", "发货日期"));
+            optional("ar.shipDate", "车间发货日期", "发货日期"),
+            optional("ar.zone", "销区"), optional("ar.model", "型号规格", "型号"));
     private static final List<Field> LEDGER = List.of(
             required("ledger.customer", "客户", "客户编码"),
             optional("ledger.contract", "付款参考"),
             required("ledger.amount", "总账金额", "总帐金额"),
             required("ledger.account", "总账科目", "总帐科目"),
             required("ledger.date", "凭证日期"),
-            optional("ledger.text", "文本"));
+            optional("ledger.text", "文本"), optional("ledger.type", "凭证类型"),
+            optional("ledger.voucher", "凭证编号"), optional("ledger.reversal", "反记账", "反记帐"));
 
     public record Report(List<Letter> letters, List<Issue> issues, @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) BigDecimal sourceTotal,
                          @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) BigDecimal eligibleTotal, @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) BigDecimal blockedTotal) {
@@ -65,10 +68,30 @@ public class ExcelEngine {
         }
     }
 
+    public record Processing(boolean sumInvoices, boolean keepLedgerRows, boolean disableTextMatch) {
+        static final Processing DEFAULT = new Processing(false, false, false);
+        public static Processing from(Map<String, Boolean> rules) {
+            return new Processing(rules.getOrDefault("sumInvoices", false),
+                    rules.getOrDefault("keepLedgerRows", false), rules.getOrDefault("disableTextMatch", false));
+        }
+    }
+
     public record Letter(String group, String customer, String name, @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) BigDecimal balance, boolean blocked,
                          int ledgerRows, @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) BigDecimal ledgerNet, List<ArLine> arLines, List<LedgerLine> ledgerLines,
-                         boolean balanceComplete) {
+                         boolean balanceComplete, Processing processing) {
+        public Letter(String group, String customer, String name, BigDecimal balance, boolean blocked,
+                      int ledgerRows, BigDecimal ledgerNet, List<ArLine> arLines, List<LedgerLine> ledgerLines,
+                      boolean balanceComplete) {
+            this(group, customer, name, balance, blocked, ledgerRows, ledgerNet, arLines, ledgerLines,
+                    balanceComplete, Processing.DEFAULT);
+        }
+        @com.fasterxml.jackson.annotation.JsonProperty(access=com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getShippedAmount() { return blocked ? null : LetterLayout.shipped(this).toPlainString(); }
+        @com.fasterxml.jackson.annotation.JsonProperty(access=com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getUnshippedAmount() { return blocked ? null : balance.subtract(LetterLayout.shipped(this)).toPlainString(); }
         public Letter {
+            // Older locked reports predate configurable processing.
+            if (processing == null) processing = Processing.DEFAULT;
             arLines = List.copyOf(arLines);
             ledgerLines = List.copyOf(ledgerLines);
         }
@@ -76,8 +99,18 @@ public class ExcelEngine {
 
     public record Issue(String rule, String source, String sheet, int row, String message,List<String> groups) {}
     public record ArLine(int row, String contract, BigDecimal amount, BigDecimal received,
-                         BigDecimal balance, BigDecimal invoiced, String shipDate) {}
-    public record LedgerLine(int row, String contract, BigDecimal amount, String account, String date, String text) {}
+                         BigDecimal balance, BigDecimal invoiced, String shipDate, String zone, String model) {
+        public ArLine(int row, String contract, BigDecimal amount, BigDecimal received,
+                      BigDecimal balance, BigDecimal invoiced, String shipDate) {
+            this(row, contract, amount, received, balance, invoiced, shipDate, null, null);
+        }
+    }
+    public record LedgerLine(int row, String contract, BigDecimal amount, String account, String date, String text,
+                             String type, String voucher, boolean reversal) {
+        public LedgerLine(int row, String contract, BigDecimal amount, String account, String date, String text) {
+            this(row, contract, amount, account, date, text, null, null, false);
+        }
+    }
 
     public Report preview(InputStream ar, InputStream ledger, Map<String, String> columns, Set<String> accounts)
             throws IOException {
@@ -85,14 +118,28 @@ public class ExcelEngine {
     }
 
     public Report preview(InputStream ar, InputStream ledger, Map<String,String> columns, Set<String> accounts, boolean warnBalance, boolean blockUnmatched) throws IOException {
+        return preview(ar, ledger, columns, accounts, warnBalance, blockUnmatched, false);
+    }
+
+    public Report preview(InputStream ar, InputStream ledger, Map<String, String> columns, Set<String> accounts,
+                          boolean warnBalance, boolean blockUnmatched, boolean jxls) throws IOException {
+        return preview(ar, ledger, columns, accounts, warnBalance, blockUnmatched, jxls, Processing.DEFAULT);
+    }
+
+    public Report preview(InputStream ar, InputStream ledger, Map<String, String> columns, Set<String> accounts,
+                          boolean warnBalance, boolean blockUnmatched, boolean jxls, Processing processing) throws IOException {
+        boolean matchText = jxls && !processing.disableTextMatch();
         Map<String, String> overrides = columns == null ? Map.of() : columns;
         Set<String> allowed = allowedAccounts(accounts);
         List<Issue> issues = new ArrayList<>();
         Map<String, Group> named = new LinkedHashMap<>();
         List<Group> groups = new ArrayList<>();
         Map<CustomerContract, Set<Group>> owners = new HashMap<>();
+        String arSheet;
+        String ledgerSheet;
         try (XSSFWorkbook book = ExcelWorkbook.open(ar, "底稿")) {
             XSSFSheet sheet = book.getSheetAt(0);
+            arSheet = sheet.getSheetName();
             Header header = header(sheet, AR, overrides);
             for (Row row : sheet) {
                 if (row.getRowNum() <= header.row || !header.hasData(row)) continue;
@@ -137,12 +184,14 @@ public class ExcelEngine {
                 if (balance == null) group.balanceComplete = false;
                 else group.balance = group.balance.add(balance);
                 String shipDate = optionalData(issues, "ar", row, header.cell(row, "ar.shipDate"), "发货日期", true);
-                group.arLines.add(new ArLine(excelRow(row), contract, amount, received, balance, invoiced, shipDate));
+                group.arLines.add(new ArLine(excelRow(row), contract, amount, received, balance, invoiced, shipDate,
+                        text(header.cell(row, "ar.zone")), text(header.cell(row, "ar.model"))));
             }
         }
         try (XSSFWorkbook book = ExcelWorkbook.open(ledger, "明细账")) {
             XSSFSheet sheet = book.getSheet("Sheet1");
             if (sheet == null) sheet = book.getSheetAt(0);
+            ledgerSheet = sheet.getSheetName();
             Header header = header(sheet, LEDGER, overrides);
             for (Row row : sheet) {
                 if (row.getRowNum() <= header.row || !header.hasData(row)) continue;
@@ -151,6 +200,14 @@ public class ExcelEngine {
                 String customer = identifier(header.cell(row, "ledger.customer"));
                 String contract = identifier(header.cell(row, "ledger.contract"));
                 BigDecimal amount = money(header.cell(row, "ledger.amount"));
+                if (matchText && customer != null && blank(header.cell(row, "ledger.contract"))) {
+                    var found = CONTRACT.matcher(Objects.toString(text(header.cell(row, "ledger.text")), ""))
+                            .results().map(java.util.regex.MatchResult::group).distinct().limit(2).toList();
+                    if (found.size() == 1 && owners.getOrDefault(new CustomerContract(customer, found.get(0)), Set.of()).size() == 1) {
+                        contract = found.get(0);
+                        issues.add(issue("R-02", "ledger", row, "付款参考为空，按摘要唯一匹配合同 " + contract));
+                    }
+                }
                 Set<Group> matches = customer == null || contract == null ? Set.of()
                         : owners.getOrDefault(new CustomerContract(customer, contract), Set.of());
                 Group owner = matches.size() == 1 ? matches.iterator().next() : null;
@@ -166,14 +223,16 @@ public class ExcelEngine {
                     }
                     var affected=groups.stream().filter(g->customer==null||customer.equals(g.customer)).map(g->g.id).toList();
                     issues.add(new Issue("R-02","ledger",sheet.getSheetName(),excelRow(row),customer == null ? "客户编码为空或无效，未归属"
-                            : contract == null ? "付款参考为空或无效，不解析摘要，未归属"
+                            : contract == null ? (matchText ? "付款参考为空或无效，摘要未唯一匹配，未归属" : "付款参考为空或无效，不解析摘要，未归属")
                             : matches.isEmpty() ? "客户与合同未匹配任何函组，未归属" : "客户与合同匹配多个函组，未归属",affected));
                     continue;
                 }
                 if (account == null || amount == null) continue;
                 String date = optionalData(issues, "ledger", row, header.cell(row, "ledger.date"), "凭证日期", true);
                 String description = optionalData(issues, "ledger", row, header.cell(row, "ledger.text"), "流水文本", false);
-                owner.ledgerLines.add(new LedgerLine(excelRow(row), contract, amount, account, date, description));
+                owner.ledgerLines.add(new LedgerLine(excelRow(row), contract, amount, account, date, description,
+                        text(header.cell(row, "ledger.type")), identifier(header.cell(row, "ledger.voucher")),
+                        "X".equalsIgnoreCase(text(header.cell(row, "ledger.reversal")))));
                 owner.ledgerNet = owner.ledgerNet.add(amount);
             }
         }
@@ -181,7 +240,32 @@ public class ExcelEngine {
         BigDecimal eligible = ZERO;
         BigDecimal blocked = ZERO;
         for (Group group : groups) {
-            letters.add(group.letter());
+            if (jxls && !group.blocked) {
+                if (!JxlsTemplate.fitsExcelPrecision(group.balance)) {
+                    group.blocked = true;
+                    issues.add(new Issue("JXLS-PRECISION", "ar", arSheet, group.arLines.get(0).row(),
+                            "本函组的底稿余额合计超过 Excel 的 15 位有效数字精度", List.of(group.id)));
+                }
+                if (!JxlsTemplate.fitsExcelPrecision(group.ledgerNet)) {
+                    group.blocked = true;
+                    issues.add(new Issue("JXLS-PRECISION", "ledger", ledgerSheet, group.ledgerLines.get(0).row(),
+                            "本函组的流水净额超过 Excel 的 15 位有效数字精度", List.of(group.id)));
+                }
+            }
+            if (jxls && !group.blocked) {
+                var candidate = group.letter(processing);
+                if (!LetterLayout.equipmentFits(candidate)) {
+                    group.blocked = true;
+                    issues.add(new Issue("JXLS-PRECISION", "ar", arSheet, group.arLines.get(0).row(),
+                            "合并合同、发货分类或设备报表金额超过 Excel 的 15 位有效数字精度", List.of(group.id)));
+                }
+                if (!LetterLayout.postingsFit(candidate)) {
+                    group.blocked = true;
+                    issues.add(new Issue("JXLS-PRECISION", "ledger", ledgerSheet, group.ledgerLines.get(0).row(),
+                            "流水滚动余额或合同小计超过 Excel 的 15 位有效数字精度", List.of(group.id)));
+                }
+            }
+            letters.add(group.letter(processing));
             if (group.blocked) blocked = blocked.add(group.balance);
             else eligible = eligible.add(group.balance);
         }
@@ -194,7 +278,7 @@ public class ExcelEngine {
     }
 
     public void renderJxls(Report report,String code,String name,String batch,LocalDate cutoff,byte[] template,OutputStream output)throws IOException {
-        ExcelOutput.renderTemplate(report,name,cutoff,output,letter -> JxlsTemplate.letter(template,letter,code,name,batch,cutoff));
+        ExcelOutput.renderJxls(report,code,name,cutoff,output,letter -> JxlsTemplate.letter(template,letter,code,name,batch,cutoff));
     }
     public void renderAnchored(Report report, String subject, LocalDate cutoff, byte[] template, OutputStream output) throws IOException {
         ExcelOutput.renderAnchored(report,subject,cutoff,template,output);
@@ -413,9 +497,9 @@ public class ExcelEngine {
             this.id = id;
         }
 
-        Letter letter() {
+        Letter letter(Processing processing) {
             return new Letter(id, customer, name, balance, blocked, ledgerLines.size(), ledgerNet,
-                    arLines, ledgerLines, balanceComplete);
+                    arLines, ledgerLines, balanceComplete, processing);
         }
     }
 }

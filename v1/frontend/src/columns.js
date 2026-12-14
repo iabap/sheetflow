@@ -8,6 +8,8 @@ export const columnGroups = [
     ['ar.received', '累计收款', '收款合计'],
     ['ar.balance', '应收余额', '应收账款余额 / 应收帐款余额 / 余额'],
     ['ar.invoiced', '累计开票', '已开票金额 / 累计开票'],
+    ['ar.zone', '销区', '销区'],
+    ['ar.model', '型号规格', '型号规格 / 型号'],
     ['ar.shipDate', '发货日期', '车间发货日期 / 发货日期'],
   ] },
   { name: '客户明细账', fields: [
@@ -16,6 +18,9 @@ export const columnGroups = [
     ['ledger.amount', '明细金额', '总帐金额 / 总账金额'],
     ['ledger.account', '总账科目', '总账科目 / 总帐科目'],
     ['ledger.date', '凭证日期', '凭证日期'],
+    ['ledger.type', '凭证类型', '凭证类型'],
+    ['ledger.voucher', '凭证编号', '凭证编号'],
+    ['ledger.reversal', '反记账', '反记账 / 反记帐'],
     ['ledger.text', '摘要', '文本'],
   ] },
 ]

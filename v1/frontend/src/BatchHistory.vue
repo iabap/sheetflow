@@ -12,15 +12,25 @@ const { busy, error, run } = useApiActions(emit)
 const props=defineProps({grants:Object}),filters=ref({subject:'',status:'',keyword:''})
 const rows = ref([])
 const detail = ref(null)
+const appliedStatus = ref('')
 function refresh() {
-  return run('history', async () => { detail.value=null;rows.value = await api.batches(filters.value) })
+  return run('history', async () => {
+    const query = { ...filters.value }
+    detail.value = null
+    rows.value = await api.batches(query)
+    appliedStatus.value = query.status
+  })
 }
 function view(id) {
   return run('detail', async () => { detail.value = await api.batch(id) })
 }
 function update(batch) {
-  detail.value = batch
-  rows.value = rows.value.map(row => row.id === batch.id ? batch : row)
+  if (detail.value?.id === batch.id) detail.value = batch
+  if (appliedStatus.value && appliedStatus.value !== batch.status) {
+    rows.value = rows.value.filter(row => row.id !== batch.id)
+  } else {
+    rows.value = rows.value.map(row => row.id === batch.id ? { ...row, status: batch.status } : row)
+  }
 }
 function date(value) {
   if (value == null || value === '') return '—'
@@ -63,7 +73,7 @@ onMounted(refresh)
   <section v-if="detail" class="panel detail-panel">
     <header class="detail-head">
       <div class="detail-id"><h2>批次详情 · {{detail.businessNo || '旧版记录'}}</h2><details><summary>技术标识</summary><code>{{detail.id}}</code></details></div>
-      <div class="detail-tools"><BatchActions read-only :key="detail.id" :batch="detail" :eligible-count="detail.eligibleCount ?? detail.report?.letters?.filter(l=>l.blocked===false).length ?? 0" @updated="update" @unauthorized="emit('unauthorized',$event)"/><button type="button" class="detail-close" @click="detail=null" aria-label="关闭详情" title="关闭详情">×</button></div>
+      <div class="detail-tools"><BatchActions history :key="detail.id" :batch="detail" @updated="update" @unauthorized="emit('unauthorized',$event)"/><button type="button" class="detail-close" @click="detail=null" aria-label="关闭详情" title="关闭详情">×</button></div>
     </header>
     <p class="hint">本批次锁定方案 v{{detail.version}}；已生成的批次保留原 ZIP。原始底稿不长期留存，修改后请新建批次。</p>
     <BatchReport :key="detail.id" :batch="detail"/>

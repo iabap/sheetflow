@@ -187,6 +187,60 @@ class ExcelEngineTest {
     }
 
     @Test
+    void blocksJxlsGroupsWithUnrepresentableTotalsAndStillRendersOtherLetters() throws Exception {
+        String large = "999999999999.99";
+        byte[] ar = excel(book -> {
+            Sheet sheet = book.createSheet("合同源");
+            row(sheet, 0, (Object[]) AR_HEADERS);
+            for (int i = 1; i <= 11; i++) {
+                row(sheet, i, "A", "001", "合成甲", "A-" + i, large, 0, large);
+            }
+            row(sheet, 12, "B", "002", "合成乙", "B-1", 10, 0, 10);
+            row(sheet, 13, "C", "003", "合成丙", "C-1", 20, 0, 20);
+        });
+        byte[] ledger = excel(book -> {
+            Sheet sheet = book.createSheet("流水源");
+            row(sheet, 0, (Object[]) LEDGER_HEADERS);
+            for (int i = 1; i <= 11; i++) {
+                row(sheet, i, "002", "B-1", "-" + large, "1122010020", "2026-10-31", "合成");
+            }
+        });
+        var original = preview(ar, ledger, Map.of(), null);
+        assertThat(original.letters()).extracting(ExcelEngine.Letter::blocked).containsOnly(false);
+
+        var report = engine.preview(in(ar), in(ledger), Map.of(), null, false, false, true);
+        assertThat(report.letters()).extracting(ExcelEngine.Letter::blocked).containsExactly(true, true, false);
+        assertThat(report.sourceTotal()).isEqualByComparingTo(original.sourceTotal());
+        assertThat(report.eligibleTotal()).isEqualByComparingTo("20.00");
+        assertThat(report.blockedTotal()).isEqualByComparingTo("11000000000009.89");
+        assertThat(report.issues()).satisfiesExactly(
+                issue -> {
+                    assertThat(issue.rule()).isEqualTo("JXLS-PRECISION");
+                    assertThat(issue.source()).isEqualTo("ar");
+                    assertThat(issue.sheet()).isEqualTo("合同源");
+                    assertThat(issue.row()).isEqualTo(2);
+                    assertThat(issue.groups()).containsExactly("A");
+                },
+                issue -> {
+                    assertThat(issue.rule()).isEqualTo("JXLS-PRECISION");
+                    assertThat(issue.source()).isEqualTo("ledger");
+                    assertThat(issue.sheet()).isEqualTo("流水源");
+                    assertThat(issue.row()).isEqualTo(2);
+                    assertThat(issue.groups()).containsExactly("B");
+                });
+
+        try (var templateInput = getClass().getResourceAsStream("/templates/jxls-standard.xlsx")) {
+            byte[] template = templateInput.readAllBytes();
+            var output = new ByteArrayOutputStream();
+            engine.renderJxls(report, "DEMO", "合成主体", "DEMO-01", CUTOFF, template, output);
+            assertThat(zip(output.toByteArray())).containsOnlyKeys("询证函/C 合成丙-询证函.xlsx", "发函台账.xlsx");
+            assertThatThrownBy(() -> engine.renderJxls(original, "DEMO", "合成主体", "DEMO-01", CUTOFF,
+                    template, new ByteArrayOutputStream()))
+                    .isInstanceOf(JxlsTemplate.PrecisionException.class).hasMessageContaining("函组「A」");
+        }
+    }
+
+    @Test
     void acceptsRestrictedTemplateSubtitlesAndEmbedsSanitizedLogo() throws Exception {
         byte[] template = template(book -> book.getSheetAt(0).getRow(0).getCell(0).setCellValue("=静态副标题"));
         engine.validateTemplate(in(template));
@@ -216,6 +270,143 @@ class ExcelEngineTest {
         assertThatThrownBy(() -> engine.validateTemplate(in(template(book -> book.getSheetAt(1).createRow(10001).createCell(0).setCellValue("远处")))))
                 .isInstanceOf(IOException.class).hasMessageContaining("最大行号");
         assertThatThrownBy(() -> engine.validateTemplate(in(new byte[]{1, 2, 3}))).isInstanceOf(IOException.class).hasMessageContaining(".xlsx");
+    }
+
+    @Test
+    void draftRulesSurviveLockedReportAndChangeTheWorkbook() throws Exception {
+        byte[] ar = excel(b -> {
+            var s = b.createSheet("底稿");
+            row(s,0,"编号","SAP代码","客户名称","合同号","合同金额","收款合计","余额","累计开票");
+            row(s,1,"1","0001","合成甲","HT100001",100,20,80,80);
+            row(s,2,"1","0001","合成甲","HT100001",60,10,50,80);
+        });
+        byte[] ledger = excel(b -> {
+            var s = b.createSheet("Sheet1");
+            row(s,0,"客户","付款参考","总账金额","总账科目","凭证日期","文本","凭证类型");
+            row(s,1,"0001",null,130,"1122010020","2026-10-01","销售 HT100001","RV");
+            row(s,2,"0001","HT100001",15,"1122010020","2026-10-02","调整","SA");
+            row(s,3,"0001","HT100001",-15,"1122010020","2026-10-03","调整","SA");
+        });
+        var mapper = new ObjectMapper();
+        var original = engine.preview(in(ar), in(ledger), Map.of(), null, false, false, true);
+        var old = mapper.valueToTree(original.letters().get(0));
+        ((com.fasterxml.jackson.databind.node.ObjectNode)old).remove("processing");
+        var historical = mapper.treeToValue(old, ExcelEngine.Letter.class);
+        assertThat(LetterLayout.equipment(historical).get(0).invoiced()).isEqualByComparingTo("80");
+        assertThat(LetterLayout.postings(historical)).hasSize(2);
+        var rules = ExcelEngine.Processing.from(Map.of("sumInvoices",true, "disableTextMatch",true, "keepLedgerRows",true));
+        var draft = engine.preview(in(ar), in(ledger), Map.of(), null, false, false, true, rules);
+        var saved = mapper.readValue(mapper.writeValueAsBytes(draft), ExcelEngine.Report.class);
+        var letter = saved.letters().get(0);
+        assertThat(letter.ledgerRows()).isEqualTo(2);
+        assertThat(letter.ledgerNet()).isEqualByComparingTo("0");
+        assertThat(LetterLayout.postings(letter)).hasSize(3);
+        var out = new ByteArrayOutputStream();
+        try (var input = getClass().getResourceAsStream("/templates/jxls-standard.xlsx")) {
+            engine.renderJxls(saved,"DEMO","示例设备公司","DEMO-01",CUTOFF,input.readAllBytes(),out);
+        }
+        var books = zip(out.toByteArray());
+        try (var book = new XSSFWorkbook(in(books.get("询证函/01 合成甲-询证函.xlsx")))) {
+            var first = book.getSheet("设备报表").getRow(7);
+            assertThat(first.getCell(5).getNumericCellValue()).isEqualTo(160);
+            assertThat(first.getCell(6).getNumericCellValue()).isZero();
+            assertThat(book.getSheet("往来明细").getRow(9).getCell(1).getStringCellValue()).contains("合同应收小计");
+        }
+        try (var book = new XSSFWorkbook(in(books.get("发函台账.xlsx")))) {
+            assertThat(book.getSheet("口径说明").getRow(4).getCell(1).getStringCellValue()).contains("逐行相加");
+        }
+    }
+
+    @Test
+    void standardWorkbookMergesContractsAndRecalculatesEachLedgerBlock() throws Exception {
+        byte[] ar = excel(book -> {
+            var s = book.createSheet("底稿");
+            row(s,0,"编号","SAP代码","客户名称","合同号","合同金额","收款合计","余额","累计开票","发货日期","销区","型号规格");
+            row(s,1,"2","0001","合成甲","HT100001",120,40,80,100,null,"示例一区","设备 A");
+            row(s,2,"2","0001","合成甲","HT100002",50,70,-20,null,null,"示例一区","设备 B");
+            row(s,3,"2","0001","合成甲","HT100001",80,10,70,100,"2026-11-10","示例一区","设备 A");
+            row(s,4,"2","0001","合成甲","HT100003",20,30,-10,20,"2026-10-11","示例一区","设备 C");
+            row(s,5,"10","0001","合成甲","HT100004",10,0,10,0,null,"示例一区");
+        });
+        byte[] ledger = excel(book -> {
+            var s = book.createSheet("Sheet1");
+            row(s,0,"客户","付款参考","总账金额","总账科目","凭证日期","文本","凭证类型","凭证编号","反记账");
+            row(s,1,"0001","HT100002",-22,"2204010020","2026-09-02",null,"ZR","1");
+            row(s,2,"0001","HT100001",-30,"1122010020","2026-10-11",null,"ZR","2");
+            row(s,3,"0001",null,180,"1122010020","2026-10-01","销售 HT100001 全电普票","RV","3");
+            row(s,4,"0001","HT100001",-15,"1122010020","2026-10-12","红冲","DR","4","X");
+        });
+        var report = engine.preview(in(ar), in(ledger), Map.of(), null, false, false, true);
+        var letter = report.letters().get(0);
+        assertThat(letter.getShippedAmount()).isEqualTo("140.00");
+        assertThat(letter.getUnshippedAmount()).isEqualTo("-20.00");
+        assertThat(letter.balance()).isEqualByComparingTo("120");
+        assertThat(letter.ledgerNet()).isEqualByComparingTo("113");
+        assertThat(report.letters().get(1).ledgerRows()).isZero();
+        assertThat(report.issues()).singleElement().satisfies(i -> assertThat(i.message()).contains("摘要唯一匹配"));
+        var out = new ByteArrayOutputStream();
+        try (var input = getClass().getResourceAsStream("/templates/jxls-standard.xlsx")) {
+            engine.renderJxls(report,"DEMO","示例设备公司","DEMO-01",CUTOFF,input.readAllBytes(),out);
+        }
+        var books = zip(out.toByteArray());
+        assertThat(books.keySet()).containsExactly("询证函/02 合成甲-询证函.xlsx","询证函/10 合成甲-询证函.xlsx","发函台账.xlsx");
+        try (var book = new XSSFWorkbook(in(books.get("询证函/02 合成甲-询证函.xlsx")))) {
+            var face = book.getSheet("询证函");
+            assertThat(face.getRow(1).getCell(5).getStringCellValue()).contains("DEMO-2026-02");
+            assertThat(face.getRow(7).getCell(2).getLocalDateTimeCellValue().toLocalDate()).isEqualTo(CUTOFF);
+            assertThat(face.getRow(9).getCell(5).getNumericCellValue()).isEqualTo(140);
+            assertThat(face.getRow(11).getCell(5).getNumericCellValue()).isEqualTo(-20);
+            assertThat(face.getRow(13).getCell(5).getNumericCellValue()).isEqualTo(120);
+            var equipment = book.getSheet("设备报表");
+            var first = equipment.getRow(7);
+            assertThat(first.getCell(1).getStringCellValue()).isEqualTo("设备 A");
+            assertThat(first.getCell(2).getNumericCellValue()).isEqualTo(200);
+            assertThat(first.getCell(3).getNumericCellValue()).isEqualTo(50);
+            assertThat(first.getCell(4).getCellFormula()).isEqualTo("C8-D8");
+            assertThat(first.getCell(5).getNumericCellValue()).isEqualTo(100);
+            assertThat(first.getCell(6).getCellFormula()).isEqualTo("C8-F8");
+            assertThat(equipment.getRow(10).getCell(4).getNumericCellValue()).isEqualTo(120);
+            var history = book.getSheet("往来明细");
+            assertThat(history.getRow(7).getCell(5).getStringCellValue()).isEqualTo("全电普票");
+            assertThat(history.getRow(8).getCell(1).getStringCellValue()).isEqualTo("收回应收");
+            assertThat(history.getRow(8).getCell(3).getNumericCellValue()).isEqualTo(30);
+            assertThat(history.getRow(8).getCell(4).getCellFormula()).isEqualTo("E8+C9-D9");
+            assertThat(history.getRow(9).getCell(2).getNumericCellValue()).isEqualTo(-15);
+            assertThat(history.getRow(10).getCell(1).getStringCellValue()).isEqualTo("HT100001合同应收小计");
+            assertThat(history.getRow(10).getCell(4).getNumericCellValue()).isEqualTo(135);
+            assertThat(history.getRow(11).getCell(4).getCellFormula()).isEqualTo("C12-D12");
+            assertThat(history.getRow(13).getCell(4).getCellFormula()).isEqualTo("E11+E13");
+            assertThat(history.getRow(13).getCell(4).getNumericCellValue()).isEqualTo(113);
+            var evaluator = book.getCreationHelper().createFormulaEvaluator();
+            for (var sh : book) for (var r : sh) for (var c : r) if (c.getCellType()==CellType.FORMULA)
+                assertThat(evaluator.evaluate(c).getNumberValue()).isEqualTo(c.getNumericCellValue());
+        }
+        try (var book = new XSSFWorkbook(in(books.get("发函台账.xlsx")))) {
+            var register = book.getSheet("发函台账");
+            assertThat(book.getSheet("口径说明")).isNotNull();
+            assertThat(register.getRow(1).getCell(3).getStringCellValue()).isEqualTo("示例一区");
+            assertThat(register.getRow(1).getCell(4).getNumericCellValue()).isEqualTo(3);
+            assertThat(register.getRow(1).getCell(10).getStringCellValue()).isEqualTo("02 合成甲-询证函.xlsx");
+        }
+        java.nio.file.Files.write(java.nio.file.Path.of("target/三表核对样例.zip"), out.toByteArray());
+    }
+
+    @Test
+    void ledgerPresentationRemovesOnlyBalancedCorrectionsAndRestoresPairedTax() {
+        var rows = new java.util.ArrayList<ExcelEngine.LedgerLine>();
+        String[] types = {"SA","AB","AB","RV","RV","RV","RV","RV","ZR"};
+        String[] texts = {"单边","清账","清账","更正","更正","发票（只确认税金应收）","提前开票未确认应收账款","红冲","重开"};
+        String[] vouchers = {"1","2","2","3","4","5","6","7","7"};
+        int[] amounts = {10,42,-42,30,-30,13,100,-24,24};
+        for (int i=0; i<amounts.length; i++)
+            rows.add(new ExcelEngine.LedgerLine(i,"A",BigDecimal.valueOf(amounts[i]),"1122010020","2026-10-10",
+                    texts[i],types[i],vouchers[i],i==4 || i==7));
+        var displayed = LetterLayout.displayed(rows);
+        assertThat(displayed).extracting(ExcelEngine.LedgerLine::row).containsExactly(0,5,7,8);
+        assertThat(displayed.get(1).amount()).isEqualByComparingTo("113");
+        assertThat(displayed.get(1).text()).isEqualTo("发票");
+        assertThat(rows.get(5).amount()).isEqualByComparingTo("13");
+        assertThat(LetterLayout.displayed(rows.subList(5,6)).get(0).amount()).isEqualByComparingTo("13");
     }
 
     private ExcelEngine.Report preview(byte[] ar, byte[] ledger, Map<String, String> headers, Set<String> accounts) throws IOException {

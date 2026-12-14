@@ -1,0 +1,175 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,matchDetailHeaders,
+  layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources} from '../src/flow.js'
+
+test('agent changes are staged and preserve unrelated sheets and sources',()=>{
+  const plan=examples.sales.plan
+  const patch={steps:[{name:'未收',op:'filter',input:'计算未收款',field:'未收款',fn:'gt',constant:true,arg:'0'}],
+    outputs:[{sheet:'客户回款表',input:'未收'}]}
+  const next=applyProposal(plan,patch)
+  assert.equal(next.steps.length,6)
+  assert.equal(plan.steps.length,5)
+  assert.equal(next.outputs[0].input,'未收')
+  assert.equal(plan.outputs[0].input,'计算未收款')
+  assert.deepEqual(next.outputs[1],plan.outputs[1])
+  assert.match(description(next.steps.at(-1)),/未收款 大于/)
+})
+test('renaming a source updates all references',()=>{
+  const plan=clone(examples.sales.plan)
+  rename(plan,'订单','销售明细')
+  rename(plan,'客户名册','客户资料')
+  assert.equal(plan.outputs[1].input,'销售明细')
+  assert.equal(plan.steps[0].input,'销售明细')
+  assert.equal(plan.steps[3].right,'客户资料')
+  assert.equal(newStep('if','分类','订单').yes,'是')
+})
+test('agent receives short layout hints and cannot replace fixed labels or formulas',()=>{
+  const row=(...cells)=>({cells:cells.map(([address,text,across=1])=>({address,text,across,down:1}))})
+  const book={sheets:[{name:'订货',widths:[100,100],lines:[
+    row(['A1','商品',2]),row(['A2','电话 1234567'],['B2','1200']),
+    row(['A3',''],['B3','=SUM(B1:B2)'])
+  ]}]}
+  const [h]=layoutHints(book)
+  assert.deepEqual(h.labels,{A1:'商品'})
+  assert.deepEqual(h.formulas,['B3'])
+  assert.deepEqual(h.merges,[['A1',2,1]])
+  const problem=(cell,auto=true,mode='first')=>bindingProblem(book,{sheet:'订货',cell,mode},auto)
+  assert.match(problem('A1'),/已有内容/)
+  assert.equal(problem('A1',false),'')
+  assert.match(problem('A1',false,'rows'),/合并/)
+  assert.match(problem('B1'),/范围/)
+  assert.match(problem('B3',false),/公式/)
+  assert.equal(problem('A3'),'')
+})
+test('proposals merge by sheet and address and preserve undo state',()=>{
+  const original={sheet:'清单',cell:'A2',input:'商品',field:'商品',mode:'rows'}
+  const plan={...examples.stock.plan,bindings:[original,{...original,sheet:'明细'}]}
+  const next=applyProposal(plan,{bindings:[{...original,input:'建议补货'},{...original,cell:'B2',field:'库存'}]})
+  rename(next,'商品','库存表')
+  assert.deepEqual(next.bindings.map(b=>b.input),['建议补货','库存表','库存表'])
+  assert.deepEqual(plan.bindings.map(b=>b.input),['商品','商品'])
+})
+test('automatic suggestions use exact headers and avoid a second total under a formula',()=>{
+  const row=(i,a,b)=>({cells:[a,b].map((text,j)=>({address:'AB'[j]+i,text,across:1,down:1}))})
+  const sheet='采购建议',input='建议补货'
+  const book={sheets:[{name:sheet,widths:[90,90],lines:[row(1,'商品','补货数量'),row(2,'',''),row(3,'合计','=SUM(B2:B2)'),row(4,'','')]}]}
+  const failed={sheet,input,field:'货号',cell:'A2',mode:'rows'}
+  const proposal={bindings:[failed]}
+  const result=matchDetailHeaders(book,{[input]:['货号','商品','补货数量']},examples.stock.plan,proposal)
+  assert.match(layoutPrompt(book),/明细 A2\(商品\)、B2\(补货数量\)/)
+  assert.deepEqual(result.bindings.map(b=>[b.cell,b.field]),[['A2','商品'],['B2','补货数量']])
+  assert.equal(proposal.bindings[0].field,'货号')
+  assert.match(bindingProblem(book,{sheet,mode:'sum',cell:'B4'},true),/已有合计/)
+})
+test('suggestions can bind to new step fields but ambiguous or missing columns are flagged',()=>{
+  const row={cells:['A1','B1'].map(address=>({address,text:'',across:1,down:1}))}
+  const book={sheets:[{name:'清单',lines:[row]}]}
+  const columns=projectedFields(examples.stock.plan,{商品:['商品','库存','补货线']},{
+    steps:[{name:'差额',input:'建议补货',op:'calc',fn:'sub',field:'补货数量',arg:'库存',as:'净差额'}]})
+  const a={sheet:'清单',cell:'A1',input:'差额',field:'净差额',mode:'rows'}
+  const both=[a,{...a,cell:'B1'}]
+  assert.equal(suggestionProblem(book,a,columns,[a],true),'')
+  assert.match(suggestionProblem(book,a,columns,both,true),/多个明细列/)
+  assert.equal(suggestionProblem(book,a,columns,both,false),'')
+  assert.match(suggestionProblem(book,{...a,field:'无此列'},columns,[a],true),/没有这个字段/)
+})
+test('resolve output aliases and align computed columns without merging different filtered sets',()=>{
+  const plan=examples.stock.plan
+  const fields=projectedFields(plan,{商品:['商品','库存','补货线']},{})
+  const a={sheet:'采购建议',cell:'A3',input:'库存不足',field:'商品',mode:'rows'}
+  const b={...a,cell:'D3',input:'采购建议',field:'补货数量'}
+  const resolve=first=>resolveBindingSources(plan,fields,{bindings:[first,b]}).bindings.map(v=>v.input)
+  assert.deepEqual(resolve(a),['建议补货','建议补货'])
+  assert.deepEqual(resolve({...a,input:'商品'}),['商品','建议补货'])
+  assert.equal(b.input,'采购建议')
+})
+
+test('master example uses two SAP inputs, three template sheets and filtered ledger totals',()=>{
+  const {files,plan}=examples.master
+  assert.deepEqual(files.flat(),[['masterImport','导入底稿'],['masterFbl5n','FBL5N客户明细账']])
+  assert.deepEqual(plan.sources.map(s=>s.header),[2,1])
+  assert.equal(plan.steps.length,9)
+  assert.ok(plan.instructions.length<1300)
+  assert.match(description(plan.steps[1]),/车间发货日期首个非空值/)
+  assert.match(description(plan.steps[5]),/属于任一值.*1122010020,2204010020/)
+  assert.match(description({...plan.steps[5],fn:'notIn'}),/不属于任一值/)
+  assert.match(description({...newStep('dedup','去重','A'),keys:['编号']}),/保留首行/)
+  assert.equal(plan.bindings.length,16)
+  assert.deepEqual(plan.bindings.filter(b=>b.sheet==='设备报表').map(b=>b.cell),['A8','C8','D8','E8','F8','G8'])
+  assert.deepEqual([...new Set(plan.bindings.map(b=>b.sheet))],['询证函','设备报表','往来明细'])
+  assert.equal(plan.bindings.find(b=>b.cell==='E9').input,'剔除重分类')
+  assert.equal(plan.split.keys['逐合同计算余额'],'客户')
+  assert.equal(plan.split.field,'SAP代码')
+})
+test('formula, explicit cardinality and subtotal steps retain the expected columns',()=>{
+  const plan={sources:[],outputs:[],steps:[]}
+  const steps=[{...newStep('formula','F','A'),as:'金额',arg:'ROUND([成本],2)'},
+    {...newStep('join','J','F','B'),fn:'oneToMany',keys:['货号'],match:['代码']},
+    {...newStep('subtotal','S','J'),keys:['货号'],field:'摘要',match:['金额']}]
+  const fields=projectedFields(plan,{A:['货号','成本'],B:['代码','摘要']},{steps})
+  assert.deepEqual(fields.S,['货号','成本','金额','摘要'])
+  assert.match(description(steps[1]),/一对多/)
+  assert.match(description(steps[2]),/逐层小计/)
+  assert.equal(newStep('join','J','A','B').fn,'oneToOne')
+})
+
+test('review highlights only changed rules and shows outputs that will disappear',()=>{
+  const plan=examples.master.plan
+  const patch=clone(plan)
+  patch.steps[2].op='formula'
+  patch.replaceOutputs=true
+  patch.outputs.pop()
+  const {changed,kept,removed}=reviewChanges(plan,patch)
+  assert.deepEqual(changed.steps.map(v=>v.name),['计算未开票'])
+  assert.equal(changed.bindings.length,0)
+  assert.deepEqual(removed.map(o=>o.sheet),['合同流水'])
+  assert.ok(kept.includes('往来明细!E9'))
+})
+
+test('proposal aliases resolve consistently for split keys and cell bindings',()=>{
+  const plan={sources:[],steps:[],outputs:[]}
+  const patch=clone(examples.master.plan)
+  delete patch.steps[1].metrics[0].as
+  patch.split.input='合同与开票'
+  patch.split.keys={'合同流水':'客户','剔除重分类':'客户'}
+  for(const b of patch.bindings)if(b.input==='逐合同计算余额')b.input='合同流水'
+  const normalized=normalizeProposal(patch,plan)
+  assert.deepEqual(normalized.split,examples.master.plan.split)
+  assert.equal(normalized.steps[1].metrics[0].as,'合同金额')
+  assert.deepEqual(resolveBindingSources(plan,{},normalized).bindings,examples.master.plan.bindings)
+  patch.split.keys['逐合同计算余额']='另一个字段'
+  assert.throws(()=>normalizeProposal(patch,plan),/冲突/)
+})
+
+test('assistant resolves only unique accounting spelling variants on the referenced input',()=>{
+  const plan={sources:[],steps:[],outputs:[]}
+  const proposal={steps:[{name:'筛选',input:'账',op:'filter',field:'总帐科目',fn:'in',arg:'1,2'}]}
+  const resolve=names=>normalizeProposal(proposal,plan,{账:names}).steps[0].field
+  assert.equal(resolve(['总账科目']),'总账科目')
+  assert.equal(resolve(['总账科目','总帐科目']),'总帐科目')
+  assert.equal(resolve(['总账金额']),'总帐科目')
+  const mark={sheet:'明细',input:'账',cell:'A1',field:'总账金额',mode:'sum'}
+  assert.equal(resolveBindingSources(plan,{账:['总帐金额']},{bindings:[mark]}).bindings[0].field,'总帐金额')
+})
+
+test('a second section may sum into an input covered by its own subtotal',()=>{
+  const row=(address,text)=>({cells:[{address,text,across:1,down:1}]})
+  const sheet='询证函'
+  const book={sheets:[{name:sheet,lines:[row('F1',''),row('F2','=SUM(F1:F1)'),row('F3',''),row('F4','=SUM(F3:F3)')]}]}
+  assert.equal(bindingProblem(book,{sheet,cell:'F3',mode:'sum'},true),'')
+  assert.match(bindingProblem(book,{sheet,cell:'F4',mode:'sum'},true),/已有公式/)
+})
+
+test('layout prompt skips metadata and requires two clean headers above blank cells',()=>{
+  const row=(i,columns={})=>({cells:Object.entries(columns).map(([col,text])=>({address:col+i,text,across:1,down:1}))})
+  const lines=[
+    row(1,{A:'合同号',B:'单位:元'}),row(2,{A:'',B:''}),
+    row(3,{A:'合同号',B:'型号规格'}),row(4,{A:'',B:'已填'}),
+    row(5,{A:'截止日期：',H:'单位：元'}),row(6,{A:'',H:''}),
+    row(7,{A:'合同号',B:'型号规格',C:'合同总价'}),row(8,{A:'',B:'',C:''})
+  ]
+  const prompt=layoutPrompt({sheets:[{name:'设备报表',widths:Array(8).fill(90),lines}]})
+  assert.deepEqual(prompt.split('\n').slice(1),['设备报表：明细 A8(合同号)、B8(型号规格)、C8(合同总价)。'])
+  assert.doesNotMatch(prompt,/A6|H6/)
+})

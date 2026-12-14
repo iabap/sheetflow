@@ -26,7 +26,9 @@ import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
@@ -34,7 +36,7 @@ import java.util.zip.ZipOutputStream;
 
 final class ExcelOutput {
     private static final String MARK = "测试 / 不得正式发函";
-    private static final String CUTOFF_NOTE = "R-03：截止日期仅展示；本批不按日期裁切，不判定已发货/未发货。";
+    private static final String CUTOFF_NOTE = "R-03：截止日期仅展示；本批不按日期裁切。";
     private static final String BALANCE_NOTE = "函面余额取通过校验的底稿余额；流水净额仅供核对，不用于替换余额。";
 
     private ExcelOutput() {}
@@ -76,6 +78,78 @@ final class ExcelOutput {
             }
             try (var book = new XSSFWorkbook()) { writeRegister(book, report, subject, cutoff); entry(zip, "测试发函台账.xlsx", book); }
         }
+    }
+
+    static void renderJxls(ExcelEngine.Report report, String code, String name, LocalDate cutoff,
+                           OutputStream output, LetterRenderer renderer) throws IOException {
+        try (var zip = new ZipOutputStream(new FilterOutputStream(output) {
+                 @Override public void close() throws IOException { flush(); }
+             }, StandardCharsets.UTF_8); var book = new XSSFWorkbook()) {
+            Styles styles = new Styles(book);
+            var notes = book.createSheet("口径说明");
+            notes.setColumnWidth(0, 23*256);
+            notes.setColumnWidth(1, 94*256);
+            headings(notes, styles, 0, "项目", "口径");
+            line(notes, styles, 1, "发函主体", name + " · " + MARK);
+            line(notes, styles, 2, "截止日", cutoff + "，仅展示，不按日期裁切流水或发货日期");
+            line(notes, styles, 3, "出函单位", "按底稿询证函编号分函，同一编号内合并相同合同。金额单位为元。");
+            var processing = report.letters().stream().findFirst().map(ExcelEngine.Letter::processing)
+                    .orElse(ExcelEngine.Processing.DEFAULT);
+            line(notes, styles, 4, "设备报表", "合同总价和累计收款分别相加，累计开票" +
+                    (processing.sumInvoices() ? "按合同逐行相加" : "取合同最大值") + "，缺失按零。");
+            line(notes, styles, 5, "函面合计", "已发货 + 未发货 = 底稿余额合计。有任一有效发货日期即视为整份合同已发货。");
+            line(notes, styles, 6, "往来明细", "付款参考为空时" +
+                    (processing.disableTextMatch() ? "不匹配" : "尝试按摘要唯一匹配") +
+                    (processing.keepLedgerRows() ? "，逐笔列示" : "，抵消及税金调整按规则整理") + "，净额允许与函面不同。");
+            line(notes, styles, 7, "列示方向", "RV、RE、DR 原符号记借方，其他类型反号记贷方。缺少凭证类型时按其他处理。");
+            line(notes, styles, 8, "合计范围", "仅统计已生成函件。阻断原因及未归属流水见异常清单。");
+            line(notes, styles, 9, "已知底稿余额", report.sourceTotal());
+            line(notes, styles, 10, "阻断已知余额", report.blockedTotal());
+            var register = book.createSheet("发函台账");
+            var widths = new int[]{15,30,34,14,10,18,18,18,18,12,46};
+            for (int i=0; i<widths.length; i++) register.setColumnWidth(i, widths[i]*256);
+            headings(register, styles, 0, "编号","发函编号","客户名称","销区","合同数","已发货","未发货","函面合计","往来明细净额","状态","文件");
+            register.createFreezePane(2,1);
+            BigDecimal shippedTotal = BigDecimal.ZERO, net = BigDecimal.ZERO;
+            int row = 1, count = 0;
+            Set<String> used = new HashSet<>();
+            var letters = new java.util.ArrayList<>(report.letters());
+            if (letters.stream().allMatch(l -> l.group().matches("[0-9]+")))
+                letters.sort(java.util.Comparator.comparing(l -> new java.math.BigInteger(l.group())));
+            for (var letter : letters) {
+                String file = "";
+                BigDecimal shipped = null, unshipped = null;
+                if (!letter.blocked()) {
+                    var base = safePart(LetterLayout.padded(letter.group())) + " " + safePart(letter.name());
+                    file = base+"-询证函.xlsx";
+                    for (int k=2; !used.add(file.toLowerCase(Locale.ROOT)); k++) file = base+"-"+k+"-询证函.xlsx";
+                    zip.putNextEntry(new ZipEntry("询证函/"+file));
+                    zip.write(renderer.render(letter));
+                    zip.closeEntry();
+                    shipped = LetterLayout.shipped(letter);
+                    unshipped = letter.balance().subtract(shipped);
+                    shippedTotal = shippedTotal.add(shipped);
+                    net = net.add(letter.ledgerNet());
+                    count++;
+                }
+                var lines = letter.arLines();
+                int contracts = (int)lines.stream().map(ExcelEngine.ArLine::contract).filter(java.util.Objects::nonNull).distinct().count();
+                line(register, styles, row++, letter.group(), LetterLayout.number(code,cutoff,letter.group()), letter.name(),
+                        lines.isEmpty() ? null : lines.get(0).zone(), contracts, shipped, unshipped,
+                        letter.balanceComplete() ? letter.balance() : null, letter.ledgerNet(), letter.blocked() ? "阻断" : "OK", file);
+            }
+            line(register, styles, row, "合计", null, count+" 封", null, null, shippedTotal,
+                    report.eligibleTotal().subtract(shippedTotal), report.eligibleTotal(), net);
+            notes.getHeader().setCenter(MARK);
+            register.getHeader().setCenter(MARK);
+            writeIssues(book, styles, report);
+            entry(zip, "发函台账.xlsx", book);
+        }
+    }
+
+    private static String safePart(String value) {
+        String clean = value.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").strip();
+        return clean.substring(0, clean.offsetByCodePoints(0, Math.min(36, clean.codePointCount(0,clean.length()))));
     }
 
     private static void writeLetter(XSSFWorkbook book, ExcelEngine.Letter letter, String subjectName, String title,
@@ -135,9 +209,13 @@ final class ExcelOutput {
                     letter.blocked() ? "阻断，未出样张" : "已出测试样张", letter.ledgerRows(), letter.ledgerNet());
         }
         register.createFreezePane(0, 9);
+        writeIssues(book, styles, report);
+    }
+
+    private static void writeIssues(XSSFWorkbook book, Styles styles, ExcelEngine.Report report) {
         XSSFSheet issues = sheet(book, styles, "异常清单", "按源工作表和 Excel 行号定位。", 15, 16, 28, 12, 77);
         headings(issues, styles, 4, "规则", "来源", "工作表", "行号", "说明");
-        row = 5;
+        int row = 5;
         for (ExcelEngine.Issue issue : report.issues()) {
             line(issues, styles, row++, issue.rule(), "ar".equals(issue.source()) ? "底稿" : "明细账", issue.sheet(), issue.row(), issue.message());
         }
@@ -246,19 +324,33 @@ final class ExcelOutput {
     static byte[] sample(String kind) throws IOException {
         try (XSSFWorkbook book = new XSSFWorkbook(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
             Styles styles = new Styles(book);
+            boolean trial = kind.startsWith("trial-");
+            if (trial) kind = kind.substring("trial-".length());
             if ("ar".equalsIgnoreCase(kind)) {
                 XSSFSheet sheet = book.createSheet("合成底稿");
                 line(sheet, styles, 0, "内测合成数据，请勿用于正式发函");
-                headings(sheet, styles, 2, "询证函编号", "SAP代码", "客户名称", "合同号", "合同金额", "收款合计", "应收账款余额", "已开票金额", "车间发货日期");
-                line(sheet, styles, 3, "TEST-A", "0000009001", "合成客户甲", "TEST000001", new BigDecimal("1000.25"), new BigDecimal("400.25"), new BigDecimal("600.00"), new BigDecimal("500.00"), "2026-11-02");
-                line(sheet, styles, 4, "TEST-B", "0000009001", "合成客户甲", "TEST000002", new BigDecimal("200.00"), new BigDecimal("250.00"), new BigDecimal("-50.00"), null, null);
+                headings(sheet, styles, 2, "询证函编号", "SAP代码", "客户名称", "合同号", "合同金额", "收款合计", "应收账款余额", "已开票金额", "车间发货日期", "销区", "型号规格");
+                if (trial) {
+                    line(sheet, styles, 3, "01", "0000009001", "合成客户甲", "HT100001", new BigDecimal("100"), new BigDecimal("20"), new BigDecimal("80"), new BigDecimal("80"), null, "示例一区", "设备 A");
+                    line(sheet, styles, 4, "01", "0000009001", "合成客户甲", "HT100001", new BigDecimal("60"), new BigDecimal("10"), new BigDecimal("50"), new BigDecimal("80"), "2026-10-12", "示例一区", "设备 A");
+                } else {
+                    line(sheet, styles, 3, "TEST-A", "0000009001", "合成客户甲", "TEST000001", new BigDecimal("1000.25"), new BigDecimal("400.25"), new BigDecimal("600.00"), new BigDecimal("500.00"), "2026-11-02","示例一区","设备 A");
+                    line(sheet, styles, 4, "TEST-B", "0000009001", "合成客户甲", "TEST000002", new BigDecimal("200.00"), new BigDecimal("250.00"), new BigDecimal("-50.00"), null, null,"示例一区","设备 B");
+                }
             } else if ("ledger".equalsIgnoreCase(kind)) {
                 XSSFSheet sheet = book.createSheet("Sheet1");
                 line(sheet, styles, 0, "内测合成数据，请勿用于正式发函");
-                headings(sheet, styles, 1, "客户", "付款参考", "总帐金额", "总账科目", "凭证日期", "文本");
-                line(sheet, styles, 2, "0000009001", "TEST000001", new BigDecimal("1000.25"), "1122010020", "2026-10-08", "合成应收");
-                line(sheet, styles, 3, "0000009001", "TEST000001", new BigDecimal("-400.25"), "1122010020", "2026-11-03", "合成收款（在测试展示截止日之后）");
-                line(sheet, styles, 4, "0000009001", "TEST000002", new BigDecimal("-50.00"), "2204010020", "2026-10-28", "合成预收");
+                headings(sheet, styles, 1, "客户", "付款参考", "总帐金额", "总账科目", "凭证日期", "文本", "凭证类型", "凭证编号", "反记账");
+                if (trial) {
+                    line(sheet, styles, 2, "0000009001", null, new BigDecimal("160"), "1122010020", "2026-10-08", "销售 HT100001", "RV", "100001", "");
+                    line(sheet, styles, 3, "0000009001", "HT100001", new BigDecimal("-30"), "1122010020", "2026-10-09", "合成收款", "ZR", "100002", "");
+                    line(sheet, styles, 4, "0000009001", "HT100001", new BigDecimal("15"), "1122010020", "2026-10-10", "调整", "SA", "100003", "");
+                    line(sheet, styles, 5, "0000009001", "HT100001", new BigDecimal("-15"), "1122010020", "2026-10-11", "冲回调整", "SA", "100004", "");
+                } else {
+                    line(sheet, styles, 2, "0000009001", "TEST000001", new BigDecimal("1000.25"), "1122010020", "2026-10-08", "合成应收","RV","100001","");
+                    line(sheet, styles, 3, "0000009001", "TEST000001", new BigDecimal("-400.25"), "1122010020", "2026-11-03", "合成收款（在测试展示截止日之后）","ZR","100002","");
+                    line(sheet, styles, 4, "0000009001", "TEST000002", new BigDecimal("-50.00"), "2204010020", "2026-10-28", "合成预收","ZR","100003","");
+                }
             } else {
                 throw new IOException("未知合成样例类型；支持 ar、ledger");
             }

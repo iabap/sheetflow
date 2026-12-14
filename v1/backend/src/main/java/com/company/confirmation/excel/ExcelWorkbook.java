@@ -56,12 +56,18 @@ final class ExcelWorkbook {
         return open(input,label,anchored,false);
     }
     static XSSFWorkbook openJxls(InputStream input) throws IOException {return open(input,"JXLS 母版",true,true);}
+    static XSSFWorkbook openLayout(InputStream input) throws IOException {
+        return open(input, "版式", true, true, true);
+    }
     private static XSSFWorkbook open(InputStream input,String label,boolean anchored,boolean jxls) throws IOException {
+        return open(input,label,anchored,jxls,false);
+    }
+    private static XSSFWorkbook open(InputStream input,String label,boolean anchored,boolean jxls,boolean layout) throws IOException {
         if (input == null) throw new IOException(label + "未提供");
         byte[] bytes = input.readNBytes(MAX_UPLOAD + 1);
         if (bytes.length > MAX_UPLOAD) throw new IOException(label + "超过 8 MiB 上限");
         try {
-            preflight(bytes, anchored,jxls);
+            preflight(bytes, anchored,jxls,layout);
             XSSFWorkbook workbook = new XSSFWorkbook(new ByteArrayInputStream(bytes));
             try {
                 checkShape(workbook);
@@ -81,7 +87,7 @@ final class ExcelWorkbook {
         }
     }
 
-    private static void preflight(byte[] bytes, boolean anchored,boolean jxls) throws IOException {
+    private static void preflight(byte[] bytes, boolean anchored,boolean jxls,boolean layout) throws IOException {
         XMLInputFactory xml = XMLInputFactory.newDefaultFactory();
         xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -90,7 +96,9 @@ final class ExcelWorkbook {
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes))) {
             for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 String name = entry.getName();
-                if (!seen.add(name) || seen.size() > MAX_PARTS || entry.isDirectory() || !(allowedPart(name) || anchored && drawingPart(name) || jxls && notePart(name))) {
+                boolean printer = layout && name.matches("xl/printerSettings/printerSettings[0-9]+[.]bin");
+                boolean chain = layout && name.equals("xl/calcChain.xml");
+                if (!seen.add(name) || seen.size() > MAX_PARTS || entry.isDirectory() || !(printer || chain || allowedPart(name) || layout && name.matches("xl/media/image[0-9]+[.]jpe?g") || anchored && drawingPart(name) || jxls && notePart(name))) {
                     throw new IOException("只接受无外链、宏、嵌入对象和绘图的普通 .xlsx 文件");
                 }
                 if (entry.getSize() > MAX_PART) throw new IOException("工作簿单个部件解压超过上限");
@@ -98,9 +106,12 @@ final class ExcelWorkbook {
                 byte[] part = zip.readNBytes(remaining + 1);
                 if (part.length > remaining) throw new IOException("工作簿解压超过上限");
                 limits.expanded += part.length;
+                if (printer) { zip.closeEntry(); continue; }
                 if (anchored && name.startsWith("xl/media/")) {
-                    if (part.length < 8 || part[0] != (byte)137 || part[1] != 'P' || part[2] != 'N' || part[3] != 'G') throw new IOException("只允许内嵌 PNG 图片");
-                } else inspectXml(xml, name, part, limits, anchored,jxls);
+                    if(layout && name.matches(".*[.]jpe?g")){
+                        if(part.length<4||part[0]!=(byte)255||part[1]!=(byte)216||part[2]!=(byte)255)throw new IOException("JPEG 图片无效");
+                    }else if (part.length < 8 || part[0] != (byte)137 || part[1] != 'P' || part[2] != 'N' || part[3] != 'G') throw new IOException("只允许内嵌 PNG 图片");
+                } else inspectXml(xml, name, part, limits, anchored,jxls,layout);
                 zip.closeEntry();
             }
         } catch (XMLStreamException e) {
@@ -121,7 +132,7 @@ final class ExcelWorkbook {
     }
 
     private static boolean notePart(String n){return n.matches("xl/(?:comments[0-9]+\\.xml|comments/comment[0-9]+\\.xml|drawings/vmlDrawing[0-9]+\\.vml)");}
-    private static void inspectXml(XMLInputFactory factory, String name, byte[] part, Limits limits, boolean anchored, boolean jxls)
+    private static void inspectXml(XMLInputFactory factory, String name, byte[] part, Limits limits, boolean anchored, boolean jxls, boolean layout)
             throws XMLStreamException, IOException {
         XMLStreamReader reader = factory.createXMLStreamReader(new ByteArrayInputStream(part));
         boolean sheet = name.startsWith("xl/worksheets/");
@@ -154,6 +165,13 @@ final class ExcelWorkbook {
                     String officeRel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
                     boolean drawingRel = anchored && ((officeRel + "drawing").equals(type) || (officeRel + "image").equals(type));
                     boolean noteRel=jxls && ( (officeRel+"comments").equals(type) || (officeRel+"vmlDrawing").equals(type));
+                    // Only the layout importer can discard local print drivers and Excel’s formula cache.
+                    if (layout && target != null && (mode == null || mode.equals("Internal"))) {
+                        if ((officeRel+"calcChain").equals(type) && name.equals("xl/_rels/workbook.xml.rels")
+                                && target.equals("calcChain.xml")) continue;
+                        if ((officeRel+"printerSettings").equals(type) && name.matches("xl/worksheets/_rels/sheet[0-9]+[.]xml[.]rels")
+                                && target.matches("[.][.]/printerSettings/printerSettings[0-9]+[.]bin")) continue;
+                    }
                     if (type == null || !(REL_TYPES.contains(type) || drawingRel || noteRel) || (mode != null && !"Internal".equals(mode)) || target == null) {
                         throw new IOException("工作簿包含外部或不受支持的关系");
                     }
@@ -163,7 +181,7 @@ final class ExcelWorkbook {
                     else if (drawingRel) {
                         boolean image = type.endsWith("/image");
                         String prefix = image ? "media/image" : "drawings/drawing";
-                        if (!name.startsWith(image ? "xl/drawings/_rels/" : "xl/worksheets/_rels/") || !target.matches("(?:/xl/|\\.\\./)" + prefix + "[0-9]+\\." + (image ? "png" : "xml"))) throw new IOException("图片关系不符合受支持的内嵌格式");
+                        if (!name.startsWith(image ? "xl/drawings/_rels/" : "xl/worksheets/_rels/") || !target.matches("(?:/xl/|\\.\\./)" + prefix + "[0-9]+\\." + (image ? (layout?"(?:png|jpe?g)":"png") : "xml"))) throw new IOException("图片关系不符合受支持的内嵌格式");
                     } else if (!path.equals("xl/workbook.xml") && !DATA_PART.matcher(path).matches()) {
                         throw new IOException("工作簿关系指向不受支持的部件");
                     }

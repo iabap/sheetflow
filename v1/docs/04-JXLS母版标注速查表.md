@@ -1,16 +1,55 @@
-# JXLS 母版标注速查表（财务 / IT）
+# 按三张表制作询证函模板
 
-从「方案设置 → 母版与主体 → 下载 JXLS 标准母版」开始。也可打开[随包标准母版](../backend/samples/jxls-m1/标准母版.xlsx)。请使用合成数据，把定稿另存为 `.xlsx`；不要混用旧版 `{{…}}` 锚点。
+进入「询证函设置 → 模板与主体」，可直接查看标准示例或已发布的模板。模板定义 Excel 输出的文字、格式和填数位置。在「两份源表」核对底稿、明细账各自的列名，在「加工规则」设置数据如何处理。新建批次时再上传当期文件。
 
-| 在哪里填写 | 示例 | 用途 |
+1. 使用当前模板、标准示例或上传一份合成 Excel。若上传的文件含不支持的公式或打印设置，选择「导入版式」可生成副本，保留文字、数值、单元格样式、行高列宽及合并区域。副本会移除公式、图片、批注和打印设置。原文件不变。
+2. 切换到「在线标注」，点击需要自动填数的单元格。在「填入字段」中选择客户名称、应收余额合计等字段。选中部分文字后插入字段可以保留前后文字。地址、联系人等固定文字直接在「单元格内容」中修改。所有模板至少要有客户名称和应收余额合计。
+3. 在合同或流水明细的首格设置「合同明细行」或「往来明细行」，结束位置填写同一行最后一列的坐标，例如 H8。明细行中的每一格都可单独绑定字段。每张表首次应用标注时自动补齐缺少的工作表范围，需要调整时选中 A1。
+4. 点击「应用标注」生成并校验草稿。若有错误，继续编辑后再次应用。「撤销修改」只撤销尚未应用的操作。「移除」会放弃本次草稿并返回当前模板。
+5. 切换到「填充样张」，核对 0、1、3 行效果。网页每表最多展示前 100 行。图片、分页和打印效果请下载样张后在 Excel 核对。可用「下载当前模板」保存可继续编辑的副本。
+6. 到「试算预览」用两份样本核对第一封可生成的函。点击「核对本函来源行」查看行号和金额，按需返回「加工规则」修改后重新试算。
+7. 确认后点击「发布新版本」。未发布的文件只保留在当前页面，刷新或离开前请下载或发布。离线示例只支持查看，编辑请登录工作台。
+
+如需在 Excel 中操作，可[下载标准模板](../backend/samples/jxls-m1/标准母版.xlsx)，参照下表设置。内测环境只使用合成数据。
+
+## 对照标准模板标注
+
+每张表 A1 插入普通单元格批注（非对话式评论），每表一个矩形。调整行列后要同步更新 `lastCell`，覆盖合计和落款。明细只留一个原型行。
+
+| 工作表 | 位置 | 单元格内容或批注 |
 |---|---|---|
-| 每张表的 A1，插入普通单元格批注（非对话式评论） | `jx:area(lastCell="C8")` | 覆盖本表所有内容，包括合计、落款。每张表一个矩形。 |
-| 抬头单元格 | `致：${customer.name}` | 必须出现客户名称。客户编码用 `${customer.code}`，保留前导零。 |
-| 金额单元格 | `${summary.totalBalance}` | 必填；单独放一格，设置金额格式，不在表达式里拼货币单位。 |
-| 合同原型行的首格批注 | `jx:each(items="contracts" var="c" lastCell="C6")` | 示例为第 6 行，循环使用该行样式。单元格可填 `${c.contractNo}`、`${c.receivableBalance}`。下一行可用 `=SUM(B6)`，三行时变为 `SUM(B6:B8)`。 |
-| 往来原型行的首格批注 | `jx:each(items="ledgers" var="l" lastCell="B3")` | 例如在 A3/B3 填 `${l.glAccount}` / `${l.amount}`。 |
-| 可选标题行批注 | `jx:if(condition="hasLedgers" lastCell="B2")` | 有流水才显示。另支持 `hasContracts`。条件、合同、流水使用不同的单行区域。 |
+| 询证函 | A1 批注 | `jx:area(lastCell="F25")` |
+| 询证函 | B3、F14 | 客户名称 `${customer.name}` 和底稿余额合计 `${summary.totalBalance}` 必填。金额单独放一格，设置金额格式。 |
+| 询证函 | F2、C8、B17 | 分别使用 `${letter.letterNo}`、`${letter.cutoffExcel}`、`${entity.name}`。C8 设置为 Excel 日期格式。 |
+| 询证函 | F10、F12 | `${summary.shippedAmount}`、`${summary.unshippedAmount}`。F11、F13 用 SUM 小计，F14 自动生成两类金额相加的公式。 |
+| 设备报表 | A1 批注 | `jx:area(lastCell="H9")` |
+| 设备报表 | A8 批注 | `jx:each(items="equipment" var="c" lastCell="H8")` |
+| 设备报表 | A8、E8、E9 | `${c.contractNo}`、`${c.receivableBalance}`、`=SUM(E8)`。三行时公式自动展开为 `SUM(E8:E10)`。 |
+| 往来明细 | A1 批注 | `jx:area(lastCell="F9")` |
+| 往来明细 | A8 批注 | `jx:each(items="postings" var="l" lastCell="F8")` |
+| 往来明细 | A8 至 F8 | 依次填 `${l.postingDate}`、`${l.text}`、`${l.debit}`、`${l.credit}`、`${l.runningBalance}`、`${l.note}`。 |
+| 往来明细 | E9 | `${summary.ledgerNetAmount}`。系统在每个合同的流水后插入小计，合计随之下移。 |
 
-**可用字段**（均用 `${…}`）：`entity.code/name`；`customer.code/name`；`letter.letterNo/batchNo/cutoffDate/cutoffDateCn`；`summary.totalBalance/ledgerNetAmount/contractCount/ledgerCount`；合同 `c.contractNo/contractAmount/receivedAmount/receivableBalance/invoicedAmount/shipDate`；往来 `l.glAccount/contractRef/amount/docDate/text`。斜杠表示同一对象的不同字段，不是表达式语法。`docDate` 是凭证日期，不是过账日期。
+## 标准模板的计算规则
 
-**发布前核对**：选择母版 → 查看字段及批注坐标 → 分別下载 0、1、3 行样张 → 在桌面 Excel 打印预览中核对 Logo、合计、落款与分页 → 发布新版本。不替换文件会继承原版。未知字段、自由方法调用及未支持的公式不能发布。本版不推算销区、发货拆分、借贷分栏和正式函号。
+- 按询证函编号分函，同一编号只允许一个客户。同合同多行按首次出现的顺序合并，合同金额与累计收款各自相加，累计开票默认取最大值，若每行记录本次发生额可改为逐行相加，全部为空按零处理。任一行有有效发货日期即整份合同归入已发货，负余额保留负号。截止日用于展示，不截断流水或发货日期。
+- 设备报表从第 8 行开始。B 列读型号规格，C、D、F 列为合同总价、收款和已开票。生成时 E 列写 C 减 D，G 列写 C 减 F，末行对 C 至 G 各列求和。底稿余额不平默认阻断。若方案明确改为仅告警，差异合同的 E 列保留底稿值，避免重算后改变已核对的函面余额。
+- 明细账优先按客户编码和付款参考唯一归属。付款参考空白时，默认从摘要提取唯一且匹配该客户的合同号，并记录告警。可在加工规则中关闭摘要匹配。不能唯一归属时进入异常清单，避免客户拆函时重复列示流水。
+- 往来明细按合同、凭证日期、源行号排列。RV、RE、DR 记借方，保留红冲负号。其余凭证类型按原值取反记贷方。缺少凭证类型也按其他类型处理，建议上传时提供凭证类型、凭证编号和反记账标志。空摘要按凭证类型及科目补充，摘要含“全电普票”时填入备注。
+- 同一合同内，净额为零的 SA、符合条件的清账凭证组、同日同额且跨凭证的反记账对、配对的税金调整行可从列示中去除。只有按原版 13% 系数推算的增量与提前开票调整额完全相等时才还原票面。选择「逐笔保留」时跳过抵消和税金还原。原始行和净额保留在批次快照中，原始行数不含新增小计。
+- 每份合同重新滚算余额。合同小计按借方合计减贷方合计计算，往来净额独立于函面。超过 128 个合同块时，往来总计写入精确数值，避免超长公式。
+- 压缩包包含 `询证函/编号 客户名-询证函.xlsx` 和 `发函台账.xlsx`。台账含口径说明、发函台账、异常清单。台账列出阻断记录，金额汇总只统计已生成函件。编号带内测标记，示例中的联系方式均为合成信息。
+
+## 其他可用字段
+
+字段写成 `${对象.字段名}`，不要混用旧锚点。可用对象和字段如下。
+
+- `entity` 和 `customer` 均有 `code`、`name`。
+- `letter` 有 `letterNo`、`batchNo`、`cutoffDate`、`cutoffDateCn`、`cutoffExcel`、`cutoffYmd`。
+- `summary` 有 `totalBalance`、`ledgerNetAmount`、`contractCount`、`ledgerCount`、`shippedAmount`、`unshippedAmount`。
+- 合同行 `c` 有 `contractNo`、`contractAmount`、`receivedAmount`、`receivableBalance`、`invoicedAmount`、`shipDate`、`model`。标准 `equipment` 循环还提供 `uninvoicedAmount`。
+- 流水行 `l` 有 `glAccount`、`contractRef`、`amount`、`docDate`、`text`。标准 `postings` 循环还提供 `postingDate`、`debit`、`credit`、`runningBalance`、`note`。
+
+已有的 `contracts`、`ledgers` 循环仍按原始明细逐行输出。标准模板使用 `equipment`、`postings`。金额字段单独放在一个单元格内，保留对应的操作数，系统才能根据实际列位置生成公式。
+
+可在独立标题行添加 `jx:if(condition="hasLedgers" lastCell="F7")`，只在有流水时显示。也支持 `hasContracts`。条件、合同、流水各用独立单行区域。用户自行编写的公式仅支持本表 SUM 引用。批次预检会阻断底稿余额合计或流水净额超过 Excel 15 位有效数字精度的函组，并标出对应源表及首条明细行。

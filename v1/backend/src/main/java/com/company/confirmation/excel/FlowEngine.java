@@ -1,0 +1,645 @@
+package com.company.confirmation.excel;
+
+import java.io.*;
+import java.math.*;
+import java.util.*;
+import java.util.stream.Collectors;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.WorkbookUtil;
+import org.apache.poi.xssf.usermodel.*;
+
+/** A closed set of relational operations. Neither a prompt nor a workbook can supply executable expressions. */
+public final class FlowEngine {
+    public record Source(String name, String sheet, int header) {}
+    public record Column(String field, String as, String fn) {}
+    public record Step(String name, String op, String input, String right, List<String> keys, List<String> match,
+                       List<Column> metrics, String field, String fn, String arg, boolean constant, String as,
+                       String yes, String no) {}
+    public record Output(String sheet, String input, List<Column> columns) {}
+    public record Plan(List<Source> sources, List<Step> steps, List<Output> outputs, String instructions,
+                       List<FlowLayout.Binding> bindings, FlowBatch.Split split) {
+        public Plan(List<Source> sources,List<Step> steps,List<Output> outputs,String instructions,List<FlowLayout.Binding> bindings){
+            this(sources,steps,outputs,instructions,bindings,null);
+        }
+    }
+    public record Upload(String name, byte[] bytes) {}
+    public record Origin(String source, String file, String sheet, int row) {}
+    public record Line(List<String> values, List<Origin> origins, int originCount) {}
+    public record Sample(String name, List<String> fields, int count, List<Line> rows, List<String> notes) {}
+    public record Preview(List<Sample> stages, List<Sample> outputs, String error, WorkbookView workbook) {}
+    private record Data(Map<String,Object> values, List<Origin> origins, int count) {}
+    private record Table(List<String> fields, List<Data> rows, List<String> notes) {
+        Table(List<String> fields,List<Data> rows){this(fields,rows,List.of());}
+        void check(String field) {
+            require(field!=null && fields.contains(field),"找不到列「"+field+"」，请核对表头");
+        }
+        Sample sample(String name) {
+            return new Sample(name, fields, rows.size(), rows.stream().limit(30).map(row ->
+                    new Line(fields.stream().map(k -> display(row.values.get(k))).toList(),row.origins,row.count)).toList(),notes);
+        }
+    }
+    private final Map<String,Table> data = new LinkedHashMap<>();
+    private final Map<String,Table> outputs = new LinkedHashMap<>();
+    private long cells;
+    private int fileCount;
+    public static final Set<String> COMPARISONS=Set.of("eq","ne","in","notIn","contains","empty","notEmpty","gt","gte","lt","lte");
+    public static final Set<String> AGGREGATIONS=Set.of("sum","max","min","count","avg","first");
+    private static final MathContext EXCEL_PRECISION=new MathContext(15,RoundingMode.HALF_UP);
+    private static final int MAX_ROWS=30000, MAX_ORIGINS=30;
+    private static void require(boolean ok,String message) {
+        if(!ok) throw new IllegalArgumentException(message);
+    }
+    private static String name(String s) {
+        require(s!=null && !s.isBlank() && s.length()<=80 && s.equals(s.strip()) && !s.matches("(?s).*\\p{Cc}.*"),
+                "名称须为 1 至 80 个字符，首尾不能有空格");
+        return s;
+    }
+    private static String display(Object v) {
+        return v instanceof BigDecimal d ? d.stripTrailingZeros().toPlainString() : Objects.toString(v,"");
+    }
+    private static BigDecimal decimal(Object v,String field) {
+        String s=display(v);
+        require(s.length()<=48 && s.matches("[-+]?(?:\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.\\d+)?"),
+                "「"+field+"」包含空值或非数字，请先筛选或补齐");
+        return new BigDecimal(s.replace(",",""));
+    }
+    private static List<String> distinct(List<String> keys) {
+        require(keys!=null && !keys.isEmpty() && keys.size()<=64,"请指定 1–64 个字段");
+        keys.forEach(FlowEngine::name);
+        require(new HashSet<>(keys).size()==keys.size(),"字段名重复，请修改列名或别名");
+        return List.copyOf(keys);
+    }
+    private static List<String> key(Data row,List<String> fields) {
+        return fields.stream().map(k -> display(row.values.get(k))).toList();
+    }
+    private static Data derived(Map<String,Object> values, List<Data> rows) {
+        return new Data(values,rows.stream().flatMap(r -> r.origins.stream()).limit(MAX_ORIGINS).toList(),
+                (int)Math.min(Integer.MAX_VALUE,rows.stream().mapToLong(Data::count).sum()));
+    }
+    private static Object read(Cell c,DataFormatter format) {
+        if(c==null || c.getCellType()==CellType.BLANK)return null;
+        if(c.getCellType()==CellType.STRING)return c.getStringCellValue().strip();
+        if(c.getCellType()==CellType.NUMERIC) {
+            if(DateUtil.isCellDateFormatted(c))return c.getLocalDateTimeCellValue().toLocalDate().toString();
+            if(Objects.toString(c.getCellStyle().getDataFormatString(),"").matches("0{2,32}"))return format.formatCellValue(c);
+            var number=new BigDecimal(((XSSFCell)c).getRawValue());
+            require(Math.abs((long)number.scale())<=32 && number.precision()<=32,"数字超出支持范围");
+            // Excel displays 15 significant digits. Preserve integral identifiers, including long codes.
+            return number.stripTrailingZeros().scale()>0 ? number.round(EXCEL_PRECISION) : number;
+        }
+        if(c.getCellType()==CellType.BOOLEAN)return String.valueOf(c.getBooleanCellValue());
+        throw new IllegalArgumentException(c.getAddress()+" 含公式或错误，请先在 Excel 中粘贴为值");
+    }
+    public record SheetHint(String sheet, int header, List<String> fields, boolean hidden, String warning) {}
+
+    private static Map<String,Integer> header(Row row,DataFormatter format,String label) {
+        require(row!=null && row.getLastCellNum()>0,"找不到所选表头行");
+        Map<String,Integer> index=new LinkedHashMap<>();
+        for(var cell:row){
+            String field=display(read(cell,format));
+            if(!field.isEmpty())require(index.put(name(field),cell.getColumnIndex())==null,label+" 存在重复列「"+field+"」");
+        }
+        distinct(new ArrayList<>(index.keySet()));
+        return index;
+    }
+    // Prefer the first populated row. Skip a single title above a wider row of labels.
+    private static int detectHeader(Sheet sheet){
+        int first=0;
+        for(Row row:sheet){
+            int n=row.getRowNum()+1;
+            if(n>100 || first>0&&n>first+5)break;
+            int filled=0,strings=0;
+            for(Cell cell:row){
+                if(cell.getCellType()==CellType.BLANK)continue;
+                if(cell.getCellType()==CellType.STRING){
+                    if(cell.getStringCellValue().isBlank())continue;
+                    strings++;
+                }
+                filled++;
+            }
+            if(filled==0)continue;
+            if(first==0)first=n;
+            if(filled>1)return strings==filled?n:first;
+        }
+        return Math.max(1,first);
+    }
+    public static List<SheetHint> inspect(Upload file, Integer sheetIndex, Integer headerRow) throws IOException {
+        var format=new DataFormatter(Locale.CHINA);
+        var hints=new ArrayList<SheetHint>();
+        try(var book=ExcelWorkbook.openLayout(new ByteArrayInputStream(file.bytes))){
+            require(sheetIndex==null || sheetIndex>=0&&sheetIndex<book.getNumberOfSheets(),"请选择有效工作表");
+            require(headerRow==null || headerRow>=1&&headerRow<=100,"表头行须在 1–100 之间");
+            for(int i=0;i<book.getNumberOfSheets();i++){
+                if(sheetIndex!=null && sheetIndex!=i)continue;
+                var sheet=book.getSheetAt(i);
+                int n=headerRow==null?detectHeader(sheet):headerRow;
+                boolean hidden=book.isSheetHidden(i)||book.isSheetVeryHidden(i);
+                List<String> fields=List.of();
+                String warning=null;
+                try{fields=List.copyOf(header(sheet.getRow(n-1),format,sheet.getSheetName()).keySet());}
+                catch(IllegalArgumentException e){warning=e.getMessage();}
+                hints.add(new SheetHint(sheet.getSheetName(),n,fields,hidden,warning));
+            }
+        }
+        return hints;
+    }
+    private Table source(Source s,List<Upload> files) throws IOException {
+        require(files!=null && !files.isEmpty(),"请为「"+s.name+"」选择工作簿");
+        require(s.header>=1 && s.header<=100,"表头行须在 1–100 之间");
+        List<String> fields=null;
+        var rows=new ArrayList<Data>();
+        var notes=new ArrayList<String>();
+        var format=new DataFormatter(Locale.CHINA);
+        var hashes=new HashSet<String>();
+        for(var f:files) {
+            require(++fileCount<=32,"每次最多处理 32 份文件");
+            require(hashes.add(org.apache.commons.codec.digest.DigestUtils.sha256Hex(f.bytes)),"同一数据源内重复上传了相同文件");
+            try(var book=ExcelWorkbook.openLayout(new ByteArrayInputStream(f.bytes))) {
+                FlowFormula.evaluate(book,true);
+                var sheet=s.sheet==null || s.sheet.isBlank()?book.getSheetAt(0):book.getSheet(s.sheet);
+                require(sheet!=null,f.name+" 找不到工作表「"+s.sheet+"」");
+                var index=header(sheet.getRow(s.header-1),format,f.name);
+                if(fields==null)fields=distinct(new ArrayList<>(index.keySet()));
+                require(index.keySet().equals(new HashSet<>(fields)),f.name+" 与同一数据源的首份文件表头不一致");
+                var active=new HashSet<>(index.values());
+                int start=rows.size();
+                for(Row row:sheet) {
+                    if(row.getRowNum()<s.header)continue;
+                    for(var cell:row)if(!active.contains(cell.getColumnIndex())&&!display(read(cell,format)).isBlank())
+                        throw new IllegalArgumentException(f.name+" 的 "+cell.getAddress()+" 对应列缺少表头");
+                    Map<String,Object> values=new LinkedHashMap<>();
+                    for(String field:fields) values.put(field,read(row.getCell(index.get(field)),format));
+                    if(values.values().stream().allMatch(v -> display(v).isBlank()))continue;
+                    require(rows.size()<MAX_ROWS,"单个数据源最多 "+MAX_ROWS+" 行");
+                    rows.add(new Data(values,List.of(new Origin(s.name,f.name,sheet.getSheetName(),row.getRowNum()+1)),1));
+                }
+                notes.add(f.name+" · "+sheet.getSheetName()+" · "+(rows.size()-start)+" 行");
+            }
+        }
+        return new Table(fields,rows,notes);
+    }
+    private Table get(String id) {
+        require(id!=null && data.containsKey(id),"找不到输入表「"+id+"」，请核对上游名称和顺序");
+        return data.get(id);
+    }
+    private static Set<String> choices(Object value) {
+        var items=Arrays.stream(display(value).split("[,，]")).map(String::strip)
+                .filter(v->!v.isEmpty()).collect(Collectors.toSet());
+        require(!items.isEmpty(),"请填写至少一个比较值，多个值用逗号分隔");
+        return items;
+    }
+    private static boolean compare(Object a,String fn,Object b,String field) {
+        return switch(fn) {
+            case "eq","ne" -> {
+                boolean equal=a instanceof BigDecimal x && display(b).matches("[-+]?[0-9]+([.][0-9]+)?")
+                        ? x.compareTo(decimal(b,"比较值"))==0 : display(a).equals(display(b));
+                yield "eq".equals(fn)==equal;
+            }
+            case "in","notIn" -> {
+                var items=b instanceof Set<?> set?set:choices(b);
+                yield items.contains(display(a))=="in".equals(fn);
+            }
+            case "contains" -> display(a).contains(display(b));
+            case "notEmpty" -> !display(a).isEmpty();
+            case "empty" -> display(a).isEmpty();
+            case "gt","gte","lt","lte" -> {
+                int cmp=decimal(a,field).compareTo(decimal(b,"比较值"));
+                yield switch(fn){case "gt" -> cmp>0;case "gte" -> cmp>=0;case "lt" -> cmp<0;default -> cmp<=0;};
+            }
+            default -> throw new IllegalArgumentException("请选择有效的比较方式");
+        };
+    }
+    private static Object calculate(Step s,Object a,Object b) {
+        if("concat".equals(s.fn)){
+            String v=display(a)+display(b);
+            require(v.length()<=4096,"拼接结果过长");
+            return v;
+        }
+        if("coalesce".equals(s.fn))return display(a).isEmpty()?b:a;
+        BigDecimal x=decimal(a,s.field),y=decimal(b,s.arg);
+        return switch(s.fn) {
+            case "add" -> x.add(y);
+            case "sub" -> x.subtract(y);
+            case "mul" -> x.multiply(y);
+            case "div" -> {
+                require(y.signum()!=0,"除数为零，请先筛选或修改规则");
+                yield x.divide(y,6,RoundingMode.HALF_UP);
+            }
+            default -> throw new IllegalArgumentException("不支持的计算方式");
+        };
+    }
+    private Table transform(Step s,Table t) {
+        t.check(s.field);
+        boolean filter=s.op.equals("filter"),calc=s.op.equals("calc");
+        boolean unary=!calc && Set.of("empty","notEmpty").contains(name(s.fn));
+        if(!unary && !s.constant)t.check(s.arg);
+        if(calc)require(Set.of("add","sub","mul","div","concat","coalesce").contains(name(s.fn)),"请选择计算方式");
+        else require(COMPARISONS.contains(name(s.fn)),"请选择比较方式");
+        Object constant=s.constant&&Set.of("in","notIn").contains(s.fn)?choices(s.arg):Objects.toString(s.arg,"");
+        var fields=new ArrayList<>(t.fields);
+        if(!filter)fields.add(name(s.as));
+        distinct(fields);
+        var out=new ArrayList<Data>();
+        for(var row:t.rows) {
+            Object a=row.values.get(s.field),b=s.constant?constant:row.values.get(s.arg);
+            try {
+                if(filter) {
+                    if(compare(a,s.fn,b,s.field))out.add(row);
+                } else {
+                    var values=new LinkedHashMap<>(row.values);
+                    Object v=calc?calculate(s,a,b):compare(a,s.fn,b,s.field)?s.yes:s.no;
+                    require(display(v).length()<=4096,"计算值过长");
+                    values.put(s.as,v);
+                    out.add(new Data(values,row.origins,row.count));
+                }
+            } catch(IllegalArgumentException e) {
+                Origin origin=row.origins.get(0);
+                throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行附近 · "+e.getMessage());
+            }
+        }
+        return new Table(fields,out,filter?List.of("筛除 "+(t.rows.size()-out.size())+" 行"):List.of());
+    }
+    // Signed movements, in input order within each group. Subtotal rows contain
+    // display columns and group keys only, so the original amount is not counted twice.
+    private Table ledger(Step s,Table t){
+        distinct(s.keys).forEach(t::check);
+        t.check(s.field);t.check(s.arg);
+        require(!s.keys.contains(s.field)&&!s.keys.contains(s.arg)&&!s.field.equals(s.arg),"金额、摘要和分组列不能重复");
+        var fields=new ArrayList<>(t.fields);
+        fields.addAll(List.of("借方","贷方","滚动余额"));
+        distinct(fields);
+        var groups=new LinkedHashMap<List<String>,List<Data>>();
+        for(var row:t.rows){
+            var id=key(row,s.keys);
+            require(!id.contains(""),"流水分组列不能为空");
+            groups.computeIfAbsent(id,k->new ArrayList<>()).add(row);
+        }
+        var result=new ArrayList<Data>();
+        for(var group:groups.values()){
+            BigDecimal debit=BigDecimal.ZERO,credit=BigDecimal.ZERO;
+            for(var line:group){
+                var values=new LinkedHashMap<>(line.values);
+                BigDecimal amount=decimal(values.get(s.field),s.field);
+                if(amount.signum()>=0){
+                    debit=debit.add(amount);
+                    values.put("借方",amount);
+                }else{
+                    credit=credit.subtract(amount);
+                    values.put("贷方",amount.negate());
+                }
+                values.put("滚动余额",debit.subtract(credit));
+                result.add(new Data(values,line.origins,line.count));
+            }
+            var summary=new LinkedHashMap<String,Object>();
+            for(String key:s.keys)summary.put(key,group.get(0).values.get(key));
+            summary.put(s.arg,display(summary.get(s.keys.get(s.keys.size()-1)))+" 小计");
+            summary.put("借方",debit);summary.put("贷方",credit);
+            summary.put("滚动余额",debit.subtract(credit));
+            result.add(derived(summary,group));
+        }
+        return new Table(fields,result,List.of("按输入顺序逐笔累计，共 "+groups.size()+" 组小计。汇总净额请使用原始流水。"));
+    }
+    private Table group(Step s,Table t) {
+        require(s.keys!=null,"请设置分组列");
+        s.keys.forEach(t::check);
+        var fields=new ArrayList<>(s.keys);
+        require(s.metrics!=null && !s.metrics.isEmpty(),"请添加汇总指标");
+        for(var col:s.metrics) {
+            require(col!=null && AGGREGATIONS.contains(name(col.fn)),"无效的汇总方式");
+            if(!"count".equals(col.fn))t.check(col.field);
+            fields.add(name(col.as));
+        }
+        distinct(fields);
+        var groups=t.rows.stream().collect(Collectors.groupingBy(r -> key(r,s.keys),LinkedHashMap::new,Collectors.toList()));
+        var out=new ArrayList<Data>();
+        for(var rows:groups.values()) {
+            var values=new LinkedHashMap<String,Object>();
+            for(String field:s.keys)values.put(field,rows.get(0).values.get(field));
+            for(var col:s.metrics) {
+                if("count".equals(col.fn)){values.put(col.as,BigDecimal.valueOf(rows.size()));continue;}
+                if("first".equals(col.fn)){
+                    values.put(col.as,rows.stream().map(r->r.values.get(col.field))
+                            .filter(v->!display(v).isBlank()).findFirst().orElse(""));
+                    continue;
+                }
+                var nums=rows.stream().map(r -> decimal(r.values.get(col.field),col.field));
+                var value=switch(col.fn) {
+                    case "min" -> nums.reduce(BigDecimal::min).orElseThrow();
+                    case "max" -> nums.reduce(BigDecimal::max).orElseThrow();
+                    case "avg" -> nums.reduce(BigDecimal.ZERO,BigDecimal::add).divide(BigDecimal.valueOf(rows.size()),6,RoundingMode.HALF_UP);
+                    default -> nums.reduce(BigDecimal.ZERO,BigDecimal::add);
+                };
+                values.put(col.as,value);
+            }
+            out.add(derived(values,rows));
+        }
+        return new Table(fields,out,List.of(t.rows.size()+" 行 → "+out.size()+" 组"));
+    }
+    private Table join(Step s,Table left,Table right) {
+        distinct(s.keys).forEach(left::check);
+        distinct(s.match).forEach(right::check);
+        require(s.keys.size()==s.match.size(),"两侧关联字段数量不同");
+        String mode=s.fn==null||s.fn.isBlank()?"oneToOne":s.fn;
+        require(Set.of("oneToOne","oneToMany","manyToOne","manyToMany").contains(mode),"请选择关联方式");
+        boolean manyRight=mode.equals("oneToMany")||mode.equals("manyToMany");
+        boolean manyLeft=mode.equals("manyToOne")||mode.equals("manyToMany");
+        var index=new LinkedHashMap<List<String>,List<Data>>();
+        for(var row:right.rows) {
+            var k=key(row,s.match);
+            require(!k.contains(""),"右表关联键为空，请先补齐或筛选");
+            var matches=index.computeIfAbsent(k,id->new ArrayList<>());
+            require(manyRight||matches.isEmpty(),"右表关联键重复，请核对关联方式或先汇总右表");
+            matches.add(row);
+        }
+        Map<String,String> extra=new LinkedHashMap<>();
+        var fields=new ArrayList<>(left.fields);
+        for(var f:right.fields)if(!s.match.contains(f)){
+            String dest=fields.contains(f)?s.right+"."+f:f;
+            extra.put(f,dest);fields.add(dest);
+        }
+        distinct(fields);
+        var out=new ArrayList<Data>();
+        int missing=0;
+        var matched=new HashSet<List<String>>();
+        for(var row:left.rows){
+            var k=key(row,s.keys);
+            var matches=index.get(k);
+            if(matches==null){
+                missing++;
+                out.add(row);
+                continue;
+            }
+            require(matched.add(k)||manyLeft,"左表存在重复匹配，请核对关联方式或先汇总左表");
+            long size=(long)out.size()+matches.size();
+            require(size<=MAX_ROWS&&cells+size*fields.size()<=1200000,"关联展开后行数或单元格过多，请增加关联条件或先汇总");
+            for(var other:matches){
+                var values=new LinkedHashMap<>(row.values);
+                extra.forEach((f,dest)->values.put(dest,other.values.get(f)));
+                out.add(derived(values,List.of(row,other)));
+            }
+        }
+        int unused=index.entrySet().stream().filter(entry->!matched.contains(entry.getKey())).mapToInt(entry->entry.getValue().size()).sum();
+        var notes=new ArrayList<>(List.of("左表未匹配 "+missing+" 行，保留空值","右表未使用 "+unused+" 行",
+                "左表 "+left.rows.size()+" 行 × 右表 "+right.rows.size()+" 行，关联后 "+out.size()+" 行"));
+        if(manyLeft||manyRight)notes.add("同一记录可能多次出现，请勿直接累加重复的金额。");
+        return new Table(fields,out,notes);
+    }
+
+    private Table subtotal(Step s,Table t){
+        distinct(s.keys).forEach(t::check);
+        distinct(s.match).forEach(t::check);
+        require(s.keys.size()<=8,"最多支持八层小计");
+        t.check(s.field);
+        require(!s.keys.contains(s.field)&&!s.match.contains(s.field)&&Collections.disjoint(s.keys,s.match),
+                "分组、金额和小计标签请选择不同列");
+        var result=new ArrayList<Data>();
+        subtotalLevel(s,t.rows,0,result);
+        return new Table(t.fields,result,List.of("按层级保留明细并生成 "+(result.size()-t.rows.size())+" 行小计。计算总额请使用上游原始明细。"));
+    }
+    private void subtotalLevel(Step s,List<Data> rows,int level,List<Data> result){
+        String field=s.keys.get(level);
+        var groups=new LinkedHashMap<String,List<Data>>();
+        for(var row:rows){
+            String id=display(row.values.get(field));
+            require(!id.isBlank(),"分组列「"+field+"」不能为空");
+            groups.computeIfAbsent(id,k->new ArrayList<>()).add(row);
+        }
+        for(var block:groups.values()){
+            if(level+1<s.keys.size())subtotalLevel(s,block,level+1,result);
+            else result.addAll(block);
+            require(result.size()<MAX_ROWS,"小计展开超过行数上限");
+            var summary=new LinkedHashMap<String,Object>();
+            for(var k:s.keys.subList(0,level+1))summary.put(k,block.get(0).values.get(k));
+            summary.put(s.field,display(summary.get(field))+" 小计");
+            for(String col:s.match)summary.put(col,block.stream().map(row->decimal(row.values.get(col),col))
+                    .reduce(BigDecimal.ZERO,BigDecimal::add));
+            result.add(derived(summary,block));
+        }
+    }
+    private Table formula(Step s,Table t) throws IOException {
+        var fields=new ArrayList<>(t.fields);
+        fields.add(name(s.as));distinct(fields);
+        var rows=new ArrayList<Data>();
+        try(var formula=new FlowFormula(t.fields,s.arg)){
+            for(var line:t.rows){
+                var values=new LinkedHashMap<>(line.values);
+                values.put(s.as,formula.calculate(line.values,rows.size()+1));
+                rows.add(new Data(values,line.origins,line.count));
+            }
+        }
+        return new Table(fields,rows);
+    }
+    private Table step(Step s) throws IOException {
+        Table t=get(s.input);
+        return switch(name(s.op)) {
+            case "append" -> {
+                Table r=get(s.right);
+                require(!s.input.equals(s.right) && new HashSet<>(t.fields).equals(new HashSet<>(r.fields)),"追加需要两张不同且列名一致的表");
+                var rows=new ArrayList<>(t.rows);rows.addAll(r.rows);
+                yield new Table(t.fields,rows);
+            }
+            case "join" -> join(s,t,get(s.right));
+            case "group" -> group(s,t);
+            case "ledger" -> ledger(s,t);
+            case "subtotal" -> subtotal(s,t);
+            case "formula" -> formula(s,t);
+            case "sort" -> {
+                t.check(s.field);
+                require(List.of("asc","desc","numAsc","numDesc").contains(Objects.toString(s.fn,"")),"请选择排序方式");
+                var rows=new ArrayList<>(t.rows);
+                boolean numbers=s.fn.startsWith("num");
+                boolean descending=s.fn.equals("desc")||s.fn.equals("numDesc");
+                var parsed=new IdentityHashMap<Data,BigDecimal>();
+                if(numbers)for(var row:rows){
+                    Object v=row.values.get(s.field);
+                    if(!display(v).isEmpty())parsed.put(row,decimal(v,s.field));
+                }
+                rows.sort((a,b)->{
+                    String av=display(a.values.get(s.field)),bv=display(b.values.get(s.field));
+                    if(av.isEmpty()||bv.isEmpty())return Boolean.compare(av.isEmpty(),bv.isEmpty());
+                    int cmp=numbers?parsed.get(a).compareTo(parsed.get(b)):av.compareTo(bv);
+                    return descending?-cmp:cmp;
+                });
+                yield new Table(t.fields,rows,List.of("空值排在最后，同值保留原顺序"));
+            }
+            case "dedup" -> {
+                distinct(s.keys).forEach(t::check);
+                require("first".equals(s.fn)||"last".equals(s.fn),"请选择重复时保留的行");
+                var selected=new HashMap<List<String>,Integer>();
+                for(int i=0;i<t.rows.size();i++){
+                    var k=key(t.rows.get(i),s.keys);
+                    require(!k.contains(""),"去重列含空值，请先筛选或补齐");
+                    if("first".equals(s.fn))selected.putIfAbsent(k,i);
+                    else selected.put(k,i);
+                }
+                var kept=selected.values().stream().sorted().map(t.rows::get).toList();
+                yield new Table(t.fields,kept,List.of("去除 "+(t.rows.size()-kept.size())+" 行重复记录"));
+            }
+            case "calc","filter","if" -> transform(s,t);
+            case "select" -> project(t,s.metrics);
+            default -> throw new IllegalArgumentException("未知加工步骤");
+        };
+    }
+    private Table project(Table t,List<Column> cols) {
+        if(cols==null || cols.isEmpty())return t;
+        for(var c:cols){require(c!=null,"请选择输出字段");t.check(c.field);}
+        var fields=distinct(cols.stream().map(c -> c.as==null||c.as.isBlank()?c.field:c.as).toList());
+        var rows=new ArrayList<Data>();
+        for(var row:t.rows) {
+            var values=new LinkedHashMap<String,Object>();
+            for(int i=0;i<cols.size();i++)values.put(fields.get(i),row.values.get(cols.get(i).field));
+            rows.add(new Data(values,row.origins,row.count));
+        }
+        return new Table(fields,rows);
+    }
+    private void put(Map<String,Table> dest,String key,Table table) {
+        require(!dest.containsKey(name(key)),"名称重复，请使用不同名称");
+        cells+=(long)table.rows.size()*table.fields.size();
+        require(table.rows.size()<=MAX_ROWS && cells<=1200000,"加工数据过多，请拆分工作簿或减少步骤");
+        dest.put(key,table);
+    }
+    public Preview run(Plan plan,List<List<Upload>> files) {
+        require(data.isEmpty(),"请使用新的试算实例");
+        String at="方案";
+        String error=null;
+        try {
+            require(plan!=null && plan.sources!=null && !plan.sources.isEmpty() && plan.sources.size()<=16,"请配置 1–16 个数据源");
+            require(files!=null && files.size()==plan.sources.size(),"数据源与文件组不一致");
+            require(plan.steps!=null && plan.steps.size()<=40 && plan.outputs!=null && plan.outputs.size()<=8,"最多 40 步、8 张输出表");
+            for(int i=0;i<plan.sources.size();i++){
+                var src=plan.sources.get(i);
+                require(src!=null,"请设置数据源");
+                at=name(src.name);
+                put(data,at,source(src,files.get(i)));
+            }
+            for(var step:plan.steps) {
+                require(step!=null,"请设置步骤");
+                at=name(step.name);
+                put(data,at,step(step));
+            }
+            require(!plan.outputs.isEmpty(),"请添加输出表");
+            Set<String> sheetNames=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for(var out:plan.outputs){
+                require(out!=null,"请设置输出");
+                at=name(out.sheet);
+                require(at.length()<=31 && at.equals(WorkbookUtil.createSafeSheetName(at)) && sheetNames.add(at),"工作表名称重复、过长或含特殊字符");
+                put(outputs,at,project(get(out.input),out.columns));
+            }
+        } catch (IOException | IllegalArgumentException ex) {error=at+" · "+ex.getMessage();}
+        return new Preview(data.entrySet().stream().map(e -> e.getValue().sample(e.getKey())).toList(),
+                outputs.entrySet().stream().map(e -> e.getValue().sample(e.getKey())).toList(),error,null);
+    }
+    // Partition the actual input to each output, before projection can hide the grouping column.
+    // A group engine never carries a reference to any other group's tables.
+    Map<String,FlowEngine> partition(Plan plan,boolean layout){
+        var split=plan.split();
+        var inputs=new LinkedHashSet<String>();
+        inputs.add(split.input());
+        if(layout)plan.bindings().forEach(b->inputs.add(b.input()));
+        else plan.outputs().forEach(o->inputs.add(o.input()));
+        var groups=new LinkedHashMap<String,FlowEngine>();
+        for(String input:inputs){
+            var t=get(input);
+            boolean main=input.equals(split.input());
+            String field=main||split.keys()==null?split.field():split.keys().getOrDefault(input,split.field());
+            require(t.fields.contains(field),"请为「"+input+"」选择对应的拆分字段");
+            var buckets=new LinkedHashMap<String,List<Data>>();
+            for(var row:t.rows){
+                String key=display(row.values.get(field));
+                require(!key.isBlank(),"「"+input+"」的拆分字段「"+field+"」存在空值，请先筛选或补齐");
+                if(main){
+                    groups.computeIfAbsent(key,k->new FlowEngine());
+                    require(groups.size()<=200,"一次最多拆分 200 个文件，请先筛选或分批处理");
+                }
+                require(groups.containsKey(key),"「"+input+"」含主表未列出的分组，请核对拆分字段或先筛选");
+                buckets.computeIfAbsent(key,k->new ArrayList<>()).add(row);
+            }
+            require(!groups.isEmpty(),"拆分主表没有数据");
+            groups.forEach((key,engine)->engine.data.put(input,new Table(t.fields,buckets.getOrDefault(key,List.of()))));
+        }
+        if(!layout)for(var group:groups.values())for(var out:plan.outputs())
+            group.outputs.put(out.sheet,group.project(group.get(out.input),out.columns));
+        return groups;
+    }
+
+    Map<String,Integer> groupSizes(){
+        var counts=new LinkedHashMap<String,Integer>();
+        data.forEach((key,t)->counts.put(key,t.rows.size()));
+        return counts;
+    }
+    List<Sample> outputSamples(){
+        return outputs.entrySet().stream().map(e->e.getValue().sample(e.getKey())).toList();
+    }
+    String groupValue(String input,String field){
+        var table=get(input);
+        table.check(field);
+        var values=table.rows.stream().map(r->display(r.values.get(field))).distinct().limit(2).toList();
+        require(values.size()==1&&!values.get(0).isBlank(),"文件名字段「"+field+"」在同一组内必须有唯一的非空值");
+        return values.get(0);
+    }
+    List<Object> values(FlowLayout.Binding binding) {
+        var table=get(binding.input());
+        String field=binding.field();
+        table.check(field);
+        return switch(binding.mode()){
+            case "rows" -> table.rows.stream().map(row->row.values.get(field)).toList();
+            case "first" -> Collections.singletonList(table.rows.isEmpty()?null:table.rows.get(0).values.get(field));
+            case "sum" -> List.of(table.rows.stream().map(row->decimal(row.values.get(field),field))
+                    .reduce(BigDecimal.ZERO,BigDecimal::add));
+            case "count" -> List.of(BigDecimal.valueOf(table.rows.size()));
+            default -> throw new IllegalArgumentException("请选择填入方式");
+        };
+    }
+
+    static void writeValue(Cell c,Object v) {
+        c.setBlank();
+        if(v instanceof BigDecimal d && d.stripTrailingZeros().precision()<=15){
+            c.setCellValue(d.doubleValue());
+            ((XSSFCell)c).getCTCell().setV(d.toPlainString());
+        } else if(v!=null)c.setCellValue(display(v));
+    }
+
+    public WorkbookView outputView() throws IOException {
+        try(var book=workbook(100)){
+            return WorkbookView.read(book,false);
+        }
+    }
+    public byte[] export() throws IOException {
+        try(var book=workbook(MAX_ROWS)){
+            return TemplateEditor.write(book);
+        }
+    }
+    private XSSFWorkbook workbook(int limit) throws IOException {
+        var book=new XSSFWorkbook();
+        try {
+            var style=book.createCellStyle();
+            var font=book.createFont();font.setBold(true);font.setColor(IndexedColors.WHITE.getIndex());
+            style.setFont(font);style.setFillForegroundColor(IndexedColors.DARK_TEAL.getIndex());
+            style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            for(var e:outputs.entrySet()){
+                var t=e.getValue();
+                var sheet=book.createSheet(e.getKey());
+                var h=sheet.createRow(0);
+                for(int j=0;j<t.fields.size();j++){
+                    Cell c=h.createCell(j);c.setCellValue(t.fields.get(j));c.setCellStyle(style);
+                    sheet.setColumnWidth(j,22*256);
+                }
+                sheet.createFreezePane(0,1);
+                int i=1;
+                for(var row:t.rows){
+                    if(i>limit)break;
+                    var r=sheet.createRow(i++);
+                    int j=0;
+                    for(var f:t.fields){
+                        var c=r.createCell(j++);
+                        writeValue(c,row.values.get(f));
+                    }
+                }
+            }
+            return book;
+        } catch (RuntimeException ex) {
+            book.close();
+            throw ex;
+        }
+    }
+}

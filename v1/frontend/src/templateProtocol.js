@@ -1,14 +1,21 @@
+// Only the current format is offered by the editor. Keep the wire value out of the UI.
 export const JXLS = 'JXLS_3'
-export function templateRequest(profileId, file, mode, rows) {
+
+export function templateRequest(profileId, file, rows) {
   const body = new FormData()
-  body.append('profileId', String(profileId)); body.append('template', file); body.append('templateMode', mode)
-  if (rows !== undefined) body.append('rows', String(rows))
+  body.set('profileId', String(profileId))
+  body.set('templateMode', JXLS)
+  if (file) body.set('template', file)
+  if (rows !== undefined) body.set('rows', String(rows))
   return body
 }
-// No replacement: omit mode as well as file, so the server inherits the locked parent version.
-export function appendReplacement(body, review) {
-  if (review.busy) throw new Error('母版仍在处理中。')
-  if (!review.file) return
-  if (!review.valid || ![JXLS, 'ANCHOR_V1'].includes(review.mode)) throw new Error('请先完成当前母版校验。')
-  body.append('template', review.file); body.append('templateMode', review.mode)
+
+export async function appendReplacement(body, review, hasTemplate, standardFile) {
+  if (review.pending) throw new Error('请先应用标注。')
+  if (review.busy) throw new Error('模板仍在处理中。')
+  if (review.file && !review.valid) throw new Error('请先完成模板校验。')
+  if (!review.file && hasTemplate) return
+  // A profile without a current-format file must publish the standard shown in the preview.
+  body.set('template', review.file || await standardFile())
+  body.set('templateMode', JXLS)
 }

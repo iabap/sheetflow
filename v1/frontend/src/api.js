@@ -87,10 +87,67 @@ async function saveFile(response, accept, fallback) {
 
 const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 export const api = {
+  csrf: () => get('/api/csrf'),
+  flows: code => get('/api/flows?'+new URLSearchParams({code})),
+  runnableFlows: code => get('/api/flows/runnable?'+new URLSearchParams({code})),
+  runFlowTrial: (id,body) => post('/api/flows/run/'+id+'/trial',body),
+  runFlowExport: async (id,body) => {
+    const response=await postResponse('/api/flows/run/'+id+'/export',body,xlsx+', application/zip')
+    const split=response.headers.get('Content-Type')?.includes('application/zip')
+    return saveFile(response,split?'application/zip':xlsx,split?'批量导出.zip':'加工结果.xlsx')
+  },
+  runFlowLayout: (id,code) => download('/api/flows/run/'+id+'/layout?'+new URLSearchParams({code}),xlsx,'已保存版式.xlsx'),
+  inspectSource: (code,file,sheetIndex,header)=>{
+    const body=new FormData()
+    body.set('code',code);body.set('file',file)
+    if(sheetIndex!=null)body.set('sheetIndex',sheetIndex)
+    if(header!=null)body.set('header',header)
+    return post('/api/flows/inspect',body)
+  },
+  flowExample: async (code,key,label) => {
+    const res=await request('/api/flows/example?'+new URLSearchParams({code,key}),{accept:xlsx})
+    return new File([await res.blob()],label+'.xlsx',{type:xlsx})
+  },
+  inspectLayout: (code,file)=>{
+    const body=new FormData()
+    body.set('code',code);body.set('layout',file)
+    return post('/api/flows/layout',body)
+  },
+  savedLayout: async (code,id)=>{
+    const response=await request('/api/flows/layout/'+id+'?'+new URLSearchParams({code}),{accept:xlsx})
+    return new File([await response.blob()],'已保存版式.xlsx',{type:xlsx})
+  },
+  flowTrial: body => post('/api/flows/trial',body),
+  flowSave: body => post('/api/flows/save',body),
+  flowFile: async (body,name) => {
+    const res=await postResponse('/api/flows/export',body,xlsx)
+    return new File([await res.blob()],name+'.xlsx',{type:xlsx})
+  },
+  flowExport: async body => {
+    const split=!!JSON.parse(body.get('plan')).split
+    const type=split?'application/zip':xlsx
+    return saveFile(await postResponse('/api/flows/export',body,type),type,split?'批量导出.zip':'加工结果.xlsx')
+  },
+  trial: body => post('/api/schemes/trial',body),
   profiles: () => get('/api/profiles'),
-  standardTemplate: id => download('/api/schemes/template/standard?'+new URLSearchParams({profileId:id}),xlsx,'JXLS标准合成母版.xlsx'),
+  standardTemplate: id => download('/api/schemes/template/standard?'+new URLSearchParams({profileId:id}),xlsx,'询证函标准模板.xlsx'),
+  standardFile: async id => {
+    const response = await request('/api/schemes/template/standard?' + new URLSearchParams({profileId:id}), {accept:xlsx})
+    return new File([await response.blob()], '询证函标准模板.xlsx', {type:xlsx})
+  },
+  importLayout: async body => {
+    const response=await postResponse('/api/schemes/template/layout',body,xlsx)
+    return new File([await response.blob()],'导入版式.xlsx',{type:xlsx})
+  },
+  editTemplate: async (body,edits) => {
+    body.set('edits',new Blob([JSON.stringify(edits)],{type:'application/json'}))
+    const response=await postResponse('/api/schemes/template/edit',body,xlsx)
+    return new File([await response.blob()],'在线标注模板.xlsx',{type:xlsx})
+  },
+  downloadTemplate: file => saveFile(new Response(file,{headers:{'Content-Type':xlsx}}),xlsx,file.name),
+  viewTemplate: body => post('/api/schemes/template/view', body),
   validateTemplate: body => post('/api/schemes/template/validate', body),
-  previewTemplate: async body => saveFile(await postResponse('/api/schemes/template/preview', body, xlsx), xlsx, '合成母版预览.xlsx'),
+  previewTemplate: async body => saveFile(await postResponse('/api/schemes/template/preview', body, xlsx), xlsx, '询证函预览样张.xlsx'),
   logo: id => profilePath(id) + '/logo',
   publish: (id, body) => post(profilePath(id) + '/versions', body),
   access: () => get('/api/access'),
