@@ -1,5 +1,5 @@
 // Normal launches reuse only the local workspace. --test always has its own disposable database.
-import {home,passwordFile,reserve,credentials} from './local-state.mjs'
+import {home,newHome,usingLegacyHome,dbName,passwordFile,reserve,credentials} from './local-state.mjs'
 const testing=process.argv.includes('--test')
 import {spawn,execFileSync} from 'node:child_process'
 import {once} from 'node:events'
@@ -10,11 +10,11 @@ import {tmpdir} from 'node:os'
 import {fileURLToPath} from 'node:url'
 import {access,mkdtemp,open,readFile,writeFile,unlink,rm} from 'node:fs/promises'
 import {createInterface} from 'node:readline/promises'
-const v1=fileURLToPath(new URL('../',import.meta.url)),target=path.join(v1,'backend','target'),jar=path.join(target,'confirmation.jar')
-const mysqld=process.env.XZF_ISOLATED_MYSQLD,java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin',process.platform==='win32'?'java.exe':'java'):'java'
-if(!mysqld||!path.isAbsolute(mysqld))throw Error('请将 XZF_ISOLATED_MYSQLD 指向本机 MySQL 8 的 mysqld 可执行文件。')
+const v1=fileURLToPath(new URL('../',import.meta.url)),target=path.join(v1,'backend','target'),jar=path.join(target,'sheetflow.jar')
+const mysqld=process.env.SHEETFLOW_ISOLATED_MYSQLD||process.env.XZF_ISOLATED_MYSQLD,java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin',process.platform==='win32'?'java.exe':'java'):'java'
+if(!mysqld||!path.isAbsolute(mysqld))throw Error('请将 SHEETFLOW_ISOLATED_MYSQLD（兼容 XZF_ISOLATED_MYSQLD）指向本机 MySQL 8 的 mysqld 可执行文件。')
 await access(jar);await access(mysqld)
-const dir=testing?await mkdtemp(path.join(tmpdir(),'xzf-isolated-ui-')):home,data=path.join(dir,'mysql'),init=path.join(dir,'bootstrap.sql'),sleep=ms=>new Promise(r=>setTimeout(r,ms)),secret=()=>randomBytes(24).toString('hex')
+const dir=testing?await mkdtemp(path.join(tmpdir(),'sheetflow-isolated-ui-')):home,dbSchema=testing?'sheetflow_ui':dbName,data=path.join(dir,'mysql'),init=path.join(dir,'bootstrap.sql'),sleep=ms=>new Promise(r=>setTimeout(r,ms)),secret=()=>randomBytes(24).toString('hex')
 const releaseWeb=testing?null:await reserve(18766)
 const releaseDb=testing?null:await reserve(13306)
 const {root,appPwd,trial,initialized}=testing?{root:secret(),appPwd:secret(),trial:secret(),initialized:false}:await credentials()
@@ -32,7 +32,7 @@ process.once('SIGINT',()=>cleanup().finally(()=>process.exit(130)));process.once
 try{
  if(!initialized){
  const setup=await start(mysqld,[...myArgs,'--initialize-insecure'],process.env,'init.log');await waitExit(setup,90000);if(setup.exitCode!==0)throw Error('本地数据库初始化失败')
- await writeFile(init,`ALTER USER 'root'@'localhost' IDENTIFIED BY '${root}';\nCREATE DATABASE xzf_ui CHARACTER SET utf8mb4;\nCREATE USER 'ui_app'@'localhost' IDENTIFIED BY '${appPwd}';\nGRANT ALL ON xzf_ui.* TO 'ui_app'@'localhost';\n`,{mode:0o600})
+ await writeFile(init,`ALTER USER 'root'@'localhost' IDENTIFIED BY '${root}';\nCREATE DATABASE ${dbSchema} CHARACTER SET utf8mb4;\nCREATE USER 'ui_app'@'localhost' IDENTIFIED BY '${appPwd}';\nGRANT ALL ON ${dbSchema}.* TO 'ui_app'@'localhost';\n`,{mode:0o600})
  }
  const bootstrap=initialized?[]:['--init-file='+init]
  if(releaseDb)await releaseDb()
@@ -40,13 +40,13 @@ try{
  const uuid=/^server-uuid=([a-f0-9-]+)\s*$/im.exec(await readFile(path.join(data,'auto.cnf'),'utf8'))?.[1];if(!uuid)throw Error('本地数据目录未生成实例标识');
  let reason='UUID mismatch';for(let i=0;i<80&&db.exitCode==null;i++){try{if(sql('SELECT @@server_uuid')===uuid){owned=true;break}}catch(e){reason=/ERROR \d+/.exec(String(e.stderr))?.[0]||String(e.code||e.status)}await sleep(250)}if(!owned){const logs=await readFile(path.join(dir,'mysql.log'),'utf8');throw Error(`本地数据库未就绪：${reason}, exit=${db.exitCode}, diagnostics=${(logs.match(/MY-\d+/g)||[]).slice(-5).join(',')}`);}if(!initialized)await unlink(init)
  const cleanEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>! /^(SPRING_|SERVER_|APP_|DB_|JAVA_TOOL_OPTIONS$|JDK_JAVA_OPTIONS$|_JAVA_OPTIONS$|LOGGING_|MANAGEMENT_)/i.test(k)))
- const env={...cleanEnv,SPRING_PROFILES_ACTIVE:'local-trial',SERVER_ADDRESS:'127.0.0.1',SERVER_PORT:String(httpPort),SERVER_SERVLET_SESSION_COOKIE_NAME:'XZFUI'+httpPort,SPRING_DATASOURCE_URL:`jdbc:mysql://127.0.0.1:${dbPort}/xzf_ui?sslMode=REQUIRED`,SPRING_DATASOURCE_USERNAME:'ui_app',SPRING_DATASOURCE_PASSWORD:appPwd,APP_DATA_ROOT:path.join(dir,'artifacts'),APP_LOG_DIR:path.join(dir,'logs'),APP_TRIAL_PASSWORD:trial}
+ const env={...cleanEnv,SPRING_PROFILES_ACTIVE:'local-trial',SERVER_ADDRESS:'127.0.0.1',SERVER_PORT:String(httpPort),SERVER_SERVLET_SESSION_COOKIE_NAME:'SHEETFLOW'+httpPort,SPRING_DATASOURCE_URL:`jdbc:mysql://127.0.0.1:${dbPort}/${dbSchema}?sslMode=REQUIRED`,SPRING_DATASOURCE_USERNAME:'ui_app',SPRING_DATASOURCE_PASSWORD:appPwd,APP_DATA_ROOT:path.join(dir,'artifacts'),APP_LOG_DIR:path.join(dir,'logs'),APP_TRIAL_PASSWORD:trial}
  if(testing)env.APP_MODEL_ALLOW_PRIVATE_NETWORK=process.argv.includes('--phase3')?'false':'true'
  else for(const name of ['APP_SECRET_KEY','APP_MODEL_ALLOW_PRIVATE_NETWORK','APP_RETENTION_DAYS']){
    if(process.env[name])env[name]=process.env[name]
  }
  // Reuse a running local Ollama. Only stop the process we launched ourselves.
- if(!testing && process.env.XZF_START_OLLAMA!=='0'){
+ if(!testing && (process.env.SHEETFLOW_START_OLLAMA??process.env.XZF_START_OLLAMA)!=='0'){
    const present=await fetch('http://127.0.0.1:11434/api/tags',{signal:AbortSignal.timeout(1200)}).then(r=>r.ok).catch(()=>false)
    if(!present){
      try{
@@ -56,16 +56,22 @@ try{
  }
  if(releaseWeb)await releaseWeb()
  app=await start(java,['-jar',jar],env,'app.log');let ready=false;for(let i=0;i<150&&app.exitCode==null;i++){try{let r=await fetch(url+'/actuator/health',{signal:AbortSignal.timeout(1500)});if(r.ok&&(await r.json()).status==='UP'){ready=true;break}}catch{}await sleep(400)}if(!ready)throw Error('工作台未就绪，请核对 JDK、数据库版本和端口')
- if(testing&&process.argv.includes('--phase3')){
+ if(testing&&process.argv.includes('--diagnose')){
+   const {verifyDiagnosis}=await import('../frontend/e2e/diagnose.mjs')
+   await verifyDiagnosis({url,trial,target})
+ }
+ else if(testing&&process.argv.includes('--phase3')){
    const {verifyPhase3}=await import('../frontend/e2e/phase3.mjs')
-   await verifyPhase3({url,trial,target,ageRun:()=>sql("UPDATE xzf_ui.flow_run SET created_at=NOW() - INTERVAL 120 DAY ORDER BY created_at LIMIT 1")})
+   await verifyPhase3({url,trial,target,ageRun:()=>sql(`UPDATE ${dbSchema}.flow_run SET created_at=NOW() - INTERVAL 120 DAY ORDER BY created_at LIMIT 1`)})
  }
  else if(testing&&process.argv.includes('--phase2')){
+   process.env.SHEETFLOW_TEST_URL=url
+   process.env.SHEETFLOW_TRIAL_PASSWORD=trial
    process.env.XZF_TEST_URL=url
    process.env.XZF_TRIAL_PASSWORD=trial
    process.chdir(path.join(v1,'frontend'))
    await import('../frontend/e2e/phase2.mjs')
  }
  else if(testing){const {verify}=await import('../frontend/e2e/workbench.mjs');await verify({url,trial,target,dir})}
- else {console.log(`本地工作台：${url}/login\n账号：trial\n密码文件：${passwordFile}\n按回车停止服务。已发布的模板和批次会保留。`);const rl=createInterface({input:process.stdin,output:process.stdout});try{await rl.question('')}finally{rl.close()}}
+ else {if(usingLegacyHome)console.log(`提示：当前自动沿用旧数据目录 ${home}；停止服务后可将其迁移至 ${newHome}。`);console.log(`SheetFlow 本地工作台：${url}/login\n账号：trial\n密码文件：${passwordFile}\n按回车停止服务。已发布的模板和批次会保留。`);const rl=createInterface({input:process.stdin,output:process.stdout});try{await rl.question('')}finally{rl.close()}}
 }finally{await cleanup()}

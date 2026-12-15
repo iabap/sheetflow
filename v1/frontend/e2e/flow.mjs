@@ -152,7 +152,7 @@ export async function verifyFlow(page,evidence){
     await sourcePreview.waitFor({state:'hidden'})
     await page.setViewportSize({width:1440,height:1080})
     console.log('PASS intake / evaluated workpapers / template sheets / sample state / mobile')
-    if(process.env.XZF_TEST_AGENT==='1'){
+    if((process.env.SHEETFLOW_TEST_AGENT??process.env.XZF_TEST_AGENT)==='1'){
       const [response]=await Promise.all([
         page.waitForResponse(r=>new URL(r.url()).pathname==='/api/flows/agent',{timeout:140000}),
         btn('让助手生成方案').click()
@@ -184,7 +184,7 @@ export async function verifyFlow(page,evidence){
       const [zip]=await Promise.all([page.waitForEvent('download'),btn('导出 ZIP').click()])
       await zip.saveAs(path.join(evidence,'master-agent.zip'))
     }
-    if(process.env.XZF_TEST_AGENT==='1'){
+    if((process.env.SHEETFLOW_TEST_AGENT??process.env.XZF_TEST_AGENT)==='1'){
       await btn('← 新建任务').click()
       await btn('用这组文件重新生成方案').click()
       await page.getByText('已选 2 / 2 张表').waitFor()
@@ -317,7 +317,7 @@ export async function verifyFlow(page,evidence){
     await table.getByText('显示器',{exact:true}).waitFor()
     assert.equal(await table.locator('tbody tr').count(),3)
     console.log('PASS intake / inferred groups / manual split / sort / dedup')
-    if(process.env.XZF_TEST_AGENT==='1'){
+    if((process.env.SHEETFLOW_TEST_AGENT??process.env.XZF_TEST_AGENT)==='1'){
       await btn('← 新建任务').click()
       await page.getByLabel('批量导入数据文件').setInputFiles(files)
       await page.getByText('已选 3 / 3 张表').waitFor()
@@ -397,7 +397,7 @@ export async function verifyFlow(page,evidence){
     assert.equal(await table.locator('tbody tr').count(),2)
     await btn('模板助手').click()
     await page.getByLabel('给模板助手的要求').waitFor()
-    if(process.env.XZF_TEST_AGENT==='1'){
+    if((process.env.SHEETFLOW_TEST_AGENT??process.env.XZF_TEST_AGENT)==='1'){
       await page.getByLabel('给模板助手的要求').fill('在建议补货之后新增筛选步骤，保留补货数量大于 5 的商品，将采购建议工作表改为输出这一步。')
       const [req]=await Promise.all([page.waitForResponse(r=>r.url().includes('/api/flows/agent'),{timeout:140000}),btn('发送要求').click()])
       assert.equal(req.status(),200)
@@ -438,7 +438,7 @@ export async function verifyFlow(page,evidence){
     const layoutPath=path.join(evidence,'..','ui-fixtures','layout.xlsx')
     await page.getByLabel('选择输出 Excel 模板').setInputFiles(layoutPath)
     await btn('采购建议 A3').waitFor()
-    if(process.env.XZF_TEST_AGENT==='1'){
+    if((process.env.SHEETFLOW_TEST_AGENT??process.env.XZF_TEST_AGENT)==='1'){
       await btn('AI 标注与配置').click()
       await btn('应用并试算').waitFor({timeout:140000})
       console.log('AI layout',await page.locator('.proposal').innerText())

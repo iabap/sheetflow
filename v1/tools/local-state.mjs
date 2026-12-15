@@ -1,11 +1,16 @@
 import {randomBytes} from 'node:crypto'
+import {existsSync} from 'node:fs'
 import {access,mkdir,readFile,writeFile} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import {once} from 'node:events'
 
-export const home=path.join(homedir(),'.confirmation-workbench','v1')
+export const newHome=path.join(homedir(),'.sheetflow','v1')
+export const legacyHome=path.join(homedir(),'.confirmation-workbench','v1')
+export const usingLegacyHome=!existsSync(newHome)&&existsSync(legacyHome)
+export const home=usingLegacyHome?legacyHome:newHome
+export const dbName=(!existsSync(path.join(home,'mysql','sheetflow_ui'))&&existsSync(path.join(home,'mysql','xzf_ui')))?'xzf_ui':'sheetflow_ui'
 export const passwordFile=path.join(home,'trial-password.txt')
 
 export async function reserve(port) {

@@ -118,6 +118,8 @@ export const api = {
   rollbackFlow:(code,id,changeNote)=>mutate('flows/'+id+'/rollback?'+new URLSearchParams({code}),'POST',{changeNote}),
   diffFlow:(code,id,compareTo)=>get('/api/flows/'+id+'/diff?'+new URLSearchParams({code,compareTo})),
   runFlowDiagnose: (id,body) => post('/api/flows/run/'+id+'/diagnose',body),
+  runFlowDiagnoseExport: async (id,body) =>
+    saveFile(await postResponse('/api/flows/run/'+id+'/diagnose/export',body,xlsx),xlsx,'体检核对清单.xlsx'),
   runFlowTrial: (id,body) => post('/api/flows/run/'+id+'/trial',body),
   runFlowExport: async (id,body) => {
     const response=await postResponse('/api/flows/run/'+id+'/export',body,xlsx+', application/zip')

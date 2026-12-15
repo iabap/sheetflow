@@ -1,4 +1,4 @@
-# Excel 工作台 V1
+# SheetFlow V1
 
 AI 辅助的 Excel 数据加工与文档生成工作台。内测请只使用合成数据。工作台不连接 SAP，不发送函件。
 
@@ -8,9 +8,9 @@ AI 辅助的 Excel 数据加工与文档生成工作台。内测请只使用合�
 
 ### 本地启动
 
-macOS 双击 [启动工作台.command](启动工作台.command)，Windows 双击 [启动新版隔离工作台.cmd](启动新版隔离工作台.cmd)。打开 [本地工作台](http://127.0.0.1:18766/login)，账号为 `trial`。需要 Java 17 或以上版本、Node.js、MySQL 8 和已包含前端的 `backend/target/confirmation.jar`。未自动识别 MySQL 时请设置 `XZF_ISOLATED_MYSQLD`。
+macOS 双击 [启动工作台.command](启动工作台.command)，Windows 双击 [启动新版隔离工作台.cmd](启动新版隔离工作台.cmd)。打开 [本地工作台](http://127.0.0.1:18766/login)，账号为 `trial`。需要 Java 17 或以上版本、Node.js、MySQL 8 和已包含前端的 `backend/target/sheetflow.jar`。未自动识别 MySQL 时请设置 `SHEETFLOW_ISOLATED_MYSQLD`（兼容旧环境变量 `XZF_ISOLATED_MYSQLD`）。
 
-首次启动在用户主目录的 `.confirmation-workbench/v1` 生成独立密码和数据库。初始管理员密码保存在 `trial-password.txt`。在「系统设置 → 个人账号」修改密码后，以新密码为准，重启不会用原文件覆盖。按回车停止服务，用户、模板、运行记录和生成文件保留。请勿将密码或数据目录提交到仓库、分享给他人或用于生产。旧的临时试用实例与此工作台相互独立。
+首次启动在用户主目录的 `.sheetflow/v1` 生成独立密码和数据库（若检测到已有旧目录 `.confirmation-workbench/v1` 且未创建新目录，会自动沿用原数据并在启动时提示迁移）。初始管理员密码保存在 `trial-password.txt`。在「系统设置 → 个人账号」修改密码后，以新密码为准，重启不会用原文件覆盖。按回车停止服务，用户、模板、运行记录和生成文件保留。请勿将密码或数据目录提交到仓库、分享给他人或用于生产。旧的临时试用实例与此工作台相互独立。
 
 工作台仅绑定本机 18766 端口，专用 MySQL 仅绑定本机 13306 端口。端口被占用时停止启动，不接管其他实例。只有 `--test` 浏览器测试使用临时端口、随机密码和自动清理的数据目录。
 
@@ -49,4 +49,4 @@ macOS 双击 [启动工作台.command](启动工作台.command)，Windows 双击
 
 ### 回归测试
 
-在 `backend` 运行 `mvn test` 生成浏览器样例，在 `frontend` 运行 `npm ci`、`npm test` 和 `npm run build`。参考 Dockerfile 将前端构建产物打入 JAR。设置 `XZF_ISOLATED_MYSQLD` 指向 MySQL 8 可执行文件，在本目录运行 `XZF_BROWSER_CHANNEL=chrome XZF_TEST_AGENT=0 node tools/isolated.mjs --test`。在同一命令后分别追加 `--phase2` 和 `--phase3` 可独立运行模型修复和生命周期回归。测试截图与结果位于 `backend/target/ui-evidence`。企业 OIDC、Docker 部署和桌面 Excel 打印需单独核验。
+在 `backend` 运行 `mvn test` 生成浏览器样例，在 `frontend` 运行 `npm ci`、`npm test` 和 `npm run build`。参考 Dockerfile 将前端构建产物打入 JAR。设置 `SHEETFLOW_ISOLATED_MYSQLD` 指向 MySQL 8 可执行文件，在本目录运行 `SHEETFLOW_BROWSER_CHANNEL=chrome SHEETFLOW_TEST_AGENT=0 node tools/isolated.mjs --test`（兼容旧 `XZF_*` 环境变量）。在同一命令后分别追加 `--phase2` 和 `--phase3` 可独立运行模型修复和生命周期回归。测试截图与结果位于 `backend/target/ui-evidence`。企业 OIDC、Docker 部署和桌面 Excel 打印需单独核验。

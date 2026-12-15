@@ -322,15 +322,48 @@ export function matchDetailHeaders(book,fields,plan,proposal){
 export function layoutHints(book){
   if(!book)return []
   return book.sheets.map(s=>{
-    const labels={},formulas=[],merges=[]
-    for(const row of s.lines)for(const c of row.cells){
+    const labels={},formulas=[],merges=[],detailTargets={},valueTargets={}
+    const formulaRows=new Set()
+    for(let j=0;j<s.lines.length;j++)for(const c of s.lines[j].cells){
       const text=c.text.trim().replace(/\d{4}[.\/-]\d{1,2}[.\/-]\d{1,2}/g,'…')
       if(c.across>1||c.down>1)merges.push([c.address,c.across,c.down])
-      if(text.startsWith('='))formulas.push(c.address)
-      else if(text && text.length<=24 && !/[0-9]{4,}|@|公司|联系人|电话|地址|邮编/.test(text) && !/^[-+.,…0-9% ]+$/.test(text)
+      if(text.startsWith('=')){formulas.push(c.address);formulaRows.add(j)}
+      else if(text && text.length<=24 && !/[0-9]{4,}|@|(?<![贵本])公司|联系人|电话|地址|邮编/.test(text) && !/^[-+.,…0-9% ]+$/.test(text)
         && Object.keys(labels).length<65)labels[c.address]=text
     }
-    return {sheet:s.name,rows:s.lines.length,columns:s.widths.length,labels,formulas:formulas.slice(0,60),merges:merges.slice(0,40)}
+    const colHeader=new Map()
+    for(let j=0;j<s.lines.length;j++){
+      const rowLabels=s.lines[j].cells.map(c=>[c,labels[c.address]]).filter(([,v])=>v)
+      const headerCandidates=rowLabels.filter(([c,label])=>!/[:：]/.test(label)&&c.down===1)
+      if(j<s.lines.length-1){
+        const next=s.lines[j+1].cells
+        if(!next.some(c=>c.across>1||c.down>1)){
+          const targets=[]
+          for(const [c,label] of headerCandidates){
+            if(c.across>1)continue
+            const dest=c.address.replace(/\d+$/,String(j+2))
+            if(next.some(d=>d.address===dest&&!d.text.trim()))targets.push([dest,label])
+          }
+          if(targets.length>=2){
+            for(const [dest,label] of targets)if(Object.keys(detailTargets).length<30)detailTargets[dest]=label
+          }
+        }
+      }
+      if(headerCandidates.length>=2){
+        for(const [c,label] of headerCandidates)colHeader.set(c.address.replace(/\d+$/,''),label)
+      }
+      if(formulaRows.has(j))continue
+      const leftTexts=[]
+      for(const c of s.lines[j].cells){
+        const label=labels[c.address],t=c.text.trim()
+        if(label){if(label.length<=10)leftTexts.push(label);continue}
+        if(!leftTexts.length||(t&&!placeholder(t))||detailTargets[c.address]||Object.keys(valueTargets).length>=30)continue
+        const header=colHeader.get(c.address.replace(/\d+$/,''))
+        const parts=[...leftTexts.slice(-2),...(header&&!leftTexts.includes(header)?[header]:[])]
+        valueTargets[c.address]=parts.join(' / ')
+      }
+    }
+    return {sheet:s.name,rows:s.lines.length,columns:s.widths.length,labels,formulas:formulas.slice(0,60),merges:merges.slice(0,40),detailTargets,valueTargets}
   })
 }
 
@@ -425,10 +458,15 @@ export function reviewChanges(plan,patch){
 
 export const emptyOverrides=()=>({sources:{},cleanNumbers:false})
 
+export function excludeGroups(current,keys){
+  return {...current,excludeGroups:[...new Set([...(current.excludeGroups||[]),...keys])]}
+}
+
 export function mergeFixes(current,fixes){
   const next=clone(current)
   const sources=new Map(Object.entries(next.sources))
   for(const fix of fixes){
+    if(fix.kind==='NORMALIZE_KEYS'){next.normalizeKeys=true;continue}
     if(fix.kind==='CLEAN_NUMBERS'){next.cleanNumbers=true;continue}
     if(!['HEADER','ALIAS'].includes(fix.kind))continue
     const source=sources.get(fix.source)||{aliases:{}}
@@ -446,7 +484,17 @@ export function runtimeRules(overrides){
     ...Object.entries(aliases).map(([from,to])=>from+'→'+to)
   ].map(rule=>sources.length>1?name+' · '+rule:rule))
   if(overrides.cleanNumbers)list.push('数值格式清理')
+  if(overrides.normalizeKeys)list.push('忽略拆分键前导零与空格')
+  if(overrides.excludeGroups?.length)list.push('已排除 '+overrides.excludeGroups.length+' 个分组')
   return list.join(' · ')
+}
+
+const categoryNames={FILTERED_OUT:'步骤筛除',ABSENT_IN_SOURCE:'原表缺失',KEY_FORMAT:'格式差异',RECONCILE_DIFF:'金额差额'}
+export function evidenceSummary(items=[]){
+  const counts=new Map()
+  for(const {category} of items)counts.set(category,(counts.get(category)||0)+1)
+  return Object.entries(categoryNames).filter(([key])=>counts.has(key))
+    .map(([key,label])=>label+' '+counts.get(key))
 }
 
 export function nextRepair(history,error,outdated,closed){

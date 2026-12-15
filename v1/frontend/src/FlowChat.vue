@@ -246,8 +246,8 @@ watch(()=>props.requestId,id=>{
       <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" role="group" :aria-label="q.question">
         <b>{{idx+1}}. {{q.question}}</b> <small v-if="q.multi">（可多选）</small>
         <div class="options" v-if="q.options?.length">
-          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :disabled="busy||checking"
-            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)">{{option}}</button>
+          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :class="{recommended:i===0&&q.options.length>1}" :disabled="busy||checking"
+            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span>{{option}}</span><em v-if="i===0&&q.options.length>1&&!/推荐|建议/.test(option)" class="rec-tag" aria-hidden="true">推荐</em></button>
         </div>
         <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)">
       </div>
@@ -365,8 +365,11 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .clarify-question{margin:12px 0;font-size:13px;line-height:1.6}
 .clarify-question small{color:var(--secondary)}
 .options{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
-.options button.opt-chip{height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.options button.opt-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.options .opt-chip.recommended{border-color:#9dd0b8;background:#f4fbf7}
+.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:#dff2e8;color:var(--green);font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
 .options .opt-chip[aria-pressed=true]{background:var(--soft);border-color:var(--green);color:var(--green);font-weight:600}
+.options .opt-chip[aria-pressed=true] .rec-tag{background:var(--green);color:white}
 .clarify-question input{display:block;margin-top:7px;width:100%;min-width:0;height:32px;border:1px solid var(--border-input);padding:0 9px;border-radius:6px;font-size:12px}
 .clarify-card .review-actions{border-top:var(--edge);padding-top:12px}
 .clarify-card .review-actions button{height:34px;flex:auto}

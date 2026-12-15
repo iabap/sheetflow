@@ -9,13 +9,13 @@ const props=defineProps({grants:Object}),emit=defineEmits(['unauthorized']),{bus
 const profiles=ref([]),id=ref(''),cutoff=ref(''),remark=ref(''),slots=ref({}),adhoc=ref({}),batch=ref(null),over=ref(''),showMap=ref(false)
 const profile=computed(()=>profiles.value.find(p=>p.id===id.value)), kinds=['ar','ledger'], fields=columnGroups.flatMap(g=>g.fields), label=k=>fields.find(([key])=>key===k)?.[1]||k
 const unresolved=computed(()=>kinds.flatMap(k=>slots.value[k]?.meta.missing||[]).filter(key=>!adhoc.value[key]))
-watch(id,()=>{slots.value={};adhoc.value={};batch.value=null;showMap.value=false;if(profile.value)localStorage.setItem('xzf.lastSubject',profile.value.subjectCode)})
+watch(id,()=>{slots.value={};adhoc.value={};batch.value=null;showMap.value=false;if(profile.value)localStorage.setItem('sheetflow.lastSubject',profile.value.subjectCode)})
 watch([cutoff,remark,adhoc],()=>batch.value=null,{deep:true})
 const transfer=inject('batchTransfer')
 onMounted(()=>run('load',async()=>{
   const packet=transfer.take()
   profiles.value=(await api.profiles()).filter(p=>p.active&&props.grants.operators.includes(p.subjectCode))
-  const preferred=packet?.code||localStorage.getItem('xzf.lastSubject')
+  const preferred=packet?.code||localStorage.getItem('sheetflow.lastSubject')||localStorage.getItem('xzf.lastSubject')
   const active=profiles.value.find(p=>p.subjectCode===preferred)
   id.value=(active||profiles.value[0])?.id||''
   if(!packet)return

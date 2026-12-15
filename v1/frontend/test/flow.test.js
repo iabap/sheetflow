@@ -45,6 +45,25 @@ test('agent receives short layout hints and cannot replace fixed labels or formu
   assert.deepEqual(h.labels,{A1:'商品'})
   assert.deepEqual(h.formulas,['B3'])
   assert.deepEqual(h.merges,[['A1',2,1]])
+  assert.deepEqual(h.detailTargets,{})
+  assert.deepEqual(h.valueTargets,{})
+  const book2={sheets:[{name:'函',widths:[100,100],lines:[
+    row(['A1','致：'],['B1','']),
+    row(['A2','示例设备有限公司'],['B2','']),
+    row(['A3','开票情况'],['B3','贵公司欠本公司']),
+    row(['A4','已发货'],['B4','']),
+    row(['A5','合计'],['B5','=SUM(B4:B4)'])
+  ]},{name:'明细',widths:[100,100],lines:[
+    row(['A1','合同号'],['B1','金额']),
+    row(['A2',''],['B2','']),
+    row(['A3','合计'],['B3',''])
+  ]}]}
+  const [h1,h2]=layoutHints(book2)
+  assert.equal(h1.labels.A2,undefined)
+  assert.equal(h1.labels.B3,'贵公司欠本公司')
+  assert.deepEqual(h1.valueTargets,{B1:'致：',B4:'已发货 / 贵公司欠本公司'})
+  assert.deepEqual(h2.detailTargets,{A2:'合同号',B2:'金额'})
+  assert.deepEqual(h2.valueTargets,{B3:'合计 / 金额'})
   const problem=(cell,auto=true,mode='first')=>bindingProblem(book,{sheet:'订货',cell,mode},auto)
   assert.match(problem('A1'),/已有内容/)
   assert.equal(problem('A1',false),'')

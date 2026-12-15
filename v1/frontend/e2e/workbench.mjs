@@ -41,7 +41,7 @@ function checkZip(data,first){
 
 export async function verify({url,trial,target}){
   if(new URL(url).hostname!=='127.0.0.1'||new URL(url).port==='18766')throw Error('only isolated loopback instances allowed')
-  const browser=await chromium.launch({channel:process.env.XZF_BROWSER_CHANNEL||'msedge',headless:true})
+  const browser=await chromium.launch({channel:process.env.SHEETFLOW_BROWSER_CHANNEL||process.env.XZF_BROWSER_CHANNEL||'msedge',headless:true})
   const desktop={width:1440,height:1080}
   const ctx=await browser.newContext({acceptDownloads:true,viewport:desktop})
   const page=await ctx.newPage()
@@ -72,7 +72,7 @@ export async function verify({url,trial,target}){
   let phase='login'
   try{
     await page.goto(url+'/login')
-    assert.equal(await page.title(),'登录 · Excel 工作台')
+    assert.equal(await page.title(),'登录 · SheetFlow')
     await shot('login')
     await login('trial',trial,['Excel 合成','使用模板','运行记录','系统设置'])
     await btn('进入工作台').waitFor()

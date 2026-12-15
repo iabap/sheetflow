@@ -1,5 +1,5 @@
 <script setup>
-import {emptyOverrides,mergeFixes,runtimeRules} from './flow.js'
+import {emptyOverrides,excludeGroups,mergeFixes,runtimeRules,evidenceSummary} from './flow.js'
 import TemplateDiff from './TemplateDiff.vue'
 import FlowJob from './FlowJob.vue'
 import {useFlowJob} from './flowJobs.js'
@@ -31,6 +31,7 @@ const cards=computed(()=>{
       .some(text=>text?.toLowerCase().includes(keyword)))
 })
 const capabilities=t=>[t.stepCount+' 步加工',t.hasLayout?'自定义版式':t.outputCount+' 张表',t.split?'批量打包':'单一工作簿']
+const overview=computed(()=>diagnosis.value?.overview)
 const verdict=computed(()=>{
   const {status,issues}=diagnosis.value
   return status==='PASS'?'体检通过':'发现 '+issues.length+' 项'+(status==='WARN'?'提醒':'异常')
@@ -161,14 +162,28 @@ function form(){
   groups.value.forEach((group,i)=>group.forEach(f=>body.append('source'+i,f)))
   return body
 }
-async function applyFixes(){
-  const rules=mergeFixes(overrides.value,diagnosis.value.fixes.filter(f=>chosen.value.includes(f.id)))
+function exportDiagnosis(){
+  return run('checklist',()=>api.runFlowDiagnoseExport(selected.value.id,form()))
+}
+function proceedToPreview(){
+  collapsed.value=true
+  return trial()
+}
+function adoptIssueAction(action){
+  if(action.kind==='EXCLUDE_GROUPS')return recalculate(excludeGroups(overrides.value,action.groupKeys))
+}
+function applyFixes(){
+  return recalculate(mergeFixes(overrides.value,diagnosis.value.fixes.filter(f=>chosen.value.includes(f.id))))
+}
+async function recalculate(rules){
   if(!exporting.value)job.value=null
   result.value=null
   overrides.value=rules
   await trial(0,false)
   // Refresh even after a partial repair, keeping the original card in place until the response arrives.
+  const trialError=error.value
   await diagnose(true)
+  if(trialError&&!error.value&&diagnosis.value?.status!=='ERROR')error.value=trialError
 }
 function diagnose(afterFix=false){
   return run('diagnose',async()=>{
@@ -381,10 +396,43 @@ function changePreview(event){
           <h2 :class="['success',diagnosis.status.toLowerCase()]">{{verdict}}</h2>
           <span class="pill">{{diagnosis.aiUsed?'AI 体检 · '+diagnosis.modelName:'本地规则引擎'}}</span>
         </div>
-        <button class="link" :aria-expanded="!collapsed" @click="collapsed=!collapsed">{{collapsed?'展开':'收起'}}</button>
+        <div class="cluster report-actions">
+          <button v-if="diagnosis.issues?.length" :disabled="!!busy" @click="exportDiagnosis">
+            <FlowIcon name="download"/>{{busy==='checklist'?'正在导出…':'导出核对清单 (.xlsx)'}}
+          </button>
+          <button v-if="!collapsed&&diagnosis.status==='WARN'" class="diagnose" :disabled="!!busy" @click="proceedToPreview">
+            <FlowIcon name="trial"/>已知晓，继续试算预览
+          </button>
+          <button class="link" :aria-expanded="!collapsed" @click="collapsed=!collapsed">{{collapsed?'展开':'收起'}}</button>
+        </div>
       </div>
       <div v-show="!collapsed">
         <p>{{diagnosis.summary}}</p>
+        <div v-if="overview" class="panorama">
+          <div class="cluster kpis">
+            <span>共 {{overview.fileCount}} 份文件</span>
+            <template v-if="overview.groupCount">
+              <span>拆分 {{overview.groupCount}} 组</span>
+              <span v-if="overview.funnel.filter(s=>s.kind==='SOURCE').length>1" :class="{complete:overview.matchedGroups===overview.groupCount}">
+                跨表匹配 {{overview.matchedGroups}} / {{overview.groupCount}}
+              </span>
+              <template v-if="overview.reconciledGroups!=null">
+                <span v-if="overview.reconciledGroups===overview.groupCount" class="complete">勾稽一致 {{overview.groupCount}} / {{overview.groupCount}}</span>
+                <span v-else class="warn">勾稽差异 {{overview.groupCount-overview.reconciledGroups}} 组</span>
+              </template>
+            </template>
+          </div>
+          <details class="funnel" v-if="overview.funnel.length">
+            <summary>查看处理漏斗与分支覆盖 · {{overview.funnel.length}} 步</summary>
+            <div v-for="stage in overview.funnel" :key="stage.name" class="stage-stat">
+              <span>{{({SOURCE:'来源',STEP:'加工',BRANCH:'分支'})[stage.kind]}}</span>
+              <strong>{{stage.name}}</strong>
+              <span class="rows">{{stage.rows}} 行</span>
+              <span><b v-if="stage.delta!=null" class="delta">{{stage.delta>0?'+':''}}{{stage.delta}} 行</b></span>
+              <span v-if="stage.note" class="coverage">{{stage.note}}</span>
+            </div>
+          </details>
+        </div>
         <small v-if="diagnosis.note">{{diagnosis.note}}</small>
         <div v-if="diagnosis.fixes?.length" class="fix-list">
           <h3>可一键修复（{{diagnosis.fixes.length}} 项）</h3>
@@ -400,7 +448,30 @@ function changePreview(event){
         <article v-for="(issue,i) in diagnosis.issues" :key="i" :class="['issue',issue.severity]">
           <div class="cluster"><strong>{{issue.title}}</strong><small>{{issue.location}}</small></div>
           <p>{{issue.detail}}</p>
+          <template v-if="issue.items?.length">
+            <div class="cluster causes">
+              <small v-if="issue.items.length===50">明细最多展示 50 项</small>
+              <span v-for="category in evidenceSummary(issue.items)" :key="category">{{category}}</span>
+            </div>
+            <details class="evidence" :open="issue.items.length<=5">
+              <summary>查看受影响明细（{{issue.items.length}} 项）</summary>
+              <div class="evidence-scroll" tabindex="0" role="region" :aria-label="issue.title+'明细'">
+                <table :aria-label="issue.title">
+                  <thead><tr><th>分组键</th><th>对应文件/分组</th><th>根因 / 核对明细</th><th>指标</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in issue.items" :key="item.key">
+                      <td>{{item.key}}</td><td>{{item.label}}</td><td>{{item.detail}}</td><td>{{item.metric}}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </template>
           <div class="fix"><strong>修复建议</strong> {{issue.suggestion}}</div>
+          <div class="line adopt" v-if="issue.action?.kind==='EXCLUDE_GROUPS'">
+            <small>{{issue.action.detail}}</small>
+            <button class="primary" :disabled="!!busy||exporting" @click="adoptIssueAction(issue.action)">{{issue.action.label}}</button>
+          </div>
         </article>
       </div>
     </section>
@@ -489,7 +560,55 @@ function changePreview(event){
 .lifecycle footer{justify-content:flex-end}
 .runner button.diagnose{color:var(--green);background:#f3faf6;border-color:var(--accent-border);font-weight:550}
 .runner button.diagnose:hover{background:var(--soft)}
-.diagnosis{scroll-margin-top:110px}
+.diagnosis{scroll-margin-top:110px;min-width:0;font-variant-numeric:tabular-nums}
+.report-actions,.adopt{max-width:100%}
+.adopt{margin-top:10px;color:#0f6b48}
+.adopt small{flex:1 1 230px}
+.adopt button,.report-actions button{justify-content:center;max-width:100%;white-space:normal;line-height:1.5;height:auto;min-height:36px;padding-block:7px}
+.adopt button.primary{background:#0f6b48;border-color:#0f6b48}
+.adopt button.primary:hover{background:#09462f}
+.panorama{margin:12px 0}
+.kpis span,.causes span,.delta{background:#f0f4f3;color:#40564e;padding:4px 9px;border-radius:6px;font-size:12px;font-weight:550}
+.kpis .complete,.delta{background:#e7f5ed;color:#0f6b48}
+.diagnosis details summary{color:#0f6b48;font-size:13px;font-weight:550;padding:3px 0;max-width:100%;transition:color .15s}
+.diagnosis details summary:hover{color:#09462f;text-decoration:underline}
+.funnel{border-block:var(--edge);padding:6px 0}
+.stage-stat{display:grid;align-items:center;grid-template-columns:36px minmax(0,1fr) 84px 84px 144px;gap:10px;padding:6px 10px;border-top:1px solid #edf1ef}
+.stage-stat strong{color:var(--ink);font-weight:500}
+.rows{text-align:right}
+.delta{padding:2px 6px;display:inline-block}
+.coverage{color:#0f6b48}
+.causes{margin-top:9px}
+.causes span{padding:2px 8px;border-radius:99px;background:white;border:1px solid #e4e9e6}
+.evidence-scroll{margin-top:6px;max-height:280px;overflow:auto;border:var(--edge);border-radius:7px;background:white}
+.evidence table{width:100%;min-width:710px;border-collapse:collapse;text-align:left;font-size:13px;color:#34463f}
+.evidence th,.evidence td{padding:8px 12px}
+.evidence th{position:sticky;top:0;background:#f2f6f4;font-weight:550}
+.evidence td{border-top:1px solid #edf1ef}
+.evidence tr:hover td{background:#f7fbf9}
+.evidence :is(th,td):first-child{width:13%}
+.evidence :is(th,td):nth-child(2){width:28%}
+.evidence :is(th,td):last-child{text-align:right;width:16%;font-weight:550}
+@media(max-width:640px){
+  .report-actions{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto}
+  .report-actions .diagnose{grid-row:2;grid-column:1/-1}
+  .adopt button{width:100%}
+  .evidence-scroll{max-height:360px}
+  .evidence table,.evidence tbody{display:block;min-width:0}
+  .evidence thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .evidence tbody tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:10px}
+  .evidence tr+tr{border-top:var(--edge)}
+  .evidence tbody td:nth-child(n){width:auto;min-width:0;padding:0;border:0}
+  .evidence td:first-child{font-weight:600}
+  .evidence td:nth-child(2),.evidence td:nth-child(3){grid-column:1/-1}
+  .evidence td:nth-child(2){color:var(--secondary);font-size:12px}
+  .evidence td:last-child{grid-area:1/2;color:#8c550d}
+  .stage-stat{grid-template-columns:26px minmax(0,1fr) auto auto;padding:6px 0;gap:4px 8px}
+  .coverage{grid-column:2/-1}
+  .diagnosis .issue{padding:12px 10px}
+  .kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kpis span{text-align:center;padding-inline:3px}
+}
 .runtime,.fix-list{background:#f3faf6;border:1px solid var(--accent-border);padding:12px 16px;border-radius:9px;margin:12px 0;color:#0f6b48}
 .runtime{font-size:13px;padding:8px 12px}
 .runtime span{min-width:0}

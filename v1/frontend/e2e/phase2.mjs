@@ -5,13 +5,13 @@ import {execFileSync} from 'node:child_process'
 import {mkdir} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
 
-const url=process.env.XZF_TEST_URL
+const url=process.env.SHEETFLOW_TEST_URL||process.env.XZF_TEST_URL
 assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/)
 assert.notEqual(new URL(url).port,'18766')
 const evidence='../backend/target/ui-evidence'
 await mkdir(evidence,{recursive:true})
 const desktop={width:1440,height:1080}
-const browser=await chromium.launch({channel:process.env.XZF_BROWSER_CHANNEL||'chrome',headless:true})
+const browser=await chromium.launch({channel:process.env.SHEETFLOW_BROWSER_CHANNEL||process.env.XZF_BROWSER_CHANNEL||'chrome',headless:true})
 const page=await browser.newPage({viewport:desktop,acceptDownloads:true})
 const errors=[],requests=[],prompts=[]
 page.setDefaultTimeout(12000)
@@ -63,7 +63,7 @@ await once(model,'listening')
 try{
   await page.goto(url+'/login')
   await page.locator('[name=username]').fill('trial')
-  await page.locator('[name=password]').fill(process.env.XZF_TRIAL_PASSWORD)
+  await page.locator('[name=password]').fill(process.env.SHEETFLOW_TRIAL_PASSWORD||process.env.XZF_TRIAL_PASSWORD)
   await btn('登录工作台').click()
   await btn('退出').waitFor()
   const modelId=(await post('/api/models',{data:{name:'本机测试模型',modelName:'mock',provider:'OLLAMA',

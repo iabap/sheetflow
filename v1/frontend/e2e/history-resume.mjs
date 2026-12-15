@@ -19,7 +19,7 @@ const strict = { ...preview, id: 'strict', businessNo: 'DEMO-02', allOrNothing: 
 let partial = preview
 const generatedIds = []
 
-const browser = await chromium.launch({ channel: process.env.XZF_BROWSER_CHANNEL || 'msedge' })
+const browser = await chromium.launch({ channel: process.env.SHEETFLOW_BROWSER_CHANNEL || process.env.XZF_BROWSER_CHANNEL || 'msedge' })
 try {
   const page = await browser.newPage()
   page.setDefaultTimeout(5000)

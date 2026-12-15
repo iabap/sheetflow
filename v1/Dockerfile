@@ -14,15 +14,15 @@ WORKDIR /build/backend
 COPY backend/pom.xml ./
 COPY backend/src/ ./src/
 COPY --from=frontend-build /build/frontend/dist/ ./src/main/resources/static/
-RUN mvn -B -ntp -DskipTests package && test -s target/confirmation.jar
+RUN mvn -B -ntp -DskipTests package && test -s target/sheetflow.jar
 
 FROM ${JAVA_IMAGE} AS runtime
 WORKDIR /app
-RUN groupadd --gid 10001 confirmation \
-    && useradd --uid 10001 --gid 10001 --home-dir /app --no-create-home --shell /usr/sbin/nologin confirmation \
+RUN groupadd --gid 10001 sheetflow \
+    && useradd --uid 10001 --gid 10001 --home-dir /app --no-create-home --shell /usr/sbin/nologin sheetflow \
     && mkdir -p /data /logs /app/config \
     && chown 10001:10001 /data /logs
-COPY --from=backend-build /build/backend/target/confirmation.jar /app/confirmation.jar
+COPY --from=backend-build /build/backend/target/sheetflow.jar /app/sheetflow.jar
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "/app/confirmation.jar"]
+ENTRYPOINT ["java", "-jar", "/app/sheetflow.jar"]

@@ -7,14 +7,14 @@ server:
     session:
       cookie:
         secure: false
-        name: XZFTRIALSESSION
+        name: SHEETFLOWTRIALSESSION
 spring:
   datasource:
-    url: jdbc:mysql://127.0.0.1:13306/confirmation_local?sslMode=REQUIRED
-    username: xzf_trial
+    url: jdbc:mysql://127.0.0.1:13306/sheetflow_local?sslMode=REQUIRED
+    username: sheetflow_trial
   flyway:
     clean-disabled: true
-confirmation:
+sheetflow:
   local-trial:
     password: ${APP_TRIAL_PASSWORD:}
   data-root: ${APP_DATA_ROOT:./local-trial-data}

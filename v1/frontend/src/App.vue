@@ -69,7 +69,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncRoute))
 <template>
   <header class="topbar">
     <div class="topbar-inner wide">
-      <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23"><rect x="2" y="2" width="20" height="20" rx="4" fill="var(--green)"/><path fill="none" stroke="white" stroke-width="1.4" d="M6 8h12M6 12h12M6 16h12M11 8v8"/></svg>Excel 工作台 </div>
+      <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23"><rect x="2" y="2" width="20" height="20" rx="4" fill="var(--green)"/><path fill="none" stroke="white" stroke-width="1.4" d="M6 8h12M6 12h12M6 16h12M11 8v8"/></svg>SheetFlow</div>
       <nav aria-label="主导航">
         <a v-for="route in allowed" :key="route.id" :href="`#${route.id}`" @click="revisit(route.id)" :aria-current="activeRoute.id === route.id ? 'page' : undefined"><svg v-if="route.id==='settings'" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m10 2 4 0 1 3 3-1 2 3-2 3 2 2-1 4-3 1-1 3h-5l-1-3-3-1-1-4 2-2-2-3 2-3 3 1z"/><circle cx="12" cy="11" r="3"/></svg>{{ route.label }}</a>
       </nav>

@@ -9,7 +9,7 @@ export async function verifyPhase3({url,trial,target,ageRun}){
   assert.ok(!['18766','13306'].includes(new URL(url).port))
   const evidence=path.join(target,'ui-evidence')
   await mkdir(evidence,{recursive:true})
-  const browser=await chromium.launch({channel:process.env.XZF_BROWSER_CHANNEL||'chrome',headless:true})
+  const browser=await chromium.launch({channel:process.env.SHEETFLOW_BROWSER_CHANNEL||process.env.XZF_BROWSER_CHANNEL||'chrome',headless:true})
   const desktop={width:1440,height:960}
   const page=await browser.newPage({viewport:desktop})
   page.setDefaultTimeout(10000)
