@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {formatClarificationReply,normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,matchDetailHeaders,
-  layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources} from '../src/flow.js'
+  layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources,emptyFilterError} from '../src/flow.js'
 
 test('clarification replies combine options and notes in question order and omit unanswered items',()=>{
   const questions=[{id:'a',question:'拆分字段'},{id:'b',question:'文件命名'},{id:'c',question:'保留科目'},{id:'d',question:'备注'}]
@@ -202,4 +202,17 @@ test('layout prompt skips metadata and requires two clean headers above blank ce
   const prompt=layoutPrompt({sheets:[{name:'设备报表',widths:Array(8).fill(90),lines}]})
   assert.deepEqual(prompt.split('\n').slice(1),['设备报表：明细 A8(合同号)、B8(型号规格)、C8(合同总价)。'])
   assert.doesNotMatch(prompt,/A6|H6/)
+})
+
+test('emptyFilterError catches zero-row pipeline wipeouts without flagging leaf branches',()=>{
+  const plan={
+    steps:[
+      {name:'未发货合同',op:'filter',input:'合同汇总',field:'车间发货日期',fn:'empty',constant:true,arg:''},
+      {name:'筛科目',op:'filter',input:'FBL5N',field:'总账科目',fn:'in',constant:true,arg:'1122010000'},
+      {name:'排序',op:'sort',input:'筛科目',field:'凭证日期',fn:'asc'}
+    ],
+    bindings:[{sheet:'询证函',cell:'F12',input:'未发货合同',field:'应收账款余额',mode:'sum'}]
+  }
+  assert.match(emptyFilterError(plan,[{name:'合同汇总',count:10},{name:'未发货合同',count:0},{name:'FBL5N',count:1446},{name:'筛科目',count:0},{name:'排序',count:0}]),/筛科目.*1446.*全部筛为 0 行/)
+  assert.equal(emptyFilterError(plan,[{name:'合同汇总',count:10},{name:'未发货合同',count:0},{name:'FBL5N',count:1446},{name:'筛科目',count:1446},{name:'排序',count:1446}]),'')
 })

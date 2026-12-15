@@ -59,12 +59,17 @@ class ModelConfigTest extends PlatformTest {
                     assertEquals("qwen",ok(a,get("/api/models/ollama/tags").param("baseUrl",base),null).get(0).asText());
                 }else{
                     assertEquals("json_object",body.at("/response_format/type").asText());
-                    assertEquals(4000,body.path("max_tokens").asInt());
+                    assertEquals(8192,body.path("max_tokens").asInt());
                     assertEquals(2,requests.size());
                     assertFalse(requests.get(1).has("response_format"));
                 }
                 assertTrue(auth.stream().allMatch("Bearer secret-value"::equals));
                 ok(a,delete("/api/models/"+id),null);
+                for(String action:List.of("MODEL_CREATE","MODEL_UPDATE","MODEL_DELETE")){
+                    var events=ok(a,get("/api/audit?action="+action),null);
+                    assertTrue(events.get("total").asInt()>0);
+                    assertFalse(events.toString().contains("secret-value"));
+                }
                 assertTrue(ok(a,get("/api/models"),null).at("/0/isDefault").asBoolean());
             }
         }finally{server.stop(0);}

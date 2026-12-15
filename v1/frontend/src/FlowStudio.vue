@@ -3,10 +3,10 @@ import FlowJob from './FlowJob.vue'
 import {useFlowJob} from './flowJobs.js'
 import {sourceProblem} from './flowImport.js'
 import FlowIcon from './FlowIcon.vue'
-import {computed,inject,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
+import {computed,provide,inject,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
-import {readChat,saveChat,operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename} from './flow.js'
+import {readChat,saveChat,operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename,emptyFilterError} from './flow.js'
 import FlowLayout from './FlowLayout.vue'
 import FlowEditor from './FlowEditor.vue'
 import FlowStart from './FlowStart.vue'
@@ -20,6 +20,7 @@ const visibility=ref('SHARED'),initialVisibility=ref('SHARED'),rules=ref([])
 const notes=ref(''),initialNotes=ref(''),changeNote=ref('')
 const saveModal=ref(null),beforeSave=ref(null)
 const props=defineProps({grants:Object})
+provide('isAdmin',computed(()=>props.grants.isAdmin))
 const emit=defineEmits(['dirty','unauthorized'])
 const {busy,error,run}=useApiActions(emit)
 const {job,exporting,submit,cancel}=useFlowJob(emit,error)
@@ -50,18 +51,21 @@ const tables=computed(()=>[...plan.value.sources,...plan.value.steps.slice(0,sec
 const resultFor=(result,key,i)=>key==='outputs'?result?.outputs[i]:result?.stages.find(s=>s.name===plan.value[key][i]?.name)
 const selected=computed(()=>resultFor(current.value,section.value,index.value))
 const prior=computed(()=>resultFor(baseline.value,section.value,index.value))
-const fields=shallowRef({})
+const fields=shallowRef({}),fieldEnums=shallowRef({})
 const totalFiles=computed(()=>groups.value.flat().length)
 const awaitingProposal=computed(()=>choice.value==='import'&&assistant.value&&!!requestId.value&&initialPlan.value===snapshot.value)
 const isReady=computed(()=>!awaitingProposal.value&&!!current.value&&!current.value.error&&(!layout.value||!!current.value.workbook))
 const isUpgrade=computed(()=>revision.value>0&&title.value===baseName.value)
+const readOnly=computed(()=>isUpgrade.value&&!saved.value[choice.value]?.canEdit)
+const scopeLocked=computed(()=>isUpgrade.value&&!saved.value[choice.value]?.canManage)
+watch(scopeLocked,locked=>{if(locked)visibility.value=initialVisibility.value})
 const historical=computed(()=>isUpgrade.value&&saved.value.some(t=>t.name===baseName.value&&t.revision>revision.value))
-const canSave=computed(()=>!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||dirty.value))
+const canSave=computed(()=>!readOnly.value&&!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||dirty.value))
 const savedTitle=computed(()=>isUpgrade.value?'v'+revision.value:'新模板')
 watch(dirty,v=>emit('dirty',v))
 watch(snapshot,()=>invalidate(),{flush:'sync'})
 function invalidate(reset=false){
-  if(reset){baseline.value=null;fields.value={};fileVersion.value++}
+  if(reset){baseline.value=null;fields.value={};fieldEnums.value={};fileVersion.value++}
   else if(current.value&&!current.value.error)baseline.value=current.value
   current.value=null;row.value=-1;notice.value='';error.value=''
 }
@@ -106,7 +110,8 @@ function form(definition=snapshot.value){
 async function previewProposal(changes){
   const next=applyProposal(plan.value,changes)
   const res=await api.flowTrial(form(JSON.stringify(next)))
-  return {error:res.error,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
+  const zeroError=!res.error?emptyFilterError(next,res.stages):''
+  return {error:res.error||zeroError||null,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
     sheet:o.name,rows:o.count,before:current.value?.outputs.find(v=>v.name===o.name)?.count
   })),workbook:res.workbook,filled:!!layout.value&&!!res.workbook,files:res.files?.length}
 }
@@ -122,7 +127,7 @@ watch([assistant,chatKey],()=>{
     user:props.grants.user.username,sources:choice.value==='import'?clone(plan.value.sources):undefined}:null
   history.replaceState({...history.state,flowChat},'')
 })
-const context=computed(()=>({chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,preview:previewProposal,
+const context=computed(()=>({chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
   imported:!plan.value.steps.length&&!!initialPlan.value&&initialPlan.value===snapshot.value&&!revision.value}))
 function exportResult(){
   run('export',()=>submit(api.flowJobCreate(form())))
@@ -161,6 +166,7 @@ async function evaluate(i=0){
   const res=await api.flowTrial(body)
   // A failed split still has usable upstream fields for correcting the key mapping.
   fields.value=Object.fromEntries(res.stages.map(s=>[s.name,s.fields]))
+  fieldEnums.value=Object.fromEntries(res.stages.filter(s=>s.enums&&Object.keys(s.enums).length).map(s=>[s.name,s.enums]))
   current.value=res;row.value=-1
 }
 function trial(){return run('trial',evaluate)}
@@ -422,10 +428,11 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
       <p v-if="isUpgrade" class="preserve">原版本 v{{revision}} 将完整保留，历史运行记录不受影响。</p>
       <label>模板名称<input v-model.trim="title" maxlength="80" required :disabled="!!busy"></label>
       <label>可见范围
-        <select aria-label="模板可见范围" v-model="visibility" :disabled="!!busy">
-          <option value="SHARED">团队共享</option><option value="PRIVATE">仅自己可见</option>
+        <select aria-label="模板可见范围" v-model="visibility" :disabled="!!busy||scopeLocked">
+          <option value="SHARED">团队共享</option><option value="RESTRICTED">指定成员</option><option value="PRIVATE">仅自己</option>
         </select>
       </label>
+      <small v-if="visibility==='RESTRICTED'&&!scopeLocked">保存后可在「使用模板 → 权限设置」选择成员。</small>
       <label>模板简介
         <input v-model="notes" maxlength="200" :disabled="!!busy" placeholder="例如：导入底稿与 FBL5N 明细自动核对并批量生成询证函">
         <small>显示在模板市场卡片上{{isUpgrade?'，留空会沿用上一版简介':''}}</small>
@@ -444,7 +451,8 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
     </form>
   </dialog>
   <div v-if="!home&&notice" class="notice" role="status">{{notice}}</div>
-  <div v-if="!home&&revision&&saved[choice]&&!dirty" class="notice" role="status">
+  <div v-if="!home&&readOnly" class="notice" role="status">你没有此模板的编辑权限。请修改上方模板名称，另存为新模板。</div>
+  <div v-else-if="!home&&revision&&saved[choice]&&!dirty" class="notice" role="status">
     <span v-if="historical">当前为历史版本 v{{revision}}。可修改名称另存，或前往「使用模板」对比并回滚。</span>
     <span v-else>已保存 v{{revision}}，可前往「使用模板」日常执行。</span>
     <button class="link" :disabled="!!busy" @click="handoff.toRunner({code,id:saved[choice].id})">去使用模板</button>

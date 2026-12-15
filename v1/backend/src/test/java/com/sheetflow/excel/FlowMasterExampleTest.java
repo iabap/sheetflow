@@ -71,6 +71,13 @@ class FlowMasterExampleTest {
         var result=new FlowEngine().run(plan(),List.of(List.of(contracts),List.of(ledger)));
         assertNull(result.error());
         assertEquals(List.of(7,13,6,5,5,3,2,12,10,10,15),result.stages().stream().map(Sample::count).toList());
+        var ledgerEnums=result.stages().get(1).enums();
+        assertEquals(List.of("1121010050","1122010020","2204010020"),ledgerEnums.get("总账科目"));
+        assertEquals(List.of("DZ","RV","SA","ZR"),ledgerEnums.get("凭证类型"));
+        assertFalse(ledgerEnums.containsKey("客户"));
+        assertFalse(ledgerEnums.containsKey("客户名称"));
+        assertFalse(ledgerEnums.containsKey("总帐金额"));
+        assertTrue(result.stages().get(0).enums().isEmpty());
         assertEquals("1170000",result.stages().get(0).rows().get(6).values().get(8));
         var rows=result.outputs().get(0).rows();
         assertEquals(List.of("800000","480000","320000","500000","2026-08-31","300000"),rows.get(1).values().subList(4,10));

@@ -86,6 +86,6 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncRoute))
       <a class="action-link" :href="LOGIN_PATH">登录工作台</a>
     </section>
     <p v-else-if="!ready" role="status">{{loadError||'正在读取当前主体权限…'}}</p>
-    <component v-else ref="activePage" :grants="grants" @dirty="dirty=$event" :is="activeRoute.component" :key="activeRoute.id" @unauthorized="expire" />
+    <component v-else ref="activePage" @access="grants=$event" :grants="grants" @dirty="dirty=$event" :is="activeRoute.component" :key="activeRoute.id" @unauthorized="expire" />
   </main>
 </template>

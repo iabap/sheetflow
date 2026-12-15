@@ -58,12 +58,13 @@ public class SecurityConfig {
 
     @Bean PasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(12); }
 
-    private static class LocalUser extends User {
+    static class LocalUser extends User {
         final String role;
-        LocalUser(String username,String hash,String role,List<String> subjects){
+        final int sessionVersion;
+        LocalUser(String username,String hash,String role,int sessionVersion){
             super(username,hash,org.springframework.security.core.authority.AuthorityUtils.createAuthorityList(
-                    authorities(role,subjects).toArray(String[]::new)));
-            this.role=role;
+                    "ROLE_"+role));
+            this.role=role;this.sessionVersion=sessionVersion;
         }
         static List<String> authorities(String role,List<String> subjects){
             var result=new ArrayList<String>();
@@ -92,9 +93,8 @@ public class SecurityConfig {
         if(managed.isEmpty())db.update("INSERT INTO app_user(username,display_name,password_hash,role) VALUES('trial','管理员',?,'ADMIN')",encoder.encode(password));
         else if(!managed.get(0))db.update("UPDATE app_user SET password_hash=? WHERE username='trial' AND password_managed=FALSE",encoder.encode(password));
         return name -> {
-            var subjects=db.queryForList("SELECT code FROM subject",String.class);
-            return db.query("SELECT username,password_hash,role FROM app_user WHERE username=? AND enabled=TRUE",
-                    (r,i)->new LocalUser(r.getString(1),r.getString(2),r.getString(3),subjects),name)
+            return db.query("SELECT username,password_hash,role,session_version FROM app_user WHERE username=? AND enabled=TRUE",
+                    (r,i)->new LocalUser(r.getString(1),r.getString(2),r.getString(3),r.getInt(4)),name)
                     .stream().findFirst().orElseThrow(()->new UsernameNotFoundException("账号或密码不正确"));
         };
     }
@@ -108,8 +108,8 @@ public class SecurityConfig {
     record SubjectAccess(String claim, boolean localTrial, JdbcTemplate db) {
         SubjectAccess(String claim,boolean localTrial){this(claim,localTrial,null);}
         boolean current(LocalUser user) {
-            return db.queryForObject("SELECT COUNT(*) FROM app_user WHERE username=? AND enabled=TRUE AND role=?",
-                    Integer.class,user.getUsername(),user.role)==1;
+            return db.queryForObject("SELECT COUNT(*) FROM app_user WHERE username=? AND enabled=TRUE AND role=? AND session_version=?",
+                    Integer.class,user.getUsername(),user.role,user.sessionVersion)==1;
         }
         Set<String> groups(Authentication actor) {
             if (actor == null || !actor.isAuthenticated()) return Set.of();
@@ -119,9 +119,25 @@ public class SecurityConfig {
             }
             if(!(actor instanceof UsernamePasswordAuthenticationToken))return Set.of();
             var granted=actor.getAuthorities().stream().map(a -> a.getAuthority()).collect(Collectors.toSet());
-            if(!(actor.getPrincipal() instanceof LocalUser) && db!=null){
+            if(db!=null){
+                // Explicit test authorities must also respect a persisted subject restriction.
+                if(!(actor.getPrincipal() instanceof LocalUser)&&!granted.contains("ROLE_ADMIN")&&
+                        db.queryForObject("SELECT COUNT(*) FROM app_user WHERE username=? AND all_subjects=FALSE",Integer.class,actor.getName())>0){
+                    var codes=new HashSet<>(db.queryForList("""
+                            SELECT s.code FROM subject s JOIN app_user_subject a ON s.id=a.subject_id
+                            JOIN app_user u ON u.id=a.user_id WHERE u.username=?
+                            """,String.class,actor.getName()));
+                    granted.removeIf(g->{
+                        var parts=g.split(":",-1);
+                        return parts.length==3&&Set.of("sheetflow","xzf").contains(parts[0])&&!codes.contains(parts[1]);
+                    });
+                }
                 for(var role:List.of("ADMIN","DESIGNER","OPERATOR"))if(granted.contains("ROLE_"+role)){
-                    granted.addAll(LocalUser.authorities(role,db.queryForList("SELECT code FROM subject",String.class)));
+                    granted.addAll(LocalUser.authorities(role,db.queryForList("""
+                            SELECT s.code FROM subject s LEFT JOIN app_user u ON u.username=?
+                            WHERE u.id IS NULL OR u.all_subjects=TRUE OR ?='ADMIN'
+                               OR EXISTS (SELECT 1 FROM app_user_subject a WHERE a.user_id=u.id AND a.subject_id=s.id)
+                            """,String.class,actor.getName(),role)));
                     break;
                 }
             }
@@ -143,9 +159,14 @@ public class SecurityConfig {
             return db.queryForList("SELECT display_name FROM app_user WHERE username=?",String.class,username(actor))
                     .stream().findFirst().orElse(username(actor));
         }
-        boolean isAdmin(Authentication a){return groups(a).contains("ROLE_ADMIN");}
+        boolean isAdmin(Authentication a){
+            if(a!=null&&a.getPrincipal() instanceof LocalUser user)return a.isAuthenticated()&&"ADMIN".equals(user.role);
+            return groups(a).contains("ROLE_ADMIN");
+        }
         boolean designer(Authentication a){
-            return isAdmin(a)||groups(a).contains("ROLE_DESIGNER");
+            if(a!=null&&a.getPrincipal() instanceof LocalUser user)return a.isAuthenticated()&&!"OPERATOR".equals(user.role);
+            var roles=groups(a);
+            return roles.contains("ROLE_ADMIN")||roles.contains("ROLE_DESIGNER");
         }
         void requireDesigner(Authentication a){
             if(!designer(a))throw new AccessDeniedException("需要设计者权限");

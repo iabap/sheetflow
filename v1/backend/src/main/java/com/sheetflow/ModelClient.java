@@ -73,7 +73,10 @@ class ModelClient {
             payload.put("temperature",0);
             payload.put("max_tokens",limit);
             payload.put("response_format",Map.of("type","json_object"));
+            if(m.baseUrl.toLowerCase(Locale.ROOT).contains("aliyuncs.com")||m.modelName.toLowerCase(Locale.ROOT).startsWith("qwen3"))
+                payload.put("enable_thinking",false);
         }
+        boolean triedThinkingToggle=false;
         long deadline=System.nanoTime()+Duration.ofSeconds(test?15:120).toNanos();
         while(true){
             var timeout=Duration.ofNanos(deadline-System.nanoTime());
@@ -82,8 +85,10 @@ class ModelClient {
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(payload))).build();
             var res=http.send(post,HttpResponse.BodyHandlers.ofString());
             if(res.statusCode()==400&&res.body().contains("response_format")&&payload.remove("response_format")!=null)continue;
-            if(res.statusCode()==400&&res.body().contains("enable_thinking")&&!payload.containsKey("enable_thinking")){
-                payload.put("enable_thinking",false);
+            if(res.statusCode()==400&&res.body().contains("enable_thinking")&&!triedThinkingToggle){
+                triedThinkingToggle=true;
+                if(payload.containsKey("enable_thinking"))payload.remove("enable_thinking");
+                else payload.put("enable_thinking",false);
                 continue;
             }
             if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());

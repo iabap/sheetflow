@@ -49,6 +49,7 @@ class Workbench {
     private static final Set<String> COLUMN_KEYS = Set.of("ar.group", "ar.customer", "ar.name", "ar.contract", "ar.amount",
             "ar.received", "ar.balance", "ar.invoiced", "ar.shipDate", "ar.zone", "ar.model", "ledger.customer", "ledger.contract", "ledger.amount",
             "ledger.account", "ledger.date", "ledger.text", "ledger.type", "ledger.voucher", "ledger.reversal");
+    private final AuditService audit;
     private final JdbcTemplate db;
     private final NamedParameterJdbcTemplate named;
     private final ObjectMapper json;
@@ -57,7 +58,9 @@ class Workbench {
     private final ExcelEngine excel = new ExcelEngine();
 
     Workbench(JdbcTemplate db, ObjectMapper json, SubjectAccess access,
-              @Value("${sheetflow.data-root}") String path) throws IOException {
+              @Value("${sheetflow.data-root}") String path, AuditService audit) throws IOException {
+        this.audit=audit;
+
         this.db = db;
         this.named = new NamedParameterJdbcTemplate(db);
         this.json = json;
@@ -95,12 +98,29 @@ class Workbench {
                 Map.of("codes", codes), (r, i) -> readProfile(r).view());
     }
 
-    Object permissions(Authentication actor){var codes=subjectCodes(actor,true);return Map.of("operators",codes.stream().filter(c->access.canOperate(actor,c)).sorted().toList(),"publishers",codes.stream().filter(c->access.canPublish(actor,c)).sorted().toList());}
+    Object permissions(Authentication actor){
+        var groups=access.groups(actor);
+        return Map.of("operators",subjectCodes(groups,"operator").stream().sorted().toList(),
+                "publishers",subjectCodes(groups,"publisher").stream().sorted().toList());
+    }
     List<ProfileView> versions(Authentication actor,long id){var p=profile(id); access.requirePublisher(actor,p.view.subjectCode());return db.query(PROFILE+" WHERE p.subject_id=? ORDER BY p.version_no DESC",(r,i)->readProfile(r).view,p.subjectId);}
+    Object subjects(Authentication actor){
+        access.requireAdmin(actor);
+        return db.query("""
+                SELECT s.id,s.code,
+                  (SELECT p.subject_name FROM profile_version p WHERE p.subject_id=s.id ORDER BY version_no DESC LIMIT 1),
+                  (SELECT COUNT(DISTINCT f.name) FROM flow_template f WHERE f.subject_id=s.id),
+                  (SELECT COUNT(*) FROM app_user u WHERE u.enabled=TRUE AND (u.role='ADMIN' OR u.all_subjects=TRUE
+                      OR EXISTS (SELECT 1 FROM app_user_subject a WHERE a.user_id=u.id AND a.subject_id=s.id)))
+                FROM subject s ORDER BY s.code
+                """,(r,i)->Map.of("id",r.getLong(1),"code",r.getString(2),"name",java.util.Objects.toString(r.getString(3),r.getString(2)),
+                        "templateCount",r.getLong(4),"userCount",r.getLong(5)));
+    }
     @Transactional public void addSubject(Authentication actor,String code,String name){
-        if(!code.matches("[A-Z0-9_-]{1,32}"))throw bad("主体编码必须为大写字母、数字、横线或下划线");access.requirePublisher(actor,code);name=text(name,100,true);
+        access.requireAdmin(actor);
+        if(!code.matches("[A-Z0-9_-]{1,32}"))throw bad("主体编码必须为大写字母、数字、横线或下划线");name=text(name,100,true);
         try{db.update("INSERT INTO subject(code) VALUES(?)",code);}catch(org.springframework.dao.DuplicateKeyException ex){throw conflict("主体编码已存在");}
-        db.update("INSERT INTO profile_version(subject_id,version_no,subject_name,title,address,contact,accounts,columns_json) SELECT id,1,?,'应收往来询证函','','','1122010020,2204010020',JSON_OBJECT() FROM subject WHERE code=?",name,code);audit(actor,code,"CREATE_SUBJECT",code);
+        db.update("INSERT INTO profile_version(subject_id,version_no,subject_name,title,address,contact,accounts,columns_json) SELECT id,1,?,'应收往来询证函','','','1122010020,2204010020',JSON_OBJECT() FROM subject WHERE code=?",name,code);audit.record(actor,code,"SUBJECT_CREATE",code,"");
     }
     ExcelEngine.Sample headers(Authentication actor,long id,String kind,byte[] file,boolean setting)throws IOException{ProfileView p=profile(id).view; if(setting)access.requirePublisher(actor,p.subjectCode);else access.requireOperator(actor,p.subjectCode);if(!Set.of("ar","ledger","auto").contains(kind))throw bad("无效底稿类型");try{return excel.inspect(new ByteArrayInputStream(file),kind,columnMap(p.columns));}catch(IOException e){throw bad("无法识别样本，请分别选择对应槽位并检查 XLSX 格式");}}
     Path logo(Authentication actor, long id) {
@@ -298,10 +318,16 @@ class Workbench {
     }
 
     private Set<String> subjectCodes(Authentication actor, boolean includePublisher) {
-        return access.groups(actor).stream().map(g -> g.split(":", -1))
+        var groups=access.groups(actor);
+        var codes=subjectCodes(groups,"operator");
+        if(includePublisher)codes.addAll(subjectCodes(groups,"publisher"));
+        return codes;
+    }
+    private Set<String> subjectCodes(Set<String> groups,String permission){
+        return groups.stream().map(g -> g.split(":", -1))
                 .filter(p -> p.length == 3 && (p[0].equals("sheetflow") || p[0].equals("xzf")) && p[1].matches("[A-Z0-9_-]{1,32}")
-                        && (p[2].equals("operator") || includePublisher && p[2].equals("publisher")))
-                .map(p -> p[1]).collect(Collectors.toUnmodifiableSet());
+                        && p[2].equals(permission))
+                .map(p -> p[1]).collect(Collectors.toSet());
     }
 
     private Batch find(Authentication actor, UUID id) {

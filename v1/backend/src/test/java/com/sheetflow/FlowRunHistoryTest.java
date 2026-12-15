@@ -17,7 +17,7 @@ class FlowRunHistoryTest extends PlatformTest {
         String split=PLAN.substring(0,PLAN.length()-1)+"""
                 ,"split":{"input":"订单","field":"客户编号","pattern":"{流水号}","serialRule":"FLOWS"}}
                 """;
-        ok(owner,post("/api/serials"),Map.of("code","FLOWS","name","编号","dateFormat","NONE","rangeStart",1,"rangeEnd",9,"padWidth",2));
+        ok(admin,post("/api/serials"),Map.of("code","FLOWS","name","编号","dateFormat","NONE","rangeStart",1,"rangeEnd",9,"padWidth",2));
         for(String visibility:List.of("PRIVATE","SHARED")){
             ok(owner,multipart("/api/flows/save").file(file).param("code","DEMO").param("base","0").param("name",visibility)
                     .param("visibility",visibility).param("plan",split),null);
@@ -47,6 +47,7 @@ class FlowRunHistoryTest extends PlatformTest {
         String download=runs+"/"+own.at("/items/0/id").asText()+"/download";
         send(b,get(download),null).andExpect(status().isNotFound());
         for(var user:List.of(admin,a))send(user,get(download),null).andExpect(content().bytes(zip));
+        assertEquals(1,ok(admin,get("/api/audit?action=RUN_DOWNLOAD_OTHER&q="+own.at("/items/0/id").asText()),null).get("total").asInt());
         assertTrue(ok(admin,get(runs),null).path("total").asInt()>=2);
         var xlsx=ok(owner,get(runs+"?mode=STUDIO"),null).at("/items/0/id").asText();
         send(owner,get(runs+"/"+xlsx+"/download"),null).andExpect(content().bytes(studio));
@@ -114,6 +115,7 @@ class FlowRunHistoryTest extends PlatformTest {
         assertEquals(1,stats.path("activeJobCount").asInt());
         assertTrue(stats.path("totalBytes").asLong()>=140);
         var result=ok(admin,post(path+"cleanup"),Map.of("olderThanDays",10));
+        assertTrue(ok(admin,get("/api/audit?action=RUN_CLEANUP"),null).get("total").asInt()>0);
         assertEquals(2,result.path("deletedRuns").asInt());
         assertEquals(3,result.path("deletedJobs").asInt());
         assertEquals(120,result.path("freedBytes").asLong());

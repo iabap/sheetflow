@@ -4,7 +4,7 @@ import TemplateDiff from './TemplateDiff.vue'
 import FlowJob from './FlowJob.vue'
 import {useFlowJob} from './flowJobs.js'
 import {sourceProblem} from './flowImport.js'
-import {author,timestamp} from './platform.js'
+import {author,timestamp,visibilityLabels,grantMembers,roles} from './platform.js'
 import {computed,inject,nextTick,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
@@ -21,7 +21,7 @@ const groups=ref([]),over=ref(-1),result=shallowRef(null),preview=ref(null)
 const alert=ref(null),diagnosis=shallowRef(null),report=ref(null),collapsed=ref(false),trialFailed=ref(false)
 const query=ref(''),category=ref('全部')
 const filters={
-  全部:()=>true,团队共享:t=>t.visibility==='SHARED',仅自己:t=>t.visibility==='PRIVATE',
+  全部:()=>true,指定成员:t=>t.visibility==='RESTRICTED',团队共享:t=>t.visibility==='SHARED',仅自己:t=>t.visibility==='PRIVATE',
   自定义版式:t=>t.hasLayout,批量打包:t=>t.split,已归档:t=>t.archived
 }
 const cards=computed(()=>{
@@ -37,6 +37,25 @@ const verdict=computed(()=>{
   return status==='PASS'?'体检通过':'发现 '+issues.length+' 项'+(status==='WARN'?'提醒':'异常')
 })
 const compareModal=ref(),editModal=ref(),draft=ref(null),action=ref(''),notice=ref('')
+const grantModal=ref(),permissions=ref(),members=ref([])
+function openPermissions(){
+  run('grants',async()=>{
+    permissions.value=await api.flowGrants(code.value,selected.value.id)
+    members.value=grantMembers(permissions.value)
+    grantModal.value.showModal()
+  })
+}
+function savePermissions(){
+  run('permissions',async()=>{
+    const grants=members.value.filter(m=>m.selected).map(({username,permission})=>({username,permission}))
+    const visibility=permissions.value.visibility
+    await api.saveFlowGrants(code.value,selected.value.id,{visibility,grants})
+    templates.value=templates.value.map(t=>t.name===selected.value.name?{...t,visibility}:t)
+    selected.value={...selected.value,visibility}
+    grantModal.value.close()
+    notice.value='已更新模板权限'
+  })
+}
 function filterMarket(label){
   notice.value=''
   if(label!=='已归档'){category.value=label;return}
@@ -218,13 +237,35 @@ function changePreview(event){
 <template>
 <section class="runner studio panel" :aria-busy="!!busy">
   <TemplateDiff ref="compareModal"/>
+  <dialog ref="grantModal" class="lifecycle" aria-label="权限设置" @close="error=''">
+    <form v-if="permissions" @submit.prevent="savePermissions">
+      <h2>权限设置 · {{permissions.templateName}}</h2>
+      <small>所有者 {{permissions.ownerName}} · 对全部版本生效</small>
+      <label>可见范围<select v-model="permissions.visibility">
+        <option v-for="(label,key) in visibilityLabels" :key="key" :value="key">{{label}}</option>
+      </select></label>
+      <p v-if="permissions.visibility==='PRIVATE'">仅所有者和管理员可访问。已选成员的授权暂不生效。</p>
+      <template v-else>
+        <small>{{permissions.visibility==='SHARED'?'主体内全员均可使用，可指定协同编辑者。':'勾选可使用或协同编辑的成员。'}}</small>
+        <div v-for="m in members" :key="m.username" class="line">
+          <label class="member"><input type="checkbox" v-model="m.selected">{{m.displayName}} ({{m.username}}) · {{roles[m.role]}}</label>
+          <select :aria-label="m.username+' 权限'" v-model="m.permission" :disabled="!m.selected">
+            <option value="USE">仅使用</option><option v-if="m.role!=='OPERATOR'" value="EDIT">协同编辑</option>
+          </select>
+        </div>
+        <small v-if="!members.length">暂无可授权成员</small>
+      </template>
+      <p v-if="error" role="alert">{{error}}</p>
+      <footer class="cluster"><button type="button" @click="grantModal.close()">取消</button><button class="primary" :disabled="!!busy">保存权限</button></footer>
+    </form>
+  </dialog>
   <dialog ref="editModal" class="lifecycle" aria-labelledby="action-title" @close="dismiss">
     <form v-if="draft" @submit.prevent="commit">
       <template v-if="action==='clone'">
         <h2 id="action-title">克隆模板</h2>
         <label>新模板名称<input v-model.trim="draft.name" required maxlength="80"></label>
         <label>可见范围<select v-model="draft.visibility">
-          <option value="SHARED">团队共享</option><option value="PRIVATE">仅自己可见</option>
+          <option v-for="(label,key) in visibilityLabels" :key="key" :value="key">{{label}}</option>
         </select></label>
         <label>模板简介<textarea v-model.trim="draft.description" rows="3" maxlength="400"></textarea></label>
       </template>
@@ -262,7 +303,7 @@ function changePreview(event){
       <div class="cluster filters">
         <input class="search-box" v-model="query" type="search" aria-label="搜索模板" placeholder="搜索模板名称、简介或创建人">
         <div class="cluster" role="group" aria-label="模板分类">
-          <button v-for="(_,label) in filters" :key="label" :aria-pressed="category===label" :disabled="!!busy" @click="filterMarket(label)">{{label}}</button>
+          <button v-for="label in Object.keys(filters).filter(k=>publisher||k!=='已归档')" :key="label" :aria-pressed="category===label" :disabled="!!busy" @click="filterMarket(label)">{{label}}</button>
         </div>
       </div>
       <div v-if="cards.length" class="market-grid" :inert="!!busy">
@@ -270,7 +311,7 @@ function changePreview(event){
           <div class="cluster">
             <span class="tile"><FlowIcon name="sources"/></span>
             <h3>{{t.name}}</h3><span class="pill">v{{t.revision}}</span>
-            <span class="pill scope">{{t.visibility==='PRIVATE'?'仅自己':'团队共享'}}</span>
+            <span class="pill scope">{{visibilityLabels[t.visibility]}}</span>
           </div>
           <p class="description"><span v-if="t.archived" class="pill">已归档</span> {{t.description||t.changeNote||'上传本期数据，按已保存的规则生成工作簿。'}}</p>
           <div class="cluster sources"><span v-for="source in t.sources" :key="source.name">{{source.name}}</span></div>
@@ -280,11 +321,11 @@ function changePreview(event){
             <div class="cluster">
               <template v-if="t.archived">
                 <button class="link" @click="select(t)">查看详情</button>
-                <button v-if="publisher" class="link danger" :disabled="!!busy" @click="remove(t)">删除</button>
-                <button v-if="publisher" class="primary" :disabled="!!busy" @click="archive(t)">恢复启用</button>
+                <button v-if="publisher&&t.canManage" class="link danger" :disabled="!!busy" @click="remove(t)">删除</button>
+                <button v-if="publisher&&t.canManage" class="primary" :disabled="!!busy" @click="archive(t)">恢复启用</button>
               </template>
               <template v-else>
-                <button class="link" v-if="publisher" @click="handoff.toStudio({code,id:t.id})">编辑</button>
+                <button class="link" v-if="publisher&&t.canEdit" @click="handoff.toStudio({code,id:t.id})">编辑</button>
                 <button class="primary" @click="select(t)">开始使用</button>
               </template>
             </div>
@@ -316,9 +357,12 @@ function changePreview(event){
         </div>
         <div class="cluster">
           <button v-if="selected.hasLayout" :disabled="!!busy" @click="run('layout',()=>api.runFlowLayout(selected.id,code))"><FlowIcon name="download"/>下载参考版式</button>
-          <button v-if="publisher&&!selected.archived" :disabled="!!busy" @click="handoff.toStudio({code,id:selected.id})"><FlowIcon name="edit"/>在设计台编辑</button>
+          <button v-if="publisher&&selected.canEdit&&!selected.archived" :disabled="!!busy" @click="handoff.toStudio({code,id:selected.id})"><FlowIcon name="edit"/>在设计台编辑</button>
           <template v-if="publisher">
             <button :disabled="!!busy" @click="edit(selected,'clone')">克隆</button>
+          </template>
+          <template v-if="publisher&&selected.canManage">
+            <button :disabled="!!busy" @click="openPermissions">权限设置</button>
             <button :disabled="!!busy" @click="archive(selected)">{{selected.archived?'恢复':'归档'}}</button>
             <button class="danger" :disabled="!!busy" @click="remove(selected)">删除</button>
           </template>
@@ -345,7 +389,7 @@ function changePreview(event){
           <small>{{author(t)}}</small><span>{{t.changeNote||'未填写'}}</span>
           <button v-if="versions[i+1]" class="link" :disabled="!!busy" @click="compare(t,versions[i+1])">对比上一版</button>
           <button v-else-if="i" class="link" :disabled="!!busy" @click="compare(versions[0],t)">与最新版对比</button>
-          <button v-if="i&&publisher&&!t.archived" class="link" :disabled="!!busy" @click="edit(t,'rollback')">回滚此版</button>
+          <button v-if="i&&publisher&&t.canEdit&&!t.archived" class="link" :disabled="!!busy" @click="edit(t,'rollback')">回滚此版</button>
         </div>
       </details>
     </section>
@@ -386,7 +430,7 @@ function changePreview(event){
         </div>
       </div>
     </section>
-    <p ref="alert" v-if="error&&!editModal?.open" class="line problem" role="alert">
+    <p ref="alert" v-if="error&&!editModal?.open&&!grantModal?.open" class="line problem" role="alert">
       {{error}}
       <button class="link" v-if="trialFailed&&ready" :disabled="!!busy" @click="diagnose()"><FlowIcon name="sparkle"/>用 AI 诊断原因</button>
     </p>
@@ -556,6 +600,7 @@ function changePreview(event){
 .lifecycle::backdrop{background:#10201952}
 .lifecycle form,.lifecycle label{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .lifecycle label{gap:5px}
+.lifecycle label.member{display:flex;align-items:center;overflow-wrap:anywhere}
 .lifecycle textarea{resize:vertical;border:1px solid var(--border-input);padding:10px;border-radius:6px;font:inherit}
 .lifecycle footer{justify-content:flex-end}
 .runner button.diagnose{color:var(--green);background:#f3faf6;border-color:var(--accent-border);font-weight:550}

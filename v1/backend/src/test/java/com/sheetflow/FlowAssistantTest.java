@@ -285,4 +285,32 @@ class FlowAssistantTest {
         assertEquals("1122010020,2204010020",reply.at("/steps/0/arg").asText());
         assertEquals("B3",reply.at("/bindings/0/cell").asText());
     }
+
+    @Test void forwardsSanitizedCodeEnumsToPromptAndRepairWithoutLeakingPii() throws IOException {
+        var mapper=new ObjectMapper();
+        var client=new RecordingClient(mapper);
+        var agent=new FlowAssistant(mapper,client,"test");
+        var request=mapper.readTree("""
+            {"messages":[{"role":"user","content":"按模板生成"}],"state":{"plan":{"steps":[]},
+             "fieldEnums":{"FBL5N":{"总账科目":["1122010020","私密客户有限公司"],"凭证类型":["RV","SA","user@example.com"]},
+                           "私密有限公司":{"总账科目":["1122010020"]}}}}
+            """);
+        agent.run(request);
+        String msg=client.sent.get(1).get("content");
+        assertTrue(msg.contains("\"1122010020\""));
+        assertTrue(msg.contains("\"SA\""));
+        assertFalse(msg.contains("私密客户有限公司"));
+        assertFalse(msg.contains("user@example.com"));
+        assertFalse(msg.contains("私密有限公司"));
+        var repairReq=mapper.readTree("""
+            {"messages":[{"role":"user","content":"修复"}],"state":{"plan":{"steps":[]},
+             "fieldEnums":{"FBL5N":{"总账科目":["1122010020"]}},
+             "repair":{"attempt":1,"error":"步骤「筛科目」将上游 1446 行全部筛为 0 行，请核对",
+             "availableColumns":{"FBL5N":["总账科目","总帐金额"]},
+             "failedProposal":{"steps":[{"name":"筛科目","op":"filter","input":"FBL5N","field":"总账科目","fn":"in"}]}}}}
+            """);
+        String repairPrompt=RepairPrompt.build(repairReq.get("state"));
+        assertTrue(repairPrompt.contains("全部筛为 0 行"));
+        assertTrue(repairPrompt.contains("1122010020"));
+    }
 }

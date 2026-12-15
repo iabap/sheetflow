@@ -37,15 +37,26 @@ class FlowController {
     private final SerialService serials;
     private final FlowRunService runs;
     private final FlowJobService jobs;
-    private static final String VISIBLE=" AND (f.visibility='SHARED' OR f.created_by=? OR ?=TRUE)";
+    private final AuditService audit;
+    private static final Set<String> SCOPES=Set.of("SHARED","RESTRICTED","PRIVATE");
+    private static final String VISIBLE="""
+             AND (f.visibility='SHARED' OR COALESCE(NULLIF(f.owner_by,''),f.created_by)=? OR ?=TRUE
+               OR (f.visibility='RESTRICTED' AND EXISTS (SELECT 1 FROM flow_template_grant g
+                   WHERE g.subject_id=f.subject_id AND g.template_name=f.name AND g.username=? AND g.permission IN ('USE','EDIT'))))
+            """;
     private static final String TEMPLATES="""
             SELECT f.id,f.name,f.revision,f.layout_xlsx IS NOT NULL AS has_layout,f.created_by,f.created_at,f.definition,
-                   f.archived,f.visibility,f.description,f.change_note,COALESCE(u.display_name,f.created_by) AS creator
+                   f.archived,f.visibility,f.description,f.change_note,COALESCE(u.display_name,f.created_by) AS creator,
+                   COALESCE(NULLIF(f.owner_by,''),f.created_by) AS owner_id,
+                   COALESCE(o.display_name,NULLIF(f.owner_by,''),f.created_by) AS owner_name,g.permission
               FROM flow_template f JOIN subject s ON f.subject_id=s.id LEFT JOIN app_user u ON u.username=f.created_by
+              LEFT JOIN app_user o ON o.username=COALESCE(NULLIF(f.owner_by,''),f.created_by)
+              LEFT JOIN flow_template_grant g ON g.subject_id=f.subject_id AND g.template_name=f.name AND g.username=?
              WHERE s.code=?
             """+VISIBLE;
     private static final MediaType XLSX=MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-    FlowController(SecurityConfig.SubjectAccess access, JdbcTemplate db, ObjectMapper mapper, FlowAssistant assistant,SerialService serials,FlowRunService runs,FlowJobService jobs) {
+    FlowController(SecurityConfig.SubjectAccess access, JdbcTemplate db, ObjectMapper mapper, FlowAssistant assistant,SerialService serials,FlowRunService runs,FlowJobService jobs,AuditService audit) {
+        this.audit=audit;
         this.jobs=jobs;
         this.serials=serials;this.runs=runs;
         this.access=access;
@@ -57,33 +68,47 @@ class FlowController {
     private static void check(boolean ok,String message) {
         if(!ok)throw new IllegalArgumentException(message);
     }
+    private record Rights(String username,boolean admin,boolean publisher){
+        boolean manage(java.sql.ResultSet r)throws java.sql.SQLException{
+            return publisher&&(admin||username.equals(r.getString("owner_id")));
+        }
+        boolean edit(java.sql.ResultSet r)throws java.sql.SQLException{
+            return manage(r)||(publisher&&"EDIT".equals(r.getString("permission")));
+        }
+    }
     @GetMapping
     Object list(Authentication actor,@RequestParam String code,@RequestParam(defaultValue="false") boolean includeArchived) {
         access.requirePublisher(actor,code);
-        return db.query(TEMPLATES+(includeArchived?"":" AND f.archived=FALSE")+" ORDER BY f.id DESC",(r,i)->Map.ofEntries(
+        var rights=new Rights(access.username(actor),access.isAdmin(actor),true);
+        return db.query(TEMPLATES+(includeArchived&&rights.publisher?"":" AND f.archived=FALSE")+" ORDER BY f.id DESC",(r,i)->Map.ofEntries(
+                Map.entry("ownerBy",r.getString("owner_id")),Map.entry("ownerName",r.getString("owner_name")),
+                Map.entry("canEdit",rights.edit(r)),Map.entry("canManage",rights.manage(r)),
                 Map.entry("archived",r.getBoolean("archived")),Map.entry("name",r.getString("name")),Map.entry("revision",r.getInt("revision")),Map.entry("definition",r.getString("definition")),
                 Map.entry("id",r.getLong("id")),Map.entry("hasLayout",r.getBoolean("has_layout")),Map.entry("createdBy",r.getString("created_by")),
                 Map.entry("createdByName",r.getString("creator")),Map.entry("createdAt",r.getTimestamp("created_at").toInstant()),
                 Map.entry("visibility",r.getString("visibility")),Map.entry("description",r.getString("description")),
                 Map.entry("changeNote",r.getString("change_note"))),
-                code,access.username(actor),access.isAdmin(actor));
+                rights.username,code,rights.username,rights.admin,rights.username);
     }
     private void requireMember(Authentication actor,String code) {
         if(!access.canSeeProfile(actor,code))throw new AccessDeniedException("无该主体模板使用权限");
     }
     record RunnableFlow(long id,String name,int revision,boolean hasLayout,String createdBy,java.time.Instant createdAt,
                         String instructions,List<Source> sources,int stepCount,int outputCount,int bindingCount,
-                        boolean split,String splitField,String createdByName,String visibility,String description,String changeNote,String serialRule,boolean archived) {}
+                        boolean split,String splitField,String createdByName,String visibility,String description,String changeNote,String serialRule,boolean archived,
+                        String ownerBy,String ownerName,boolean canEdit,boolean canManage) {}
     @GetMapping("/runnable")
     List<RunnableFlow> runnable(Authentication actor,@RequestParam String code,@RequestParam(defaultValue="false") boolean includeArchived) {
         requireMember(actor,code);
-        return db.query(TEMPLATES+(includeArchived?"":" AND f.archived=FALSE")+" ORDER BY f.name ASC,f.revision DESC",(r,i)->{
+        var rights=new Rights(access.username(actor),access.isAdmin(actor),access.canPublish(actor,code));
+        return db.query(TEMPLATES+(includeArchived&&rights.publisher?"":" AND f.archived=FALSE")+" ORDER BY f.name ASC,f.revision DESC",(r,i)->{
             var plan=readPlan(r.getString("definition"));
             return new RunnableFlow(r.getLong("id"),r.getString("name"),r.getInt("revision"),r.getBoolean("has_layout"),
                     r.getString("created_by"),r.getTimestamp("created_at").toInstant(),Objects.toString(plan.instructions(),""),
                     plan.sources(),plan.steps().size(),plan.outputs().size(),plan.bindings()==null?0:plan.bindings().size(),
-                    plan.split()!=null,plan.split()==null?"":plan.split().field(),r.getString("creator"),r.getString("visibility"),r.getString("description"),r.getString("change_note"),plan.activeRule(),r.getBoolean("archived"));
-        },code,access.username(actor),access.isAdmin(actor));
+                    plan.split()!=null,plan.split()==null?"":plan.split().field(),r.getString("creator"),r.getString("visibility"),r.getString("description"),r.getString("change_note"),plan.activeRule(),r.getBoolean("archived"),
+                    r.getString("owner_id"),r.getString("owner_name"),rights.edit(r),rights.manage(r));
+        },rights.username,code,rights.username,rights.admin,rights.username);
     }
     private record SavedFlow(Plan plan,byte[] layout,String safeName,FlowRunService.Template info) {
         String filename(){return safeName+"_v"+info.revision();}
@@ -104,7 +129,7 @@ class FlowController {
             String name=r.getString("name").replaceAll("[\\p{Cc}\\p{Cf}<>:\"/\\\\|?*]","_");
             return new SavedFlow(readPlan(r.getString("definition")),r.getBytes("layout_xlsx"),name,
                     new FlowRunService.Template(id,r.getString("name"),r.getInt("revision"),"RUNNER"));
-        },code,id,access.username(actor),access.isAdmin(actor));
+        },code,id,access.username(actor),access.isAdmin(actor),access.username(actor));
         check(found.size()==1,"未找到已保存的模板版本");
         return found.get(0);
     }
@@ -185,8 +210,9 @@ class FlowController {
         return reference(actor,code,id);
     }
     private ResponseEntity<byte[]> reference(Authentication actor,String code,long id) {
-        var layouts=db.query("SELECT f.layout_xlsx FROM flow_template f JOIN subject s ON f.subject_id=s.id WHERE s.code=? AND f.id=? AND f.layout_xlsx IS NOT NULL"+VISIBLE,
-                (r,i)->r.getBytes(1),code,id,access.username(actor),access.isAdmin(actor));
+        String active=access.canPublish(actor,code)?"":" AND f.archived=FALSE";
+        var layouts=db.query("SELECT f.layout_xlsx FROM flow_template f JOIN subject s ON f.subject_id=s.id WHERE s.code=? AND f.id=? AND f.layout_xlsx IS NOT NULL"+active+VISIBLE,
+                (r,i)->r.getBytes(1),code,id,access.username(actor),access.isAdmin(actor),access.username(actor));
         check(layouts.size()==1,"未找到已保存的 Excel 模板");
         return xlsx(layouts.get(0),"已保存版式.xlsx");
     }
@@ -295,7 +321,7 @@ class FlowController {
         var info=new FlowRunService.Template(null,name,0,"STUDIO");
         if(templateId!=null){
             var row=db.query(TEMPLATES+" AND f.archived=FALSE AND f.id=?",(r,i)->new FlowRunService.Template(templateId,r.getString("name"),
-                    r.getInt("revision"),"STUDIO"),code,access.username(actor),access.isAdmin(actor),templateId);
+                    r.getInt("revision"),"STUDIO"),access.username(actor),code,access.username(actor),access.isAdmin(actor),access.username(actor),templateId);
             check(!row.isEmpty(),"模板不存在");
             info=row.get(0);
         }
@@ -368,16 +394,17 @@ class FlowController {
                         .filename(filename,StandardCharsets.UTF_8).build().toString()).body(bytes);
     }
     record Revision(long id,long subject,String name,int revision,String definition,byte[] layout,
-                    String visibility,String description,String note,boolean archived){}
+                    String visibility,String description,String note,boolean archived,String owner){}
     record CloneRequest(String name,String visibility,String description){}
     record RollbackRequest(String changeNote){}
 
     private Revision visibleRevision(Authentication actor,String code,long id){
+        String active=access.canPublish(actor,code)?"":" AND f.archived=FALSE";
         var rows=db.query("""
-                SELECT f.* FROM flow_template f JOIN subject s ON f.subject_id=s.id WHERE s.code=? AND f.id=?
-                """+VISIBLE,(r,i)->new Revision(id,r.getLong("subject_id"),r.getString("name"),r.getInt("revision"),
+                SELECT f.*,COALESCE(NULLIF(f.owner_by,''),f.created_by) AS owner_id FROM flow_template f JOIN subject s ON f.subject_id=s.id WHERE s.code=? AND f.id=?
+                """+active+VISIBLE,(r,i)->new Revision(id,r.getLong("subject_id"),r.getString("name"),r.getInt("revision"),
                 r.getString("definition"),r.getBytes("layout_xlsx"),r.getString("visibility"),r.getString("description"),
-                r.getString("change_note"),r.getBoolean("archived")),code,id,access.username(actor),access.isAdmin(actor));
+                r.getString("change_note"),r.getBoolean("archived"),r.getString("owner_id")),code,id,access.username(actor),access.isAdmin(actor),access.username(actor));
         if(rows.isEmpty())throw new AccessDeniedException("无权访问该模板版本");
         return rows.get(0);
     }
@@ -387,21 +414,80 @@ class FlowController {
         check(!ids.isEmpty(),"未找到该主体");
         return ids.get(0);
     }
+    private boolean manages(Authentication actor,Revision row){
+        return access.isAdmin(actor)||access.username(actor).equals(row.owner);
+    }
     private Revision lockFamily(Authentication actor,String code,long id){
         lockSubject(actor,code);
-        var target=visibleRevision(actor,code,id);
-        // A visible historical revision must not grant control over another author's private revisions.
-        var owners=db.queryForList("SELECT created_by FROM flow_template WHERE subject_id=? AND name=? AND visibility='PRIVATE'",
-                String.class,target.subject,target.name);
-        if(!access.isAdmin(actor)&&owners.stream().anyMatch(owner->!owner.equals(access.username(actor))))
-            throw new AccessDeniedException("无权修改该模板的私有版本");
-        return target;
+        var row=visibleRevision(actor,code,id);
+        if(!manages(actor,row))throw new AccessDeniedException("仅所有者和管理员可管理模板");
+        return row;
+    }
+    private Revision editable(Authentication actor,String code,long id){
+        var row=visibleRevision(actor,code,id);
+        if(!manages(actor,row)&&db.queryForObject("""
+                SELECT COUNT(*) FROM flow_template_grant WHERE subject_id=? AND template_name=? AND username=? AND permission='EDIT'
+                """,Integer.class,row.subject,row.name,access.username(actor))==0)
+            throw new AccessDeniedException("无权编辑该模板");
+        return row;
+    }
+    record Candidate(String username,String displayName,String role){}
+    record Grant(String username,String permission){}
+    record GrantEdit(String visibility,List<Grant> grants){}
+    private List<Candidate> candidates(Revision row){
+        return db.query("""
+                SELECT u.username,u.display_name,u.role FROM app_user u WHERE u.enabled=TRUE AND u.username<>?
+                AND (u.role='ADMIN' OR u.all_subjects=TRUE OR EXISTS (
+                    SELECT 1 FROM app_user_subject a WHERE a.user_id=u.id AND a.subject_id=?))
+                ORDER BY u.username
+                """,(r,i)->new Candidate(r.getString(1),r.getString(2),r.getString(3)),row.owner,row.subject);
+    }
+    @Transactional(isolation=Isolation.READ_COMMITTED)
+    @GetMapping("/{id}/grants")
+    public Object grants(Authentication actor,@RequestParam String code,@PathVariable long id){
+        var row=lockFamily(actor,code,id);
+        var grants=db.query("""
+                SELECT g.username,u.display_name,u.role,g.permission FROM flow_template_grant g
+                JOIN app_user u ON g.username=u.username WHERE g.subject_id=? AND g.template_name=? ORDER BY g.username
+                """,(r,i)->Map.of("username",r.getString(1),"displayName",r.getString(2),"role",r.getString(3),
+                        "permission",r.getString(4)),row.subject,row.name);
+        String ownerName=db.queryForList("SELECT display_name FROM app_user WHERE username=?",String.class,row.owner)
+                .stream().findFirst().orElse(row.owner);
+        return Map.of("templateName",row.name,"visibility",row.visibility,"ownerBy",row.owner,"ownerName",ownerName,
+                "grants",grants,"candidates",candidates(row));
+    }
+    private void clearGrants(Revision row){
+        db.update("DELETE FROM flow_template_grant WHERE subject_id=? AND template_name=?",row.subject,row.name);
+    }
+    @Transactional(isolation=Isolation.READ_COMMITTED)
+    @PutMapping("/{id}/grants")
+    public Object saveGrants(Authentication actor,@RequestParam String code,@PathVariable long id,@RequestBody GrantEdit body){
+        var row=lockFamily(actor,code,id);
+        check(body.visibility!=null&&SCOPES.contains(body.visibility)&&body.grants!=null,"请核对可见范围和授权列表");
+        var eligible=new HashMap<String,String>();
+        for(var user:candidates(row))eligible.put(user.username,user.role);
+        clearGrants(row);
+        for(var grant:body.grants){
+            check(grant!=null&&("USE".equals(grant.permission)||"EDIT".equals(grant.permission)),"授权类型无效");
+            String role=eligible.remove(grant.username);
+            check(role!=null,"授权用户不可用、无主体权限或重复");
+            check(!"OPERATOR".equals(role)||!"EDIT".equals(grant.permission),"操作员仅可使用模板");
+            db.update("""
+                    INSERT INTO flow_template_grant(subject_id,template_name,username,permission,granted_by)
+                    VALUES(?,?,?,?,?)
+                    """,row.subject,row.name,grant.username,grant.permission,access.username(actor));
+        }
+        db.update("UPDATE flow_template SET visibility=? WHERE subject_id=? AND name=?",body.visibility,row.subject,row.name);
+        audit.record(actor,code,"TEMPLATE_GRANT_UPDATE",row.name,body.visibility+" members="+body.grants.size());
+        return Map.of("ok",true);
     }
     @Transactional(isolation=Isolation.READ_COMMITTED)
     @PostMapping("/{id}/archive")
     public Object archive(Authentication actor,@RequestParam String code,@PathVariable long id,
                           @RequestParam(defaultValue="true") boolean archived){
         var row=lockFamily(actor,code,id);
+        if(!archived)validateRule(readPlan(latestRevision(row).definition));
+        audit.record(actor,code,archived?"TEMPLATE_ARCHIVE":"TEMPLATE_RESTORE",row.name,"");
         String stamp=archived?"CURRENT_TIMESTAMP":"NULL";
         int count=db.update("UPDATE flow_template SET archived=?,archived_by=?,archived_at="+stamp+" WHERE subject_id=? AND name=?",
                 archived,archived?access.username(actor):null,row.subject,row.name);
@@ -421,16 +507,29 @@ class FlowController {
         check(db.queryForObject("""
                 SELECT COUNT(*) FROM flow_job WHERE subject_code=? AND template_name=? AND status IN ('QUEUED','RUNNING')
                 """,Long.class,code,row.name)==0,"该模板有进行中的导出任务，请稍后再试");
+        clearGrants(row);
+        audit.record(actor,code,"TEMPLATE_DELETE",row.name,"");
         return Map.of("deleted",db.update("DELETE FROM flow_template WHERE subject_id=? AND name=?",row.subject,row.name));
     }
     private int latest(long subject,String name){
         return db.queryForObject("SELECT COALESCE(MAX(revision),0) FROM flow_template WHERE subject_id=? AND name=?",Integer.class,subject,name);
     }
-    private Object copy(Authentication actor,Revision source,String name,int revision,String visibility,String description,String note){
+    private record Head(String visibility,String definition){}
+    private Head latestRevision(Revision row){
+        return db.queryForObject("SELECT visibility,definition FROM flow_template WHERE subject_id=? AND name=? ORDER BY revision DESC LIMIT 1",
+                (r,i)->new Head(r.getString(1),r.getString(2)),row.subject,row.name);
+    }
+    private void validateRule(Plan plan){
+        if(plan.activeRule()!=null)check(db.queryForObject("SELECT COUNT(*) FROM serial_rule WHERE code=?",Integer.class,plan.activeRule())==1,
+                "流水号规则不存在，请重新选择");
+    }
+    private Object copy(Authentication actor,String code,Revision source,String name,int revision,String visibility,String description,String note){
+        validateRule(readPlan(source.definition));
+        audit.record(actor,code,revision==1?"TEMPLATE_CLONE":"TEMPLATE_ROLLBACK",name,"source="+source.id+" v"+revision);
         db.update("""
-                INSERT INTO flow_template(subject_id,name,revision,definition,layout_xlsx,visibility,description,created_by,change_note,archived)
-                VALUES(?,?,?,?,?,?,?,?,?,FALSE)
-                """,source.subject,name,revision,source.definition,source.layout,visibility,description,access.username(actor),note);
+                INSERT INTO flow_template(subject_id,name,revision,definition,layout_xlsx,visibility,description,created_by,change_note,archived,owner_by)
+                VALUES(?,?,?,?,?,?,?,?,?,FALSE,?)
+                """,source.subject,name,revision,source.definition,source.layout,visibility,description,access.username(actor),note,revision==1?access.username(actor):source.owner);
         long id=db.queryForObject("SELECT id FROM flow_template WHERE subject_id=? AND name=? AND revision=?",Long.class,
                 source.subject,name,revision);
         return Map.of("id",id,"name",name,"revision",revision);
@@ -444,9 +543,9 @@ class FlowController {
         String visibility=Objects.toString(body.visibility,source.visibility);
         String description=Objects.toString(body.description,source.description).strip();
         check(!name.isBlank()&&name.length()<=80,"请填写模板名称，最多 80 字");
-        check(Set.of("PRIVATE","SHARED").contains(visibility)&&description.length()<=400,"请核对可见范围和说明（最多 400 字）");
+        check(SCOPES.contains(visibility)&&description.length()<=400,"请核对可见范围和说明（最多 400 字）");
         check(latest(source.subject,name)==0,"该名称已被使用，请更换模板名称");
-        return copy(actor,source,name,1,visibility,description,"克隆自「"+source.name+"」v"+source.revision);
+        return copy(actor,code,source,name,1,visibility,description,"克隆自「"+source.name+"」v"+source.revision);
     }
     @GetMapping("/{id}/diff")
     TemplateDiff diff(Authentication actor,@RequestParam String code,@PathVariable long id,@RequestParam long compareTo){
@@ -460,11 +559,12 @@ class FlowController {
     @PostMapping("/{id}/rollback")
     public Object rollback(Authentication actor,@RequestParam String code,@PathVariable long id,
                            @RequestBody(required=false) RollbackRequest body){
-        var source=lockFamily(actor,code,id);
+        lockSubject(actor,code);
+        var source=editable(actor,code,id);
         check(!source.archived,"该模板已归档，请先恢复后再回滚");
         String note=body==null?"":Objects.toString(body.changeNote,"").strip();
         check(note.length()<=500,"变更说明最多 500 字");
-        return copy(actor,source,source.name,latest(source.subject,source.name)+1,source.visibility,source.description,
+        return copy(actor,code,source,source.name,latest(source.subject,source.name)+1,latestRevision(source).visibility,source.description,
                 note.isBlank()?"回滚至 v"+source.revision:note);
     }
     @Transactional(isolation=Isolation.READ_COMMITTED)
@@ -477,7 +577,7 @@ class FlowController {
         access.requirePublisher(actor,code);
         description=description.strip();
         changeNote=changeNote.strip();
-        check(Set.of("SHARED","PRIVATE").contains(visibility)&&description.length()<=400,"请核对可见范围和说明（最多 400 字）");
+        check(SCOPES.contains(visibility)&&description.length()<=400,"请核对可见范围和说明（最多 400 字）");
         check(changeNote.length()<=500,"变更说明最多 500 字");
         check(base==0 || !changeNote.isBlank(),"方案升版时请填写本次变更说明");
         if(changeNote.isBlank())changeNote="初始版本";
@@ -495,17 +595,22 @@ class FlowController {
         long id=lockSubject(actor,code);
         int latest=latest(id,name);
         check(base==latest,"该名称已有更新版本，请重新打开或换名另存");
+        validateRule(config);
+        String owner=access.username(actor);
         if(base>0){
-            var previous=db.query("SELECT description,archived FROM flow_template f WHERE subject_id=? AND name=? AND revision=?"+VISIBLE,
-                    (r,i)->{
-                        check(!r.getBoolean(2),"该模板已归档，请先恢复后再升版");
-                        return r.getString(1);
-                    },id,name,base,access.username(actor),access.isAdmin(actor));
-            if(previous.isEmpty())throw new AccessDeniedException("无权编辑该模板");
-            if(description.isBlank())description=previous.get(0);
+            long previousId=db.queryForObject("SELECT id FROM flow_template WHERE subject_id=? AND name=? AND revision=?",Long.class,id,name,base);
+            var previous=editable(actor,code,previousId);
+            check(!previous.archived,"该模板已归档，请先恢复后再升版");
+            owner=previous.owner;
+            if(!visibility.equals(previous.visibility)){
+                if(!manages(actor,previous))throw new AccessDeniedException("协作者不能修改可见范围");
+                db.update("UPDATE flow_template SET visibility=? WHERE subject_id=? AND name=?",visibility,id,name);
+            }
+            if(description.isBlank())description=previous.description;
         }
-        db.update("INSERT INTO flow_template(subject_id,name,revision,definition,created_by,layout_xlsx,visibility,description,change_note) VALUES(?,?,?,?,?,?,?,?,?)",
-                id,name,base+1,plan,access.username(actor),template==null?null:template.clean(),visibility,description,changeNote);
+        audit.record(actor,code,"TEMPLATE_SAVE",name,"v"+(base+1)+" "+visibility);
+        db.update("INSERT INTO flow_template(subject_id,name,revision,definition,created_by,layout_xlsx,visibility,description,change_note,owner_by) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                id,name,base+1,plan,access.username(actor),template==null?null:template.clean(),visibility,description,changeNote,owner);
         return Map.of("revision",base+1);
     }
     @PostMapping(path="/agent",produces=MediaType.TEXT_EVENT_STREAM_VALUE)

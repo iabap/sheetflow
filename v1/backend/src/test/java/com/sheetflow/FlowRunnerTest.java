@@ -15,7 +15,7 @@ import org.springframework.security.oauth2.client.registration.ClientRegistratio
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(controllers=FlowController.class,properties="sheetflow.group-claim=groups")
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class,AuditService.class})
 class FlowRunnerTest {
     @Autowired MockMvc mvc;
     @MockBean JdbcTemplate db;

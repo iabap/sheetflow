@@ -1,10 +1,11 @@
 <script setup>
-import {computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
+import {inject,computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
 import {useAgent} from '@copilotkit/vue/v2'
 import FlowIcon from './FlowIcon.vue'
 import WorkbookPreview from './WorkbookPreview.vue'
 import {api} from './api.js'
 import {nextRepair,healSummary,chatMessages,readChat,saveChat,sections,description,reviewChanges,clone,modes,layoutHints,layoutPrompt,projectedFields,suggestionProblem,matchDetailHeaders,resolveBindingSources,normalizeProposal,formatClarificationReply} from './flow.js'
+const isAdmin=inject('isAdmin',false)
 const props=defineProps({context:Object,book:Object,requestId:Number,plan:Object,fields:Object,locked:Boolean})
 const emit=defineEmits(['apply','close','unauthorized'])
 const models=ref([]),modelId=ref(null)
@@ -69,6 +70,16 @@ function toggleOption(q,option){
   const answer=answers.value[q.id]
   if(answer.selected.includes(option))answer.selected=answer.selected.filter(v=>v!==option)
   else answer.selected=q.multi?[...answer.selected,option]:[option]
+}
+const hasUnpickedRecommended=computed(()=>(clarification.value?.questions||[]).some(q=>{
+  const a=answers.value[q.id]
+  return q.options?.length>1&&a&&!a.selected.length&&!a.custom.trim()
+}))
+function pickRecommended(){
+  for(const q of clarification.value?.questions||[]){
+    const a=answers.value[q.id]
+    if(q.options?.length&&a&&!a.selected.length&&!a.custom.trim())a.selected=[q.options[0]]
+  }
 }
 function submitAnswers(forcePropose=false){
   const overrideContent=[reply.value,forcePropose?'请按当前已确认口径直接生成完整方案。':''].filter(Boolean).join('\n')
@@ -145,7 +156,7 @@ async function ask(automatic=false,{forcePropose=false,overrideContent=''}={}){
     while(!closed&&!outdated.value){
       // Replay the same user turn for repairs. Only the final assistant reply enters chat history.
       a.setMessages(clone(conversation))
-      a.setState({plan,fields,modelId:modelId.value,layout:layoutHints(props.book),
+      a.setState({plan,fields,fieldEnums:props.context.fieldEnums,modelId:modelId.value,layout:layoutHints(props.book),
         confirmed:[...understood.value],forcePropose:forcePropose||!!repair,repair})
       await a.runAgent({}, {onStateChanged:({state})=>{
         if(state?.progress?.phase)phase.value=state.progress.phase
@@ -222,7 +233,7 @@ watch(()=>props.requestId,id=>{
   <div class="row model">
     <select v-if="models.length>1" aria-label="当前模型" v-model="modelId" :disabled="busy"><option v-for="m in models" :key="m.id" :value="m.id">{{m.name}}</option></select>
     <span class="local" v-else>{{models[0]?.name||'本机 Ollama'}}</span>
-    <a href="#settings">模型设置</a>
+    <a v-if="isAdmin" href="#settings">模型设置</a>
   </div>
   <small>发送配置、表头、模板短标签与对话，不发送源表数据行</small>
   <details><summary>长期规则 · 随模板保存</summary><label>每次都要遵守的处理要求
@@ -242,12 +253,15 @@ watch(()=>props.requestId,id=>{
       </ul>
     </details>
     <div v-if="clarification?.questions.length" class="clarify-card">
-      <b class="clarify-title">请确认关键口径 · {{clarification.questions.length}} 项</b>
+      <div class="clarify-head">
+        <b class="clarify-title">请确认关键口径 · {{clarification.questions.length}} 项</b>
+        <button v-if="hasUnpickedRecommended" type="button" class="link rec-all" :disabled="busy||checking" @click="pickRecommended">采纳全部推荐</button>
+      </div>
       <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" role="group" :aria-label="q.question">
         <b>{{idx+1}}. {{q.question}}</b> <small v-if="q.multi">（可多选）</small>
         <div class="options" v-if="q.options?.length">
-          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :class="{recommended:i===0&&q.options.length>1}" :disabled="busy||checking"
-            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span>{{option}}</span><em v-if="i===0&&q.options.length>1&&!/推荐|建议/.test(option)" class="rec-tag" aria-hidden="true">推荐</em></button>
+          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :disabled="busy||checking"
+            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span v-if="answers[q.id].selected.includes(option)" class="opt-check" aria-hidden="true">✓</span><span>{{option}}</span><em v-if="i===0&&q.options.length>1&&!/推荐|建议/.test(option)" class="rec-tag" aria-hidden="true">推荐</em></button>
         </div>
         <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)">
       </div>
@@ -361,13 +375,15 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .confirmed li+li{margin-top:4px}
 .confirmed li button.link{margin-left:auto;padding:0;width:24px;height:24px;flex:none;font-size:16px}
 .clarify-card{background:white;border:1px solid #d5e5dc;border-radius:10px;padding:13px;box-shadow:0 4px 12px rgba(15,107,72,.06)}
+.clarify-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .clarify-title{display:inline-block;padding:3px 8px;background:var(--soft);color:var(--green);font-size:12px;border-radius:99px}
+.rec-all{font-size:12px;font-weight:600;color:var(--green)}
 .clarify-question{margin:12px 0;font-size:13px;line-height:1.6}
 .clarify-question small{color:var(--secondary)}
 .options{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
 .options button.opt-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
-.options .opt-chip.recommended{border-color:#9dd0b8;background:#f4fbf7}
-.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:#dff2e8;color:var(--green);font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
+.options .opt-chip .opt-check{font-weight:700;color:var(--green)}
+.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:#e4f5ec;color:var(--green);font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
 .options .opt-chip[aria-pressed=true]{background:var(--soft);border-color:var(--green);color:var(--green);font-weight:600}
 .options .opt-chip[aria-pressed=true] .rec-tag{background:var(--green);color:white}
 .clarify-question input{display:block;margin-top:7px;width:100%;min-width:0;height:32px;border:1px solid var(--border-input);padding:0 9px;border-radius:6px;font-size:12px}

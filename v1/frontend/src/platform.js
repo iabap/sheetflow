@@ -6,7 +6,7 @@ export function timestamp(value){
   return date.getFullYear()+'-'+two(date.getMonth()+1)+'-'+two(date.getDate())+' '+two(date.getHours())+':'+two(date.getMinutes())
 }
 export function author(template){
-  return [template.createdByName,timestamp(template.createdAt),template.visibility==='PRIVATE'?'仅自己':'团队共享'].join(' · ')
+  return [template.createdByName,timestamp(template.createdAt),visibilityLabels[template.visibility]||'团队共享'].join(' · ')
 }
 export function preview(rule,date=new Date()){
   const n=Math.max(rule.rangeStart,Number(rule.currentValue||0)+1)
@@ -35,4 +35,23 @@ export function diffGroups(diff){
   groups.push({title:'文件拆分',items:status==='UNCHANGED'?[]:[{key:'拆分规则',status,beforeSummary:before,afterSummary:after}]})
   groups.push({title:'版式文件',items:diff.layoutChanged?[{key:'Excel 版式已变更',status:'MODIFIED'}]:[]})
   return groups
+}
+
+export const visibilityLabels={SHARED:'团队共享',RESTRICTED:'指定成员',PRIVATE:'仅自己'}
+export const auditActions={
+  USER_CREATE:'创建用户',USER_UPDATE:'修改用户',USER_PASSWORD_RESET:'重置密码',USER_PASSWORD_CHANGE:'修改密码',
+  SUBJECT_CREATE:'新增主体',TEMPLATE_SAVE:'保存模板',TEMPLATE_CLONE:'克隆模板',TEMPLATE_ROLLBACK:'回滚模板',
+  TEMPLATE_ARCHIVE:'归档模板',TEMPLATE_RESTORE:'恢复模板',TEMPLATE_DELETE:'删除模板',TEMPLATE_GRANT_UPDATE:'修改模板权限',
+  MODEL_CREATE:'新增模型',MODEL_UPDATE:'修改模型',MODEL_DELETE:'删除模型',
+  SERIAL_CREATE:'新增流水号规则',SERIAL_UPDATE:'修改流水号规则',SERIAL_DELETE:'删除流水号规则',
+  RUN_CLEANUP:'清理归档',RUN_DOWNLOAD_OTHER:'下载他人归档',CREATE_SUBJECT:'创建主体（历史）',
+  PUBLISH_PROFILE:'发布方案',PREVIEW:'预览批次',GENERATE_TEST:'生成测试文件',DOWNLOAD_TEST:'下载测试文件'
+}
+export function grantMembers({candidates,grants}){
+  const permissions=new Map(grants.map(g=>[g.username,g.permission]))
+  return candidates.map(user=>({...user,selected:permissions.has(user.username),
+    permission:user.role!=='OPERATOR'&&permissions.get(user.username)==='EDIT'?'EDIT':'USE'}))
+}
+export function settingsTabs(admin){
+  return {...(admin?{models:'模型接入',serials:'流水号规则',subjects:'主体管理',users:'用户管理',storage:'存储与清理',audit:'审计日志'}:{}),account:'个人账号'}
 }

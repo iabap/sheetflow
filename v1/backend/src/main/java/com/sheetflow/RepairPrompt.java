@@ -73,7 +73,7 @@ final class RepairPrompt {
     }
     private static String description(String error,ObjectNode failed){
         // Errors can include file names, group keys and user-entered constants. Use only known descriptions.
-        for(String reason:List.of("找不到列","缺少必需列","找不到输入表","拆分字段冲突","拆分字段","拆分主表","主表未列出",
+        for(String reason:List.of("全部筛为 0 行","找不到列","缺少必需列","找不到输入表","拆分字段冲突","拆分字段","拆分主表","主表未列出",
                 "两侧关联字段数量不同","关联键重复","关联键为空","包含空值或非数字","除数为零","字段名重复","名称重复",
                 "工作表名称重复","请选择输出字段","请添加输出表","模板填充失败","合并区域","标注","公式","分组列","汇总指标","追加需要两张不同且列名一致的表"))
             if(error.contains(reason)){
@@ -101,10 +101,13 @@ final class RepairPrompt {
         }
         var columns=columns(state.path("fields"),stages);
         columns.setAll(columns(repair.get("availableColumns"),stages));
+        var enums=FlowAssistant.sanitizeEnums(state.path("fieldEnums"));
         String error=repair.get("error").textValue();
         String prompt="当前方案结构："+plan+"\n上一轮方案结构："+failed
                 +"\n你上一轮提出的方案在后台试算时失败。报错信息："+description(error.substring(0,Math.min(512,error.length())),failed)
-                +"。各阶段实际可用列名："+columns+"。请只修复导致报错的步骤、关联、拆分或标注，严格使用实际存在的列名与阶段名，返回完整可执行的 propose JSON。"
+                +"。各阶段实际可用列名："+columns
+                +(enums.isEmpty()?"":"。各数据源真实代码枚举（fieldEnums，仅可使用其中真实存在的值，勿凭空编造科目/编码）："+enums)
+                +"。请只修复导致报错的步骤、关联、拆分或标注，严格使用实际存在的列名与阶段名，返回完整可执行的 propose JSON。"
                 +"必须返回 mode=\"propose\"，不要继续追问。保留原有步骤和输出。";
         if(prompt.length()>26000)throw new IOException();
         return prompt;

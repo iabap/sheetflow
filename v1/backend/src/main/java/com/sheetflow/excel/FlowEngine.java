@@ -37,7 +37,18 @@ public final class FlowEngine {
     public record Upload(String name, byte[] bytes) {}
     public record Origin(String source, String file, String sheet, int row) {}
     public record Line(List<String> values, List<Origin> origins, int originCount) {}
-    public record Sample(String name, List<String> fields, int count, List<Line> rows, List<String> notes) {}
+    public record Sample(String name, List<String> fields, int count, List<Line> rows, List<String> notes,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+                         Map<String,List<String>> enums) {
+        public Sample(String name,List<String> fields,int count,List<Line> rows,List<String> notes){
+            this(name,fields,count,rows,notes,Map.of());
+        }
+    }
+    private static final java.util.regex.Pattern SKIP_ENUM_FIELD=java.util.regex.Pattern.compile(
+            "(客户|名称|姓名|联系人|电话|手机|地址|邮编|邮箱|备注|文本|摘要|金额|余额|收款|回款|开票|价格|单价|数量|日期|时间|合同|编号|单号|凭证号|付款参考|用户名|员工|账号|银行|税号|身份证|SAP|编码)",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern CODE_ENUM_VALUE=java.util.regex.Pattern.compile("[A-Za-z0-9_/-]{1,16}");
+    private static final java.util.regex.Pattern DATE_LIKE=java.util.regex.Pattern.compile("\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}");
     public interface TrialResult {
         List<Sample> stages();
         String error();
@@ -49,9 +60,34 @@ public final class FlowEngine {
         void check(String field) {
             require(field!=null && fields.contains(field),"找不到列「"+field+"」，请核对表头");
         }
-        Sample sample(String name) {
+        Map<String,List<String>> codeEnums() {
+            if(rows.size()<3)return Map.of();
+            var result=new LinkedHashMap<String,List<String>>();
+            for(String field:fields){
+                if(SKIP_ENUM_FIELD.matcher(field).find())continue;
+                var distinct=new TreeSet<String>();
+                int nonBlank=0;
+                boolean valid=true;
+                for(var row:rows){
+                    String v=display(row.values.get(field)).strip();
+                    if(v.isEmpty())continue;
+                    nonBlank++;
+                    if(!CODE_ENUM_VALUE.matcher(v).matches()||DATE_LIKE.matcher(v).matches()){valid=false;break;}
+                    distinct.add(v);
+                    if(distinct.size()>12){valid=false;break;}
+                }
+                if(valid&&nonBlank>=3&&!distinct.isEmpty()&&distinct.size()<=Math.max(2,nonBlank/3)){
+                    result.put(field,List.copyOf(distinct));
+                    if(result.size()==8)break;
+                }
+            }
+            return result;
+        }
+        Sample sample(String name) { return sample(name,false); }
+        Sample sample(String name,boolean includeEnums) {
             return new Sample(name, fields, rows.size(), rows.stream().limit(30).map(row ->
-                    new Line(fields.stream().map(k -> display(row.values.get(k))).toList(),row.origins,row.count)).toList(),notes);
+                    new Line(fields.stream().map(k -> display(row.values.get(k))).toList(),row.origins,row.count)).toList(),
+                    notes, includeEnums?codeEnums():Map.of());
         }
     }
     private final Map<String,Table> data = new LinkedHashMap<>();
@@ -633,7 +669,8 @@ public final class FlowEngine {
                 put(outputs,at,project(get(out.input),out.columns));
             }
         } catch (IOException | IllegalArgumentException ex) {error=at+" · "+ex.getMessage();}
-        return new Preview(data.entrySet().stream().map(e -> e.getValue().sample(e.getKey())).toList(),
+        var sourceNames=plan!=null&&plan.sources!=null?plan.sources.stream().filter(Objects::nonNull).map(Source::name).collect(Collectors.toSet()):Set.<String>of();
+        return new Preview(data.entrySet().stream().map(e -> e.getValue().sample(e.getKey(),sourceNames.contains(e.getKey()))).toList(),
                 outputs.entrySet().stream().map(e -> e.getValue().sample(e.getKey())).toList(),error,null);
     }
     private final boolean inspecting;

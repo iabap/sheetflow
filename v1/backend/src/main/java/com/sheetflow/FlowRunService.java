@@ -21,13 +21,16 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @RequestMapping("/api/flows/runs")
 class FlowRunService {
+    private final AuditService audit;
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final SecurityConfig.SubjectAccess access;
     private final Path root;
     private final int retentionDays;
     FlowRunService(JdbcTemplate db,ObjectMapper json,SecurityConfig.SubjectAccess access,@Value("${sheetflow.data-root}") String root,
-                   @Value("${sheetflow.retention-days:90}") int retentionDays){
+                   @Value("${sheetflow.retention-days:90}") int retentionDays,AuditService audit){
+        this.audit=audit;
+
         this.retentionDays=validDays(retentionDays);
         this.db=db;this.json=json;this.access=access;this.root=Path.of(root).resolve("flow-runs");
     }
@@ -73,7 +76,7 @@ class FlowRunService {
         catch(IOException e){throw new IllegalStateException("来源文件记录无效",e);}
     }
     record Page(List<Run> items,long total,int page,int size,int totalPages){}
-    private static LocalDate date(String value){
+    static LocalDate date(String value){
         if(value.isBlank())return null;
         try{
             if(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"))return LocalDate.parse(value);
@@ -139,14 +142,19 @@ class FlowRunService {
     @PostMapping("/cleanup")
     Cleanup cleanup(Authentication actor,@RequestBody(required=false) CleanupRequest request){
         access.requireAdmin(actor);
-        if(request==null||request.olderThanDays==null||request.olderThanDays.isNull())return clean(retentionDays);
+        if(request==null||request.olderThanDays==null||request.olderThanDays.isNull())return auditedCleanup(actor,retentionDays);
         var days=request.olderThanDays;
         if(!days.isIntegralNumber()||!days.canConvertToInt())throw new IllegalArgumentException("请填写整数保留天数");
-        return clean(days.intValue());
+        return auditedCleanup(actor,days.intValue());
+    }
+    private Cleanup auditedCleanup(Authentication actor,int days){
+        var result=clean(days);
+        audit.record(actor,null,"RUN_CLEANUP",null,"days="+days+" runs="+result.deletedRuns+" jobs="+result.deletedJobs);
+        return result;
     }
     @Scheduled(cron="0 30 3 * * *")
     void scheduledCleanup(){
-        log.info("自动清理过期导出记录 {}",clean(retentionDays));
+        log.info("自动清理过期导出记录 {}",auditedCleanup(null,retentionDays));
     }
     private static int validDays(int days){
         if(days<1||days>3650)throw new IllegalArgumentException("保留天数须为 1 至 3650 天");
@@ -194,6 +202,8 @@ class FlowRunService {
             var file=root.resolve(key);
             if(!key.equals(r.getString("artifact_key"))||!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+            if(!access.username(actor).equals(r.getString("created_by")))
+                audit.record(actor,r.getString("subject_code"),"RUN_DOWNLOAD_OTHER",id.toString(),"");
             return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                     .contentType(MediaType.parseMediaType(zip?"application/zip":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
                     .header(HttpHeaders.CONTENT_DISPOSITION,ContentDisposition.attachment().filename(r.getString("output_filename"),

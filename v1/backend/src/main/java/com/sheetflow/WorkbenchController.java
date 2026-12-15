@@ -34,6 +34,7 @@ class WorkbenchController {
     WorkbenchController(Workbench service) { this.service = service; }
 
     @GetMapping("/access") Object access(Authentication a){return service.permissions(a);}
+    @GetMapping("/subjects") Object subjects(Authentication a){return service.subjects(a);}
     @PostMapping("/subjects") @ResponseStatus(HttpStatus.CREATED) Object add(Authentication a,@RequestParam String code,@RequestParam String name){service.addSubject(a,code,name);return Map.of("code",code);}
     @GetMapping("/profiles/{id}/versions") Object versions(Authentication a,@PathVariable long id){return service.versions(a,id);}
     @PostMapping("/schemes/sample-headers") Object headers(Authentication a,@RequestParam long profileId,@RequestParam String kind,@RequestParam MultipartFile file)throws IOException{requireXlsx(file); return service.headers(a,profileId,kind,file.getBytes(),true);}

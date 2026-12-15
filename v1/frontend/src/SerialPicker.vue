@@ -1,5 +1,6 @@
 <script setup>
 import {inject} from 'vue'
+const isAdmin=inject('isAdmin',false)
 const props=defineProps({config:Object,rules:Array,split:Boolean})
 const tab=inject('settingsTab')
 function choose(e){
@@ -19,7 +20,7 @@ function choose(e){
       <option v-for="r in rules" :key="r.id" :value="r.code">{{r.name}} · {{r.nextPreview||'号段已用完'}}</option>
     </select>
   </label>
-  <a href="#settings" @click="tab='serials'">管理规则</a>
+  <a v-if="isAdmin" href="#settings" @click="tab='serials'">管理规则</a>
   <small v-if="config.serialRule">试算不占号，导出时按文件取号。</small>
 </div>
 </template>

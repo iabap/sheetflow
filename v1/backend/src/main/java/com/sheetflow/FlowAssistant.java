@@ -60,7 +60,7 @@ class FlowAssistant {
         优先逐列匹配同名表头，不要漏列或用编号替代名称。formulas 是原有公式的位置，已有合计公式时不再增加合计。
         保留已有步骤。若缺字段且用户给出加工要求，先定义加工步骤再绑定计算结果；无法确定的字段跳过并说明。没有 layout 不得给出标注。
         涉及改变结果时要同步更新相关输出 input，否则新步骤不会反映到导出。保留没有要求删除的输出。
-        逐字复制 fields 列名，尤其要区分“账”和“帐”。筛选时不等于一个固定值用 ne，多个候选值才用 notIn。
+        逐字复制 fields 列名，尤其要区分“账”和“帐”。筛选时不等于一个固定值用 ne，多个候选值才用 notIn。严禁凭空编造未出现在 fieldEnums 或对话中的筛选常量（如总账科目号、凭证类型等）！fieldEnums 是原表脱敏后的真实低基数代码值：构造 eq/ne/in/notIn 筛选时只能使用 fieldEnums 中真实存在的值或用户明确给出的值；若某代码列在 fieldEnums 里只有 1 个值或用户未指定编码，不要画蛇添足捏造编码筛选，必要时在澄清题里直接列出 fieldEnums 真实值供点选。
         大白话意图翻译（用户无需使用技术术语，由你自动翻译为正确步骤，严格套用以下结构并将列名替换为实际 fields 列名）：
         - 主表去表尾合计与按合同合并：第一步必须先 {"name":"有效底稿","op":"filter","input":"<主表>","field":"合同号","fn":"notEmpty","constant":true,"arg":""} 排除空行/合计行，切勿直接对未筛选的原表做 group；再 group 按 ["询证函编号","SAP代码","客户名称","合同号"] 分组（keys 必须包含合同号！金额/收款/余额 sum，已开票 max，发货日期 first）；算未开票金额用 calc(sub)：合同金额 减 已开票金额（记住该计算步骤名，后续设备报表/合同明细的 rows 标注和 split.input 必须引用这个计算步骤名，不要引用上游未含“未开票金额”的汇总步骤）；已发货/未发货分别用 filter(车间发货日期 notEmpty / empty)，并在首表金额空位（贵公司欠本公司）对这两张表的 应收账款余额 分别做 sum；合同明细表直接用该合同计算步骤做 rows 逐行展开，不要再二次汇总合并合同。
         - 模式一（按客户合并且保留全客户流水）：两张表保持独立数据流，禁止只按客户做多对多 join；直接用 split.keys 将明细表客户列映射到主表客户编码，且不得漏掉用于合计的上游表（如 "keys":{"逐合同计算余额":"客户","剔除重分类":"客户"}）。
@@ -198,6 +198,8 @@ class FlowAssistant {
         var state=request.path("state");
         var contextNode=json.createObjectNode();
         for(String key:List.of("plan","fields","layout"))contextNode.set(key,state.path(key));
+        var enums=sanitizeEnums(state.path("fieldEnums"));
+        if(!enums.isEmpty())contextNode.set("fieldEnums",enums);
         String context=json.writeValueAsString(contextNode);
         if(context.length()>26000 || question.length()>2500 || question.isBlank())throw new IOException();
         var prompt=new StringBuilder("当前方案和表头：").append(context);
@@ -228,6 +230,29 @@ class FlowAssistant {
         var names=new HashSet<String>();
         columns.forEach(column->names.add(column.asText()));
         return names.containsAll(List.of(required));
+    }
+    static ObjectNode sanitizeEnums(JsonNode node){
+        var out=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        if(node==null||!node.isObject())return out;
+        node.fields().forEachRemaining(src->{
+            if(out.size()>=16||!src.getValue().isObject())return;
+            String sname=src.getKey().strip();
+            if(sname.isEmpty()||sname.length()>80||sname.matches(".*(@|[0-9]{7,}|公司|电话[:：]).*"))return;
+            var cols=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+            src.getValue().fields().forEachRemaining(col->{
+                if(cols.size()>=8||!col.getValue().isArray())return;
+                String cname=col.getKey().strip();
+                if(cname.isEmpty()||cname.length()>80||cname.matches(".*(@|[0-9]{7,}|公司|电话[:：]).*"))return;
+                var vals=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode();
+                for(var v:col.getValue()){
+                    String text=v.isTextual()?v.asText().strip():"";
+                    if(text.matches("[A-Za-z0-9_/-]{1,16}")&&vals.size()<12)vals.add(text);
+                }
+                if(!vals.isEmpty())cols.set(cname,vals);
+            });
+            if(!cols.isEmpty())out.set(sname,cols);
+        });
+        return out;
     }
     private static String clipped(JsonNode node,int limit){
         String value=node.isTextual()?node.asText().strip():"";

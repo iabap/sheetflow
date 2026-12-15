@@ -501,6 +501,23 @@ export function nextRepair(history,error,outdated,closed){
   if(!error||outdated||closed||history.length>=2)return null
   return {attempt:history.length+1,error:String(error).slice(0,512)}
 }
+export function emptyFilterError(plan,stages){
+  if(!plan?.steps?.length||!stages?.length)return ''
+  const counts=new Map(stages.map(s=>[s.name,s.count]))
+  const fed=new Set()
+  for(const step of plan.steps){
+    if(step.input)fed.add(step.input)
+    if(step.right)fed.add(step.right)
+  }
+  for(const b of plan.bindings||[])if(b.mode==='rows'&&b.input)fed.add(b.input)
+  for(const s of plan.steps){
+    if(s.op!=='filter'||!s.constant||!['eq','ne','in','notIn','contains'].includes(s.fn))continue
+    const up=counts.get(s.input),now=counts.get(s.name)
+    if(up>0&&now===0&&fed.has(s.name))
+      return `步骤「${s.name}」将上游 ${up} 行全部筛为 0 行，请核对「${s.field}」筛选值是否与原表真实编码一致，或移除无根据的编码筛选`
+  }
+  return ''
+}
 export const healSummary=(history,failed=false)=>failed?'已尝试自动修复 '+history.length+' 次':'已自动修复 '+history.length+' 处试跑问题'
 export const chatMessages=history=>history.filter(m=>['assistant','user'].includes(m?.role)&&!m.repair&&typeof m.content==='string')
   .slice(-16).map(({id,role,content})=>({id,role,content:content.slice(0,2500)}))

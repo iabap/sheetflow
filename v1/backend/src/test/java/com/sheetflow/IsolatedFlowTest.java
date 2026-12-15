@@ -54,8 +54,17 @@ class IsolatedFlowTest {
             var ds=new DriverManagerDataSource(url,"root",pw);var db=new JdbcTemplate(ds);Flyway.configure().dataSource(ds).target("1").load().migrate();
             UUID old=UUID.randomUUID();Path artifacts=Files.createDirectory(temp.resolve("artifacts"));String oldKey=UUID.randomUUID()+".zip";try(var z=new ZipOutputStream(Files.newOutputStream(artifacts.resolve(oldKey)))){z.putNextEntry(new ZipEntry("synthetic.txt"));z.write(1);z.closeEntry();}byte[] prior=Files.readAllBytes(artifacts.resolve(oldKey));
             db.update("INSERT INTO batch(id,profile_id,cutoff,status,ar_sha256,ledger_sha256,report_json,artifact_key) VALUES(?,1,'2026-10-31','GENERATED',?,?,?,?)",old.toString(),"0".repeat(64),"1".repeat(64),"{\"letters\":[],\"issues\":[],\"sourceTotal\":0,\"eligibleTotal\":0,\"blockedTotal\":0}",oldKey);
-            Flyway.configure().dataSource(ds).load().migrate();var target=new Workbench(db,json,new SecurityConfig.SubjectAccess("groups",false),artifacts.toString());var pf=new ProxyFactory(target);pf.setProxyTargetClass(true);pf.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(ds),new AnnotationTransactionAttributeSource()));var work=(Workbench)pf.getProxy();mvc=MockMvcBuilders.standaloneSetup(new WorkbenchController(work)).build();actor=actor("sheetflow:DEMO:operator","sheetflow:DEMO:publisher","sheetflow:0004:publisher");
-            mvc.perform(post("/api/subjects").param("code","0004").param("name","合成四号").principal(actor)).andExpect(status().isCreated());assertThrows(org.springframework.security.access.AccessDeniedException.class,()->work.addSubject(actor,"OTHER","越权"));
+            Flyway.configure().dataSource(ds).target("10").load().migrate();
+            db.update("""
+                    INSERT INTO flow_template(subject_id,name,revision,definition,created_by)
+                    VALUES(1,'legacy',5,'{}','editor'),(1,'legacy',2,'{}','original')
+                    """);
+            Flyway.configure().dataSource(ds).load().migrate();
+            assertEquals(List.of("original","original"),db.queryForList("SELECT owner_by FROM flow_template WHERE name='legacy'",String.class));
+            db.update("DELETE FROM flow_template WHERE name='legacy'");
+            var access=new SecurityConfig.SubjectAccess("groups",false,db);
+            var target=new Workbench(db,json,access,artifacts.toString(),new AuditService(db,access));var pf=new ProxyFactory(target);pf.setProxyTargetClass(true);pf.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(ds),new AnnotationTransactionAttributeSource()));var work=(Workbench)pf.getProxy();mvc=MockMvcBuilders.standaloneSetup(new WorkbenchController(work)).build();actor=actor("sheetflow:DEMO:operator","sheetflow:DEMO:publisher","sheetflow:0004:publisher");
+            mvc.perform(post("/api/subjects").param("code","0004").param("name","合成四号").principal(actor("ROLE_ADMIN"))).andExpect(status().isCreated());assertThrows(org.springframework.security.access.AccessDeniedException.class,()->work.addSubject(actor,"OTHER","越权"));
             var ver=result(mvc.perform(multipart("/api/profiles/1/versions").file(f("template",TemplatePreviewApiTest.template(true))).param("templateMode","ANCHOR_V1").param("subjectName","合成主体").param("title","合成函").param("accounts","1122010020,2204010020").param("rules","{}").principal(actor)),201);profile=ver.get("id").asLong();assertEquals(2,ver.get("version").asInt());assertEquals(1,work.detail(actor,old).version());assertArrayEquals(prior,Files.readAllBytes(work.download(actor,old)));
             byte[] ar=work.sample("ar"), ledger=work.sample("ledger");var good=batch(ar,ledger,"{}","十月合成");assertEquals(2,good.path("eligibleCount").asInt());String id=good.path("id").asText();assertTrue(good.path("businessNo").asText().matches("DEMO-\\d{8}-01"));
             mvc.perform(post("/api/batches/"+id+"/generate").principal(actor)).andExpect(status().isOk());var reg=mvc.perform(get("/api/batches/"+id+"/exports/register").principal(actor)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();try(var w=new XSSFWorkbook(new ByteArrayInputStream(reg))){assertNotNull(w.getSheet("发函台账"));}
@@ -131,8 +140,9 @@ class IsolatedFlowTest {
         var operator=actor("sheetflow:DEMO:operator");
         var other=actor("sheetflow:0004:operator");
         var access=new SecurityConfig.SubjectAccess("groups",false,db);
+        var audit=new AuditService(db,access);
         var target=new FlowController(access,db,json,new FlowAssistant(json,"unused"),new SerialService(db),
-                new FlowRunService(db,json,access,temp.toString(),90),null);
+                new FlowRunService(db,json,access,temp.toString(),90,audit),null,audit);
         var factory=new ProxyFactory(target);
         factory.setProxyTargetClass(true);
         factory.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(db.getDataSource()),new AnnotationTransactionAttributeSource()));

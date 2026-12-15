@@ -1,21 +1,23 @@
 <script setup>
 import {computed,inject,ref,watch,reactive} from 'vue'
 import {api} from './api.js'
-import {roles,cycles,timestamp,preview,formatBytes} from './platform.js'
+import {roles,cycles,timestamp,preview,formatBytes,auditActions,settingsTabs,pageInfo} from './platform.js'
 import {useApiActions} from './useApiActions.js'
 
 const props=defineProps({grants:Object})
-const emit=defineEmits(['unauthorized'])
+const emit=defineEmits(['unauthorized','access'])
 const {busy,error,run}=useApiActions(emit)
-const tabs={
-  ...(props.grants.manageSettings?{models:'模型接入',serials:'流水号规则'}:{}),
-  ...(props.grants.isAdmin?{users:'用户管理',storage:'存储与清理'}:{}),account:'个人账号'
-}
+const tabs=settingsTabs(props.grants.isAdmin)
+const subjects=ref([]),audit=ref(null)
+const filters=reactive({action:'',q:'',from:'',to:'',size:20})
+const pager=computed(()=>audit.value&&pageInfo(audit.value.page,audit.value.totalPages,audit.value.total))
+async function fetchAudit(page=0){audit.value=await api.auditLogs({...filters,page})}
+function search(page=0){run('audit',()=>fetchAudit(page))}
 const requested=inject('settingsTab')
 const tab=ref(tabs[requested.value]?requested.value:Object.keys(tabs)[0])
 const list=ref([]),dialog=ref(),draft=ref({}),notice=ref(''),tags=ref([]),reset=ref(false),initialCounter=ref(0)
 const tests=reactive({}),password=ref({})
-const addLabel={models:'新增模型',serials:'新增流水号规则',users:'新建用户'}
+const addLabel={subjects:'新增主体',models:'新增模型',serials:'新增流水号规则',users:'新建用户'}
 const presets=[
   ['本机 Ollama','http://127.0.0.1:11434','qwen3.6:35b-mlx'],
   ['DeepSeek','https://api.deepseek.com/v1','deepseek-chat'],
@@ -25,11 +27,14 @@ const presets=[
 const defaults={
   models:{name:'',baseUrl:'',modelName:'',provider:'OPENAI_COMPAT',enabled:true,isDefault:false},
   serials:{name:'',code:'',prefix:'',separator:'-',dateFormat:'YYYY',rangeStart:1,rangeEnd:9999,padWidth:4,resetCycle:'YEARLY',currentValue:0},
-  users:{username:'',displayName:'',role:'OPERATOR',enabled:true}
+  subjects:{code:'',name:''},
+  users:{allSubjects:true,subjectCodes:[],username:'',displayName:'',role:'OPERATOR',enabled:true}
 }
 const title=computed(()=>reset.value?'重置密码':draft.value.id?'编辑'+({users:'用户',serials:'流水号规则',models:'模型'})[tab.value]:addLabel[tab.value])
 const storage=ref(null),days=ref(90)
 async function load(){
+  if(tab.value==='audit')return fetchAudit()
+  if(tab.value==='users')subjects.value=await api.subjects()
   if(tab.value==='storage'){
     storage.value=await api.storage()
     days.value=storage.value.retentionDays
@@ -53,6 +58,7 @@ watch(tab,()=>{
 function edit(item,resetOnly=false){
   error.value='';notice.value='';tags.value=[];reset.value=resetOnly
   draft.value={...(item||defaults[tab.value]),apiKey:'',password:''}
+  if(tab.value==='users')draft.value.subjectCodes=[...draft.value.subjectCodes]
   if(tab.value==='serials'){
     const current=item?.usedInRange?item.rangeStart+item.usedInRange-1:0
     draft.value.currentValue=initialCounter.value=current
@@ -73,7 +79,10 @@ function save(item){
   run('save',async()=>{
     const data={...item}
     if(tab.value==='serials'&&data.id&&data.currentValue===initialCounter.value)delete data.currentValue
-    await api.saveSetting(tab.value,data)
+    if(tab.value==='subjects'){
+      await api.createSubject(data)
+      emit('access',await api.access())
+    }else await api.saveSetting(tab.value,data)
     delete tests[item.id]
     dialog.value.close()
     notice.value='已保存'
@@ -141,13 +150,40 @@ function close(){draft.value={};error.value='';tags.value=[]}
           <div class="tools"><button @click="edit(r)">编辑</button><button class="danger" @click="remove(r)">删除</button></div>
         </article>
       </div>
+      <div v-if="tab==='subjects'" class="table-scroll">
+        <table aria-label="主体管理"><thead><tr><th>编码</th><th>名称</th><th>模板数</th><th>启用用户数</th></tr></thead>
+          <tbody><tr v-for="s in list" :key="s.id"><td>{{s.code}}</td><td>{{s.name}}</td><td>{{s.templateCount}}</td><td>{{s.userCount}}</td></tr></tbody>
+        </table>
+      </div>
+      <section v-if="tab==='audit'" :inert="!!busy">
+        <form class="tools" @submit.prevent="search()">
+          <select aria-label="动作类型" v-model="filters.action"><option value="">全部动作</option>
+            <option v-for="(label,key) in auditActions" :key="key" :value="key">{{label}}</option>
+          </select>
+          <input type="search" aria-label="关键词" placeholder="人员、主体、对象或详情" v-model.trim="filters.q">
+          <input type="date" aria-label="开始日期" v-model="filters.from"> 至 <input type="date" aria-label="结束日期" v-model="filters.to">
+          <button class="primary">查询</button>
+        </form>
+        <div class="table-scroll" v-if="audit">
+          <table aria-label="审计日志"><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>主体</th><th>对象</th><th>详情</th></tr></thead>
+            <tbody><tr v-for="e in audit.items" :key="e.id">
+              <td>{{timestamp(e.createdAt)}}</td><td>{{e.actorName}} ({{e.actor}})</td><td>{{auditActions[e.actionCode]||e.actionCode}}</td>
+              <td>{{e.subjectCode||'—'}}</td><td>{{e.objectId||'—'}}</td><td>{{e.detail||'—'}}</td>
+            </tr></tbody>
+          </table>
+          <p v-if="!audit.total">没有匹配的审计记录</p>
+          <div class="tools">{{pager.label}} <button :disabled="!pager.prev" @click="search(audit.page-1)">上一页</button>
+            <button :disabled="!pager.next" @click="search(audit.page+1)">下一页</button></div>
+        </div>
+      </section>
       <div v-if="tab==='users'" class="table-scroll" :inert="!!busy">
-        <table aria-label="用户管理"><thead><tr><th>账号</th><th>姓名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+        <table aria-label="用户管理"><thead><tr><th>账号</th><th>姓名</th><th>角色</th><th>数据主体</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
           <tbody><tr v-for="u in list" :key="u.id">
             <td><b>{{u.username}}</b></td><td>{{u.displayName}}</td><td><span class="tag">{{roles[u.role]}}</span></td>
+            <td>{{u.allSubjects?'全部主体':u.subjectCodes.join('、')||'未分配'}}</td>
             <td :class="{success:u.enabled}">{{u.enabled?'启用':'停用'}}</td><td><time>{{timestamp(u.createdAt)}}</time></td>
             <td><div class="tools"><button @click="edit(u)">编辑</button><button @click="edit(u,true)">重置密码</button>
-              <button @click="save({...u,enabled:!u.enabled})">{{u.enabled?'停用':'启用'}}</button></div></td>
+              <button :disabled="u.username===grants.user.username" :title="u.username===grants.user.username?'不能停用当前登录账号':undefined" @click="save({...u,enabled:!u.enabled})">{{u.enabled?'停用':'启用'}}</button></div></td>
           </tr></tbody>
         </table>
       </div>
@@ -180,8 +216,12 @@ function close(){draft.value={};error.value='';tags.value=[]}
     </div>
   </div>
   <dialog ref="dialog" @close="close" :aria-label="title">
-    <form v-if="draft.role||draft.provider||draft.dateFormat" @submit.prevent="save(draft)">
+    <form v-if="tab==='subjects'||draft.role||draft.provider||draft.dateFormat" @submit.prevent="save(draft)">
       <h2>{{title}}</h2>
+      <template v-if="tab==='subjects'">
+        <label>主体编码<input required pattern="[A-Z0-9_\-]{1,32}" maxlength="32" placeholder="大写字母、数字、横线或下划线" v-model.trim="draft.code"></label>
+        <label>主体名称<input required maxlength="100" v-model.trim="draft.name"></label>
+      </template>
       <template v-if="tab==='models'">
         <div class="tools"><button v-for="p in presets" :key="p[0]" type="button" @click="preset(p)">{{p[0]}}</button></div>
         <label>接口类型<select v-model="draft.provider"><option value="OPENAI_COMPAT">OpenAI 兼容 API</option><option value="OLLAMA">本机 Ollama</option></select></label>
@@ -220,6 +260,13 @@ function close(){draft.value={};error.value='';tags.value=[]}
         <template v-if="!reset">
           <label>显示姓名<input v-model.trim="draft.displayName" required maxlength="80"></label>
           <label>角色<select v-model="draft.role"><option value="ADMIN">管理员</option><option value="DESIGNER">模板设计者</option><option value="OPERATOR">普通使用员</option></select></label>
+          <small v-if="draft.role==='ADMIN'">管理员可访问全部主体</small>
+          <template v-else>
+            <label>数据主体<select v-model="draft.allSubjects"><option :value="true">全部主体</option><option :value="false">指定主体</option></select></label>
+            <div class="tools" v-if="!draft.allSubjects">
+              <label v-for="s in subjects" :key="s.id"><input type="checkbox" v-model="draft.subjectCodes" :value="s.code">{{s.name}} ({{s.code}})</label>
+            </div>
+          </template>
         </template>
         <label v-if="!draft.id||reset">{{reset?'新密码':'初始密码'}}<input type="password" v-model="draft.password" autocomplete="new-password" required minlength="8" placeholder="至少 8 个字符"></label>
       </template>
