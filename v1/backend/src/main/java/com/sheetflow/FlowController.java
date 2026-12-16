@@ -5,6 +5,8 @@ import com.sheetflow.excel.FlowEngine;
 import com.sheetflow.excel.RuntimeOverrides;
 import com.sheetflow.excel.RuntimeOverrides.Overrides;
 import com.sheetflow.excel.FlowDataInspector;
+import com.sheetflow.excel.TrialAudit;
+import com.sheetflow.excel.WorkbookTrace;
 import com.sheetflow.excel.FlowDiagnosisWorkbook;
 import com.sheetflow.excel.FlowBatch;
 import com.sheetflow.excel.FlowStatementExample;
@@ -139,7 +141,8 @@ class FlowController {
                     @RequestParam(defaultValue="0") int previewIndex,
                     @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
         var flow=saved(actor,code,id,files);
-        return preview(new FlowEngine(RuntimeOverrides.parse(json,overrides,flow.plan())),flow.plan(),uploads(flow.plan(),files),previewIndex,flow::template);
+        var engine=new FlowEngine(RuntimeOverrides.parse(json,overrides,flow.plan()));
+        return preview(engine,flow.plan(),uploads(flow.plan(),files),previewIndex,flow::template).audited(engine,flow.plan());
     }
     @PostMapping("/run/{id}/diagnose")
     Object diagnose(Authentication actor,@RequestParam String code,@PathVariable long id,
@@ -154,7 +157,7 @@ class FlowController {
         var rules=RuntimeOverrides.parse(json,overrides,flow.plan());
         var inputs=uploads(flow.plan(),files);
         var engine=FlowEngine.forInspection(rules);
-        var result=preview(engine,flow.plan(),inputs,0,flow::template);
+        var result=preview(engine,flow.plan(),inputs,0,flow::template).result();
         return full?FlowDataInspector.inspectFull(flow.plan(),flow.layout()!=null,inputs,engine,result,rules)
                 :FlowDataInspector.inspect(flow.plan(),flow.layout()!=null,inputs,engine,result,rules);
     }
@@ -278,25 +281,38 @@ class FlowController {
                  @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
         access.requirePublisher(actor,code);
         var config=parse(plan);
-        return preview(config,files,previewIndex,()->layout(files,config));
+        var engine=new FlowEngine();
+        return preview(engine,config,uploads(config,files),previewIndex,()->layout(files,config))
+                .forDesigner(engine,config).audited(engine,config);
     }
-    private Object preview(Plan config,MultiValueMap<String,MultipartFile> files,int previewIndex,Supplier<FlowLayout> layout) throws IOException {
-        return preview(new FlowEngine(),config,uploads(config,files),previewIndex,layout);
+    // The amount evidence belongs only in the authenticated trial response. Neither
+    // the diagnostic summary nor an assistant request receives this wrapper.
+    private record TrialView(TrialResult result,FlowBatch batch,boolean layout) {
+        TrialView(TrialResult result){this(result,null,false);}
+        TrialView forDesigner(FlowEngine engine,Plan plan){
+            return new TrialView(WorkbookTrace.attach(engine,plan,result,batch,layout),batch,layout);
+        }
+        Object audited(FlowEngine engine,Plan plan){
+            return new TrialAudit.Response(result,TrialAudit.inspect(plan,engine,result,batch,layout));
+        }
     }
-    private TrialResult preview(FlowEngine engine,Plan config,List<List<Upload>> inputs,int previewIndex,Supplier<FlowLayout> layout) {
+    private TrialView preview(FlowEngine engine,Plan config,List<List<Upload>> inputs,int previewIndex,Supplier<FlowLayout> layout) {
         var result=engine.run(config,inputs);
-        if(result.error()!=null)return result;
+        if(result.error()!=null)return new TrialView(result);
         try {
             var template=layout.get();
-            if(config.split()!=null)return new FlowBatch(engine,config,template,n->numbers(config,n,false)).preview(result,previewIndex);
+            if(config.split()!=null){
+                var batch=new FlowBatch(engine,config,template,n->numbers(config,n,false));
+                return new TrialView(batch.preview(result,previewIndex),batch,template!=null);
+            }
             setSerial(engine,numbers(config,1,false));
-            if(template==null)return new Preview(result.stages(),result.outputs(),null,engine.outputView());
-            if(config.bindings()==null || config.bindings().isEmpty())return result;
-            return new Preview(result.stages(),result.outputs(),null,template.preview(engine,config.bindings()));
+            if(template==null)return new TrialView(new Preview(result.stages(),result.outputs(),null,engine.outputView()));
+            if(config.bindings()==null || config.bindings().isEmpty())return new TrialView(result,null,true);
+            return new TrialView(new Preview(result.stages(),result.outputs(),null,template.preview(engine,config.bindings())),null,true);
         } catch (IllegalArgumentException e){
-            return new Preview(result.stages(),result.outputs(),e.getMessage(),null);
+            return new TrialView(new Preview(result.stages(),result.outputs(),e.getMessage(),null));
         } catch (IOException | RuntimeException e){
-            return new Preview(result.stages(),result.outputs(),"模板填充失败，请检查标注、公式和合并区域",null);
+            return new TrialView(new Preview(result.stages(),result.outputs(),"模板填充失败，请检查标注、公式和合并区域",null));
         }
     }
     private List<String> numbers(Plan plan,int count,boolean consume){
@@ -613,15 +629,44 @@ class FlowController {
                 id,name,base+1,plan,access.username(actor),template==null?null:template.clean(),visibility,description,changeNote,owner);
         return Map.of("revision",base+1);
     }
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.beans.factory.ObjectProvider<AgentWorkspaceService> workspaces;
+
+    @PostMapping("/agent/workspace")
+    Object workspace(Authentication actor,@RequestParam String code,@RequestParam String plan,
+                     @RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
+        access.requirePublisher(actor,code);
+        var config=parse(plan);
+        var ref=files.getFirst("reference");
+        check(files.getOrDefault("reference",List.of()).size()<=1,"仅支持一份参考文件");
+        var parts=new org.springframework.util.LinkedMultiValueMap<>(files);
+        parts.remove("reference");
+        var inputs=uploads(config,parts);
+        var layout=parts.getFirst("layout");
+        check(parts.getOrDefault("layout",List.of()).size()<=1,"仅支持一份版式");
+        if(layout!=null)validateLayout(layout);
+        try{
+            var w=workspaces.getObject().create(actor,code,config,inputs,layout==null?null:layout.getBytes(),
+                    ref==null?null:ref.getOriginalFilename(),ref==null?null:ref.getBytes());
+            return Map.of("workspaceId",w.id(),"sourceCount",inputs.stream().mapToInt(List::size).sum(),
+                    "hasLayout",layout!=null,"hasReference",ref!=null,"referenceFiles",w.referenceFiles());
+        }catch(IOException|IllegalArgumentException e){throw new IllegalArgumentException("请检查模板或参考成品的格式、大小和压缩包内容");}
+    }
+    @DeleteMapping("/agent/workspace/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void removeWorkspace(Authentication actor,@PathVariable String id)throws IOException{workspaces.getObject().remove(actor,id);}
+
     @PostMapping(path="/agent",produces=MediaType.TEXT_EVENT_STREAM_VALUE)
     void agent(Authentication actor,@RequestParam String code,@RequestBody JsonNode request,
                jakarta.servlet.http.HttpServletResponse response) throws IOException {
         access.requirePublisher(actor,code);
+        String workspaceId=request.at("/state/workspaceId").asText("");
+        var workspace=workspaceId.isBlank()?null:workspaces.getObject().get(actor,code,workspaceId);
         response.setContentType("text/event-stream;charset=UTF-8");
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
         response.setHeader("X-Accel-Buffering","no");
         var output=response.getOutputStream();
-        assistant.stream(request,chunk->{
+        assistant.stream(request,workspace,chunk->{
             output.write(chunk.getBytes(StandardCharsets.UTF_8));
             output.flush();
         });

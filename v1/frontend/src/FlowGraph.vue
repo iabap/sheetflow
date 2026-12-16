@@ -87,7 +87,7 @@ function edit(n){if(n.key==='layout')emit('layout');else emit('select',n.key,n.i
         @click="edit(n)" @dragstart="start($event,n)" @dragend="dragging=null" @dragover.prevent @drop.prevent="connect(n,'input')">
         <small>{{n.caption}} <span v-if="n.key!=='layout'&&result?.stages.find(s=>s.name===n.title)">{{result.stages.find(s=>s.name===n.title).count}} 行</span></small>
         <strong>{{n.title}}</strong>
-        <span v-if="n.key==='steps'&&['join','append'].includes(plan.steps[n.i].op)" class="ports"><span>左表</span><span @dragover.prevent @drop.stop.prevent="connect(n,'right')">右表</span></span>
+        <span v-if="n.key==='steps'&&['join','append','reconcile'].includes(plan.steps[n.i].op)" class="ports"><span>左表</span><span @dragover.prevent @drop.stop.prevent="connect(n,'right')">右表</span></span>
       </button>
     </div>
   </div>

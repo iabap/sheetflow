@@ -5,6 +5,8 @@ const props=defineProps({section:String,item:Object,tables:Array,fields:Object,f
 const emit=defineEmits(['rename','files','remove-file','op'])
 const left=computed(()=>props.fields[props.item.input]||[])
 const right=computed(()=>props.fields[props.item.right]||[])
+const ledgerKeys=['流水客户代码','合同号或付款参考','总账科目','凭证类型','凭证编号','凭证日期','反记账标志（X）']
+const workpaperKeys=['底稿客户代码','底稿合同号','分组列（如询证函编号）']
 const methods=computed(()=>props.item.op==='calc'?['add','sub','mul','div','coalesce','concat']:['eq','ne','gt','gte','lt','lte','contains','in','notIn','empty','notEmpty'])
 const cols=computed(()=>props.section==='outputs'?props.item.columns:props.item.metrics)
 function download(file){
@@ -33,8 +35,8 @@ function addCol(){
     </template>
     <template v-else>
       <label v-if="section==='steps'">操作<select :value="item.op" @change="emit('op',$event.target.value)"><option v-for="(label,key) in operations" :value="key" :key="key">{{label}}</option></select></label>
-      <label>{{item.op==='join'?'左表':'输入表'}}<select v-model="item.input"><option v-for="t in tables" :key="t">{{t}}</option></select></label>
-      <label v-if="['join','append'].includes(item.op)">右表<select v-model="item.right"><option v-for="t in tables" :key="t">{{t}}</option></select></label>
+      <label>{{item.op==='reconcile'?'流水表':item.op==='join'?'左表':'输入表'}}<select v-model="item.input"><option v-for="t in tables" :key="t">{{t}}</option></select></label>
+      <label v-if="['join','append','reconcile'].includes(item.op)">{{item.op==='reconcile'?'底稿或合同汇总表':'右表'}}<select v-model="item.right"><option v-for="t in tables" :key="t" :disabled="item.op==='reconcile'&&t===item.input">{{t}}</option></select></label>
     </template>
   </div>
   <template v-if="section==='sources'">
@@ -71,6 +73,38 @@ function addCol(){
     <label>摘要列<input list="left-fields" v-model="item.arg"></label>
   </div>
   <p v-if="item.op==='ledger'">按上一张表的顺序累计，正数记借方、负数记贷方。小计显示在每组末尾，请用原始金额核对净额。</p>
+  <template v-if="item.op==='reconcile'">
+    <p v-if="!item.right||item.input===item.right" class="caution">请选择两张不同的表，一张提供流水，另一张提供合同和分组。</p>
+    <h3>清理流水</h3>
+    <p>按客户清理抵消项，保留净额。本步不限制科目和截止日期。如需限定范围，先添加「筛选行」，再选用筛选后的流水表。</p>
+    <div class="grid second">
+      <label v-for="(label,i) in ledgerKeys" :key="label">{{label}}<input v-model="item.keys[i]" list="left-fields"></label>
+      <label>带正负号的金额列<input v-model="item.field" list="left-fields"></label>
+      <label>摘要列<input v-model="item.arg" list="left-fields"></label>
+    </div>
+    <details class="cleanup">
+      <summary>查看清理条件</summary>
+      <ul>
+        <li>同一客户的 SA 重分类合计为零时剔除。</li>
+        <li>同日同号凭证合计为零，且全部是 AB、DA、DZ 清账记录，或有多行且摘要全空时，整组剔除。</li>
+        <li>同一合同、同一天、不同凭证号，金额等额反向且至少一笔标有 X 时，成对剔除。</li>
+        <li>剔除合计为零的提前开票税金调整。税金换算后的差额与调整额一致时，还原开票金额和摘要。</li>
+      </ul>
+    </details>
+    <h3>按底稿分配流水</h3>
+    <p>客户代码和合同号都匹配才归入对应分组。流水合同号为空时，尝试从摘要中识别唯一的底稿合同号。同一客户的同一合同只能对应一个分组。</p>
+    <div class="grid second">
+      <label v-for="(label,i) in workpaperKeys" :key="label">{{label}}<input v-model="item.match[i]" list="right-fields"></label>
+      <label>新增归属列名<input v-model="item.as" maxlength="80" placeholder="归属分组"></label>
+    </div>
+    <div class="grid second">
+      <label>整组没有匹配流水时<select v-model="item.fn">
+        <option value="matched">不为该组添加流水</option>
+        <option value="fallback">保留该组客户的全部有效流水</option>
+      </select></label>
+    </div>
+    <p v-if="item.fn==='fallback'" class="caution" role="status">只要组内有一笔匹配，就只保留匹配的流水。同一客户涉及多个分组时，流水可能跨组重复，请勿直接跨组汇总金额。</p>
+  </template>
   <template v-if="item.op==='formula'">
     <div class="grid second"><label>新列名<input v-model="item.as"></label>
       <label>插入字段<select value="" @change="if($event.target.value)item.arg+='['+$event.target.value+']';$event.target.value=''"><option value="">选择列…</option><option v-for="field in left" :key="field">{{field}}</option></select></label>
@@ -140,6 +174,11 @@ function addCol(){
 .line>input,.line>select{flex:1;max-width:100%;min-width:min(100%,100px)}
 .line span{overflow-wrap:anywhere}
 .editor p{color:var(--secondary);font-size:12px}
+.editor h3+p{margin-top:4px}
+.cleanup{font-size:12px;color:var(--secondary)}
+.cleanup summary{color:var(--green)}
+.cleanup ul{margin:6px 0;padding-left:18px}
+.editor p.caution{color:#91470b;background:#fff7e9;border-radius:6px;padding:8px 10px}
 .source-drop{display:grid;text-align:center;gap:4px;margin-top:14px;cursor:pointer;background:var(--bg-canvas);padding:14px;border:1px dashed var(--border-input);border-radius:6px}
 .source-drop:focus-within,.source-drop:hover{border-color:var(--green);background:var(--soft)}
 @media(max-width:720px){.editor{padding:12px}}

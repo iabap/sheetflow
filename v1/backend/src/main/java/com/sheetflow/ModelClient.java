@@ -27,8 +27,8 @@ class ModelClient {
     }
     Model active(long id,String fallback){
         if(db==null)return new Model("OLLAMA","http://127.0.0.1:11434",fallback,null);
-        return db.query("SELECT * FROM ai_model_config WHERE enabled=TRUE ORDER BY (id=?) DESC,is_default DESC,id LIMIT 1",
-                read,id).stream().findFirst().orElse(new Model("OLLAMA","http://127.0.0.1:11434",fallback,null));
+        if(id>0)return enabled(id).orElseThrow(()->new IllegalArgumentException("model_unavailable"));
+        return enabled(null).orElse(new Model("OLLAMA","http://127.0.0.1:11434",fallback,null));
     }
     Optional<Model> enabled(Long id){
         if(id==null)return db.query("SELECT * FROM ai_model_config WHERE enabled=TRUE ORDER BY is_default DESC,id LIMIT 1",read)
@@ -57,6 +57,39 @@ class ModelClient {
         return names;
     }
     String chat(Model m,List<Map<String,String>> messages,boolean test)throws IOException,InterruptedException{
+        return send(m,messages,test,List.of()).content();
+    }
+    // The same contract is checked locally, including when a provider only
+    // supports JSON mode. A format downgrade must never change the model.
+    String structured(Model m,List<Map<String,String>> messages,JsonNode schema)throws IOException,InterruptedException{
+        return send(m,messages,false,List.of(),schema).content();
+    }
+    static JsonNode arguments(ObjectMapper json,JsonNode value)throws IOException{
+        for(int depth=0;depth<4&&value.isTextual();depth++){
+            String raw=value.asText().strip();
+            if(raw.isEmpty())return json.createObjectNode();
+            value=json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(raw);
+        }
+        if(value.isNull()||value.isMissingNode())return json.createObjectNode();
+        if(!value.isObject())throw new IOException("invalid_arguments");
+        return value;
+    }
+    record ToolCall(String id,String name,String arguments){}
+    record ChatTurn(String content,List<ToolCall> toolCalls,boolean toolsUnsupported){}
+    ChatTurn chatWithTools(Model m,List<Map<String,Object>> messages,List<Map<String,Object>> tools)throws IOException,InterruptedException{
+        if(!m.provider.equals("OLLAMA"))return send(m,messages,false,tools);
+        var nativeMessages=json.valueToTree(messages);
+        for(var msg:nativeMessages)for(var call:msg.path("tool_calls")){
+            var fn=(com.fasterxml.jackson.databind.node.ObjectNode)call.get("function");
+            try{fn.set("arguments",arguments(json,fn.path("arguments")));}
+            catch(IOException malformed){fn.putObject("arguments");}
+        }
+        return send(m,nativeMessages,false,tools);
+    }
+    private ChatTurn send(Model m,Object messages,boolean test,List<Map<String,Object>> tools)throws IOException,InterruptedException{
+        return send(m,messages,test,tools,null);
+    }
+    private ChatTurn send(Model m,Object messages,boolean test,List<Map<String,Object>> tools,JsonNode schema)throws IOException,InterruptedException{
         boolean ollama=m.provider.equals("OLLAMA");
         String path=ollama?"/api/chat":m.baseUrl.endsWith("/chat/completions")?"":"/chat/completions";
         var payload=new LinkedHashMap<String,Object>();
@@ -66,7 +99,7 @@ class ModelClient {
         int limit=test?8:(ollama?4000:8192);
         if(ollama){
             payload.put("think",false);
-            payload.put("format","json");
+            payload.put("format",schema==null?"json":schema);
             payload.put("keep_alive","3m");
             payload.put("options",Map.of("num_ctx",16384,"num_predict",limit,"temperature",0));
         }else{
@@ -76,6 +109,11 @@ class ModelClient {
             if(m.baseUrl.toLowerCase(Locale.ROOT).contains("aliyuncs.com")||m.modelName.toLowerCase(Locale.ROOT).startsWith("qwen3"))
                 payload.put("enable_thinking",false);
         }
+        if(!tools.isEmpty()){
+            payload.remove("format");
+            payload.remove("response_format");
+            payload.put("tools",tools);
+        }
         boolean triedThinkingToggle=false;
         long deadline=System.nanoTime()+Duration.ofSeconds(test?15:120).toNanos();
         while(true){
@@ -84,6 +122,11 @@ class ModelClient {
             var post=request(m.provider,m.baseUrl+path,m.key,timeout).header("Content-Type","application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(payload))).build();
             var res=http.send(post,HttpResponse.BodyHandlers.ofString());
+            if(ollama&&payload.get("format") instanceof JsonNode&&Set.of(400,422).contains(res.statusCode())
+                    &&res.body().matches("(?is).*(format|schema|grammar).*")){
+                payload.put("format","json");
+                continue;
+            }
             if(res.statusCode()==400&&res.body().contains("response_format")&&payload.remove("response_format")!=null)continue;
             if(res.statusCode()==400&&res.body().contains("enable_thinking")&&!triedThinkingToggle){
                 triedThinkingToggle=true;
@@ -91,23 +134,45 @@ class ModelClient {
                 else payload.put("enable_thinking",false);
                 continue;
             }
+            if(ollama&&res.statusCode()==400&&res.body().contains("think")&&payload.remove("think")!=null)continue;
+            if(!tools.isEmpty()&&Set.of(400,404,422).contains(res.statusCode())&&
+                    res.body().matches("(?is).*(tools?|tool_choice|function).*"))return new ChatTurn("",List.of(),true);
             if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());
             var data=json.readTree(res.body());
             var choice=ollama?data:data.path("choices").path(0);
-            var content=choice.path("message").path("content");
-            if(!content.isTextual())throw new IOException("empty_content");
-            String cleaned=stripJson(content.asText());
-            if("length".equals(choice.path("finish_reason").asText())&&!cleaned.endsWith("}"))
+            // The last brace can belong to a nested object. Honor explicit token
+            // limits before parsing structured output, even when content is absent.
+            boolean lengthLimit="length".equals(choice.path("finish_reason").asText());
+            if(schema!=null&&(lengthLimit||ollama&&"length".equals(choice.path("done_reason").asText())))
                 throw new IOException("truncated");
-            return cleaned;
+            var content=choice.path("message").path("content");
+            var calls=new ArrayList<ToolCall>();
+            if(!tools.isEmpty())for(var call:choice.path("message").path("tool_calls")){
+                var fn=call.path("function");
+                var args=fn.path("arguments");
+                String normalized;
+                try{normalized=arguments(json,args).toString();}
+                catch(IOException malformed){normalized=args.asText(args.toString());}
+                calls.add(new ToolCall(call.path("id").asText(UUID.randomUUID().toString()),fn.path("name").asText(),
+                        normalized));
+            }
+            if(!calls.isEmpty())return new ChatTurn(stripJson(content.asText("")),calls,false);
+            if(!content.isTextual())throw new IOException("empty_content");
+            String cleaned=schema==null?stripJson(content.asText()):content.asText().strip();
+            if(lengthLimit&&!cleaned.endsWith("}"))
+                throw new IOException("truncated");
+            return new ChatTurn(cleaned,List.of(),false);
         }
     }
-    static String stripJson(String raw){
-        String s=raw.strip()
+    static String unfence(String raw){
+        return raw.strip()
                 .replaceFirst("(?is)^<think>.*?</think>\\s*","")
                 .replaceFirst("(?i)^```(?:json)?\\s*","")
                 .replaceFirst("\\s*```$","")
                 .strip();
+    }
+    static String stripJson(String raw){
+        String s=unfence(raw);
         if(!s.startsWith("{")){
             int start=s.indexOf('{'),end=s.lastIndexOf('}');
             if(start>=0&&end>start)s=s.substring(start,end+1);

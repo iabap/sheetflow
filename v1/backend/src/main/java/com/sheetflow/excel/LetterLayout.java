@@ -124,19 +124,22 @@ final class LetterLayout {
     }
 
     private record Voucher(String number, String date) {}
-    private record Correction(String date, BigDecimal amount) {}
+    private record Correction(String contract, String date, BigDecimal amount) {}
     private static final Pattern TAX = Pattern.compile("只确认税金|冲销提前开票已确认销项");
     private static final Pattern ADJUSTMENT = Pattern.compile("提前开票未确认应收账款|冲销.*提前开票确认税金");
 
-    // Never offset entries across contracts or letters, or drop a one-sided adjustment.
+    // The standard letter passes one contract. A flow may pass a whole customer,
+    // but a reversal still requires a known, identical contract on both sides.
     static List<LedgerLine> displayed(List<LedgerLine> source) {
         var rows = new ArrayList<>(source);
         dropBalanced(rows, e -> type(e).equals("SA"));
         var paired = new HashSet<Integer>();
         var candidates = new HashMap<Correction,List<LedgerLine>>();
         for (var line : rows) {
-            if (line.date() == null || line.voucher() == null || line.amount().signum() == 0) continue;
-            var bucket = candidates.computeIfAbsent(new Correction(line.date(), line.amount().abs().stripTrailingZeros()), k -> new ArrayList<>());
+            if (line.contract() == null || line.contract().isBlank() || line.date() == null
+                    || line.voucher() == null || line.amount().signum() == 0) continue;
+            var bucket = candidates.computeIfAbsent(new Correction(line.contract(), line.date(),
+                    line.amount().abs().stripTrailingZeros()), k -> new ArrayList<>());
             for (var previous : bucket) {
                 if ((line.reversal() || previous.reversal()) && !line.voucher().equals(previous.voucher())
                         && line.amount().signum() != previous.amount().signum() && !paired.contains(previous.row())) {

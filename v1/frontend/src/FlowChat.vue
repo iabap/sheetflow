@@ -1,37 +1,93 @@
 <script setup>
+import {requirementHint,excelSkillReport,retryAction,answerSupplement,composerEnter,genericDesignGoal,remainingQuestions,answered,answerRules,decisionTurn,canRecommend,combineRules,instructionText,explicitCells,explicitOutputs,namedCells} from './designConversation.js'
+import {assistantError,referenceProblem,requestHistory,traceLine,traceSummary} from './agentWorkspace.js'
 import {inject,computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
 import {useAgent} from '@copilotkit/vue/v2'
 import FlowIcon from './FlowIcon.vue'
+import AssistantRules from './AssistantRules.vue'
+import TrialReport from './TrialReport.vue'
+import ProposalImpact from './ProposalImpact.vue'
+import {calculationPlan,executionKey,effectiveRules,changeSet,targetOf,titleFor,sameTarget,protectedConflict,reviewRoute,impact} from './assistantReview.js'
 import WorkbookPreview from './WorkbookPreview.vue'
 import {api} from './api.js'
-import {nextRepair,healSummary,chatMessages,readChat,saveChat,sections,description,reviewChanges,clone,modes,layoutHints,layoutPrompt,projectedFields,suggestionProblem,matchDetailHeaders,resolveBindingSources,normalizeProposal,formatClarificationReply} from './flow.js'
+import {nextRepair,healSummary,chatMessages,readChat,saveChat,sections,description,reviewChanges,applyProposal,cumulativeProposal,hasEdits,clone,modes,layoutHints,layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources,normalizeProposal,formatClarificationReply} from './flow.js'
+const trace=ref([]),referenceInput=ref(null)
+function selectReference(file){
+  failure.value=referenceProblem(file)
+  if(file&&!failure.value)props.context.setReferenceFile(file)
+}
 const isAdmin=inject('isAdmin',false)
 const props=defineProps({context:Object,book:Object,requestId:Number,plan:Object,fields:Object,locked:Boolean})
 const emit=defineEmits(['apply','close','unauthorized'])
 const models=ref([]),modelId=ref(null)
-let loading
+const unavailable=computed(()=>!!modelId.value&&!models.value.some(m=>m.id===modelId.value))
+const unavailableHint='上次选择的模型已不可用，请先选择模型再发送。'
+let loading,loaded=false
 function loadModels(){
-  return loading??=api.models().then(list=>{
+  if(loading)return loading
+  const request=api.models().then(list=>{
+    if(closed||loading!==request)return false
+    loaded=true
     models.value=list
-    modelId.value=(list.find(m=>m.isDefault)||list[0])?.id||null
-  }).catch(e=>{failure.value=e.message;loading=null})
+    const previous=restored?.modelId
+    modelId.value=previous||(list.find(m=>m.isDefault)||list[0])?.id||null
+    if(unavailable.value)failure.value=unavailableHint
+    return true
+  }).catch(e=>{
+    if(!closed&&loading===request){
+      if(e.status===401)emit('unauthorized',e.message)
+      failure.value=e.message;loading=null
+    }
+    return false
+  })
+  return loading=request
 }
 onMounted(loadModels)
 const {agent}=useAgent({agentId:'designer'})
 const question=ref(''),busy=ref(false),failure=ref(''),proposal=ref(null),base=ref(''),messages=ref([])
-// Keep the agent history intact, including the exact coordinates it needs for follow-ups.
+// New designs send coordinates as evidence, separately from the user's requirements.
+const automaticGoal='请结合当前数据源与 Excel 模板，自动建议单元格标注与加工配置。'
+const processLabels={direct:'直接取值',subset:'筛选或排序，保留原字段',independent:'各表独立筛选或逐行计算',rows:'逐行加工，保留明细粒度',reshape:'重新分组或调整明细粒度'}
 const automaticIds=new Set()
-function displayMessages(history){
+const committed=ref([])
+function displayMessages(history,commit=false){
   messages.value=chatMessages(history).map(m=>automaticIds.has(m.id)
-    ? {...m,content:'请结合当前数据源与 Excel 模板，自动建议单元格标注与加工配置。'}
+    ? {...m,content:automaticGoal}
     : m)
+  if(commit){
+    committed.value=messages.value
+    agent.value.setMessages(clone(history))
+  }
 }
 const marks=computed(()=>proposal.value?.bindings||[])
 const columns=ref({}),oneClick=ref(false)
 const check=ref(null),checking=ref(false),replace=ref(false)
 const thread=ref(null),candidate=ref(null)
-const understood=ref([]),clarification=ref(null),answers=ref({})
-const healHistory=ref([]),phase=ref(''),elapsed=ref(0)
+const tab=ref('chat'),mode=ref('auto'),advanced=ref(null),route=ref(null),onlyEdit=ref(null)
+const settings=computed(()=>props.plan.assistantRules||{})
+const savedNotes=computed(()=>Array.isArray(settings.value.notes)?settings.value.notes.filter(n=>typeof n==='string').slice(-20):[])
+const understood=ref([...savedNotes.value]),clarification=ref(null),answers=ref({})
+const failedAttempt=ref(null),composer=ref(null),editingSupplement=ref(false)
+const replyFailed=computed(()=>failedAttempt.value?.modelReply&&!failure.value)
+const retry=computed(()=>editingSupplement.value?'':retryAction(failedAttempt.value,question.value,clarification.value))
+function retryLast(){
+  if(!retry.value||props.locked||busy.value||checking.value||unavailable.value)return
+  if(retry.value==='answers')submitAnswers()
+  else ask(retry.value==='automatic',{manualRetry:failedAttempt.value.typed})
+}
+function editLast(){
+  if(question.value||busy.value||checking.value||!failedAttempt.value?.typed)return
+  editingSupplement.value=true
+  question.value=failedAttempt.value.typed
+  composer.value?.focus()
+}
+function onComposerKey(event){
+  if(!composerEnter(event))return
+  event.preventDefault()
+  if(event.repeat||props.locked||busy.value||checking.value)return
+  if(question.value.trim()||clarification.value)ask()
+}
+const phases=ref([]),healHistory=ref([]),phase=ref(''),elapsed=ref(0),waiting=ref(false)
 const healing=computed(()=>busy.value&&healHistory.value.length>0)
 const progress=computed(()=>{
   if(checking.value)return '正在用你的文件试跑校验…'
@@ -39,164 +95,542 @@ const progress=computed(()=>{
     const {error,attempt}=healHistory.value.at(-1)
     return '试跑发现问题（'+error.slice(0,36)+'），助手正在自动修正（第 '+attempt+' / 2 次）…'
   }
+  if(trace.value.at(-1)?.tool==='test_plan'&&trace.value.at(-1).status==='error')
+    return '试算发现问题，助手正在自动修正…'
   return (phase.value||'正在分析表头与模板')+'…'
 })
-let closed=false
+let closed=false,activeRun
 const restored=readChat(props.context.chatKey)
 if(restored){
-  messages.value=restored.messages
-  understood.value=restored.understood
+  committed.value=messages.value=restored.messages
+  understood.value=combineRules(savedNotes.value,restored.understood)
   clarification.value=restored.clarification
   answers.value=restored.answers
-  agent.value.setMessages(clone(messages.value))
+  agent.value.setMessages(clone(committed.value))
+  const supplement=clarification.value?.supplement
+  if(typeof supplement==='string'){
+    // The submitted reply belongs in the transcript, not in the input or
+    // committed model history. It can still be edited or retried on reopen.
+    failedAttempt.value={automatic:false,typed:supplement}
+    const previous=clarification.value.submittedReply||supplement
+    if(previous)messages.value=[...committed.value,{role:'user',content:previous,id:crypto.randomUUID()}]
+  }
   onMounted(()=>showLatest())
 }
-watch([messages,understood,clarification,answers],()=>{
-  if(closed)return
-  saveChat(props.context.chatKey,messages.value.length||understood.value.length||clarification.value?
-    {messages:messages.value,understood:understood.value,clarification:clarification.value,answers:answers.value}:null)
+watch([messages,committed,understood,clarification,answers,modelId],()=>{
+  if(closed||!messages.value.length&&!understood.value.length&&!clarification.value)return
+  // Remember the selected model even if the very first turn failed.
+  saveChat(props.context.chatKey,{messages:committed.value,understood:understood.value,clarification:clarification.value,
+    answers:answers.value,modelId:modelId.value})
 },{deep:true})
 function clearChat(){
   agent.value.setMessages([])
   agent.value.setState({})
   automaticIds.clear()
-  messages.value=[];understood.value=[];healHistory.value=[]
+  verified.value=null
+  failedAttempt.value=null
+  editingSupplement.value=false
+  trace.value=[]
+  committed.value=messages.value=[];understood.value=[...savedNotes.value];healHistory.value=[]
+  phases.value=[];onlyEdit.value=null;route.value=null;tab.value='chat';clearInspection()
   answers.value={};clarification.value=null;proposal.value=null;check.value=null
   question.value='';failure.value=''
   saveChat(props.context.chatKey,null)
 }
+watch(()=>props.plan,()=>{understood.value=[...savedNotes.value]},{flush:'post'})
 const reply=computed(()=>formatClarificationReply(clarification.value?.questions||[],answers.value))
+const unanswered=computed(()=>(clarification.value?.questions||[]).filter(q=>!answered(answers.value[q.id])))
 function toggleOption(q,option){
   const answer=answers.value[q.id]
   if(answer.selected.includes(option))answer.selected=answer.selected.filter(v=>v!==option)
   else answer.selected=q.multi?[...answer.selected,option]:[option]
-}
-const hasUnpickedRecommended=computed(()=>(clarification.value?.questions||[]).some(q=>{
-  const a=answers.value[q.id]
-  return q.options?.length>1&&a&&!a.selected.length&&!a.custom.trim()
-}))
-function pickRecommended(){
-  for(const q of clarification.value?.questions||[]){
-    const a=answers.value[q.id]
-    if(q.options?.length&&a&&!a.selected.length&&!a.custom.trim())a.selected=[q.options[0]]
+  if(q.localEvidence&&clarification.value?.submittedReply){
+    clarification.value.groupChoice=answer.selected[0]
+    if(answer.selected.length)answer.custom=''
   }
 }
-function submitAnswers(forcePropose=false){
-  const overrideContent=[reply.value,forcePropose?'请按当前已确认口径直接生成完整方案。':''].filter(Boolean).join('\n')
-  ask(false,{forcePropose,overrideContent})
+const groupIssue=computed(()=>{
+  const issue=proposal.value?.design?.groupingIssue
+  if(!check.value?.error||!issue?.options?.length)return null
+  const q=clarification.value?.questions.find(q=>q.localEvidence&&q.question===issue.question)
+  if(!q||!issue.options.every(option=>q.options.includes(option)))return null
+  return {id:q.id,options:issue.options,recommendedOption:issue.recommendedOption,reason:issue.reason}
+})
+const unchangedGroup=computed(()=>groupIssue.value&&!question.value.trim()&&!editingSupplement.value&&
+  [reply.value,clarification.value.supplement].filter(Boolean).join('\n')===clarification.value.submittedReply)
+function useGroup(option){
+  const issue=groupIssue.value
+  if(!issue||!issue.options.includes(option)||busy.value||checking.value||props.locked||outdated.value)return
+  answers.value[issue.id]={selected:[option],custom:''}
+  clarification.value.groupChoice=option
+  submitAnswers()
+}
+const recommendations=computed(()=>(clarification.value?.questions||[]).filter(canRecommend))
+const hasUnpickedRecommended=computed(()=>unanswered.value.some(canRecommend))
+function pickRecommended(){
+  for(const q of unanswered.value)if(canRecommend(q))answers.value[q.id].selected=[q.recommendedOption]
+}
+function submitAnswers(fillDefaults=false){
+  if(fillDefaults)pickRecommended()
+  if(unanswered.value.length)return
+  ask()
 }
 async function showLatest(){
   await nextTick()
   if(!thread.value)return
-  const card=!busy.value&&thread.value.querySelector('.clarify-card')
-  const bottom=thread.value.scrollHeight-thread.value.clientHeight
-  thread.value.scrollTop=card?Math.min(bottom,card.offsetTop-4):bottom
+  const panel=thread.value
+  const target=panel.querySelector('.failure')||panel.querySelector('.group-recovery,.check .bad')||
+    (!busy.value&&!checking.value&&clarification.value&&panel.querySelector('.excel-check,.clarify-card'))
+  const bottom=panel.scrollHeight-panel.clientHeight
+  panel.scrollTop=target?Math.min(bottom,target.offsetTop-6):bottom
 }
-const previewKey=computed(()=>JSON.stringify([props.plan,props.fields,props.context.version]))
+watch(failure,value=>{if(value)showLatest()})
+const referenceVersion=ref(0)
+watch(()=>props.context.referenceFile,()=>{referenceVersion.value++;trace.value=[]})
+const previewKey=computed(()=>JSON.stringify([executionKey(props.plan),props.fields,props.context.version,referenceVersion.value]))
+// Keep a verified suggestion in memory only. Follow-ups use its exact plan and
+// columns without changing the editor until the user clicks Apply.
+const verified=ref(null)
+// Collapsing the sidebar only unmounts the UI. Retain the last trial in this
+// editor session, never in web storage or a different project's chat.
+const memory=props.context.memory
+if(memory?.current?.key===previewKey.value){
+  const saved=memory.current
+  verified.value=saved.verified
+  question.value=saved.question
+  onlyEdit.value=saved.onlyEdit
+  mode.value=saved.mode||'auto'
+  advanced.value=saved.advanced||null
+  route.value=saved.route
+  if(!clarification.value)failedAttempt.value=saved.failed
+  if(verified.value&&!clarification.value&&!failedAttempt.value){
+    base.value=previewKey.value
+    proposal.value=verified.value.proposal
+    check.value=verified.value.check
+    columns.value=verified.value.columns
+    oneClick.value=verified.value.oneClick
+    replace.value=verified.value.replace
+  }
+}
+if(memory)memory.current=null
+onBeforeUnmount(()=>{
+  if(memory)memory.current={key:previewKey.value,verified:verified.value,question:question.value,
+    failed:failedAttempt.value,onlyEdit:onlyEdit.value,mode:mode.value,advanced:advanced.value,route:route.value}
+})
+watch(previewKey,()=>{
+  onlyEdit.value=null;clearInspection();phases.value=[];route.value=null
+  verified.value=null
+  if(!clarification.value)failedAttempt.value=null
+},{flush:'sync'})
+function rememberVerified(run){
+  verified.value={proposal:proposal.value,check:check.value,columns:columns.value,
+    before:run.before||props.plan,previousTrial:run.previousTrial||props.context.current,locks:verified.value?.locks,
+    replace:replace.value,oneClick:oneClick.value,plan:applyProposal(props.plan,patch.value),
+    history:clone(agent.value.messages),confirmed:clone(understood.value)}
+}
+function restoreVerified(){
+  const last=verified.value
+  if(!last||busy.value||checking.value||outdated.value)return
+  proposal.value=last.proposal;check.value=last.check;columns.value=last.columns
+  replace.value=last.replace;oneClick.value=last.oneClick
+  onlyEdit.value=null;phases.value=[];route.value=null
+  displayMessages(last.history,true)
+  understood.value=clone(last.confirmed)
+  clarification.value=null;answers.value={};trace.value=[];healHistory.value=[]
+  failedAttempt.value=null;editingSupplement.value=false;failure.value=''
+  showLatest()
+}
+function dismiss(){
+  clearInspection();onlyEdit.value=null;route.value=null;phases.value=[]
+  if(verified.value&&check.value?.error){restoreVerified();return}
+  proposal.value=null;check.value=null
+  verified.value=null;failedAttempt.value=null
+}
 const problem=b=>suggestionProblem(props.book,b,columns.value,marks.value,oneClick.value)
 const eligible=computed(()=>marks.value.filter(b=>!problem(b)))
-const unmarked=computed(()=>props.book?.sheets.map(s=>s.name).filter(name=>
-  ![...(props.plan.bindings||[]),...eligible.value].some(b=>b.sheet===name))||[])
-const pending=computed(()=>!!proposal.value?.split||marks.value.length||Object.keys(sections).some(k=>proposal.value?.[k]?.length))
+const mappingSummary=computed(()=>{
+  if(!props.book)return ''
+  const all=applyProposal(props.plan,patch.value).bindings||[]
+  const mapped=new Set(all.map(b=>b.sheet))
+  const kept=props.book.sheets.filter(s=>!mapped.has(s.name)).map(s=>s.name)
+  return '填充 '+mapped.size+' 张表'+(kept.length?' · 保留原样 '+kept.join('、'):'')
+})
+// The editable clarification stays on screen after a failed trial. The
+// newest proposal owns the evidence for that trial.
+const currentReply=computed(()=>proposal.value||clarification.value)
+const design=computed(()=>currentReply.value?.design)
+const excel=computed(()=>excelSkillReport(design.value?.skills))
+const needsReview=computed(()=>check.value?.trial?.report?.status==='REVIEW'||proposal.value?.referenceReview?.match===false||!!proposal.value?.ruleReview?.issues?.length||proposal.value?.ruleReview?.incomplete||!!proposal.value?.reviewNotes?.length||!!excel.value&&excel.value.status!=='done')
+const omittedCells=computed(()=>(design.value?.unfilled||[]).map(({at,reason})=>{
+  const [page,cell]=at.split('!')
+  const name=props.book?.sheets?.[Number(page.slice(1))-1]?.name
+  return {at:(name||page)+' · '+cell,reason}
+}))
+const stageCounts=computed(()=>new Map((design.value?.stages||[]).map(stage=>[stage.name,stage])))
+const interpretation=computed(()=>(currentReply.value?.understood||[]).filter(x=>!understood.value.includes(x)))
+const pending=computed(()=>hasEdits(proposal.value))
 const outdated=computed(()=>base.value!==previewKey.value)
 const patch=computed(()=>({...proposal.value,bindings:eligible.value,replaceOutputs:replace.value}))
 const review=computed(()=>reviewChanges(props.plan,patch.value))
 const visibleMarks=computed(()=>[...review.value.changed.bindings,...marks.value.filter(b=>problem(b))])
-const canApply=computed(()=>!!proposal.value?.split||eligible.value.length||Object.keys(sections).some(k=>proposal.value?.[k]?.length))
-async function verify(){
+const canApply=computed(()=>hasEdits(patch.value))
+const visiblePlan=computed(()=>verified.value?.plan||props.plan)
+const ruleItems=computed(()=>effectiveRules(visiblePlan.value))
+const locks=computed(()=>{
+  const selected=verified.value?.locks??settings.value.locks
+  return Array.isArray(selected)?selected.filter(k=>k&&ruleItems.value.some(r=>sameTarget(r,k))):[]
+})
+const pinned=computed(()=>Array.isArray(settings.value.pinned)?settings.value.pinned.filter(n=>understood.value.includes(n)):[])
+const reviewTrial=computed(()=>verified.value?.check?.trial||props.context.current)
+const latestReview=computed(()=>verified.value?.proposal||(!outdated.value&&currentReply.value)||props.context.appliedReview)
+const changes=computed(()=>verified.value&&!check.value?.error&&!outdated.value&&!checking.value?
+  impact(verified.value.before,verified.value.plan,verified.value.previousTrial,verified.value.check.trial):null)
+const changedTitle=computed(()=>verified.value&&changes.value?.naming?'本轮只改文件名':'本轮修改影响')
+// Publish only verified pending changes to the navigation. The tree and
+// its counts continue to represent the working draft until Apply.
+watch([changes,needsReview,busy],([value,caution,running])=>{
+  const steps=value&&!running?changeSet(props.plan,verified.value.plan):null
+  props.context.showReview(steps?{changes:steps.map(c=>({...c,...ruleItems.value.find(r=>sameTarget(c,r)),
+    pending:true,stage:stageCounts.value.get(c.name)})),caution}:null)
+},{immediate:true})
+onBeforeUnmount(()=>props.context.showReview(null))
+function clearInspection(){props.context.clearInspection?.()}
+function updateSettings(patch){
+  props.plan.assistantRules=clone({...settings.value,...patch})
+}
+function toggleLock(rule){
+  const index=locks.value.findIndex(l=>sameTarget(l,rule))
+  const updated=[...locks.value]
+  if(index<0)updated.push(targetOf(rule))
+  else updated.splice(index,1)
+  if(verified.value){
+    verified.value.locks=updated
+    // New or modified rules have no equivalent in the draft until Apply.
+    if(changeSet(props.plan,verified.value.plan).some(c=>sameTarget(c,rule)))return
+  }
+  const saved=Array.isArray(settings.value.locks)?settings.value.locks.filter(l=>l&&!sameTarget(l,rule)):[]
+  if(index<0)saved.push(targetOf(rule))
+  updateSettings({locks:saved})
+}
+function togglePin(note){
+  const next=pinned.value.includes(note)?pinned.value.filter(n=>n!==note):[...pinned.value,note]
+  updateSettings({pinned:next,notes:understood.value})
+}
+function editNote(i,text){
+  if(i>=0&&pinned.value.includes(understood.value[i]))return
+  const notes=[...understood.value]
+  if(i<0)notes.push(text)
+  else if(text)notes[i]=text
+  else notes.splice(i,1)
+  const auto=!!savedNotes.value.length&&props.plan.instructions===savedNotes.value.join('；').slice(0,2000)
+  understood.value=combineRules([],notes)
+  if(verified.value)verified.value.confirmed=clone(understood.value)
+  updateSettings({notes:understood.value})
+  if(auto)props.plan.instructions=understood.value.join('；').slice(0,2000)
+}
+function locate(target){
+  const rule=ruleItems.value.find(r=>sameTarget(r,target))||target
+  const pending=!!verified.value&&changeSet(props.plan,verified.value.plan).some(c=>sameTarget(c,rule))
+  props.context.locate({...rule,pending,stage:stageCounts.value.get(rule.name)})
+}
+async function requestEdit(rule,remove){
+  const label=titleFor(rule)
+  onlyEdit.value=remove?null:targetOf(rule)
+  failedAttempt.value=null;editingSupplement.value=false
+  const draft=question.value.trim()
+  question.value=(remove?'请移除'+label+'，调整必要的引用，保留其他配置。':'只修改'+label+'，')+draft
+  tab.value='chat'
+  await nextTick()
+  composer.value?.focus()
+}
+function startRun(){
+  const run={controller:new AbortController(),lastError:check.value?.error,lastDesign:proposal.value?.design}
+  activeRun=run
+  return run
+}
+const current=run=>!closed&&run===activeRun
+function finish(run){
+  if(!current(run))return
+  activeRun=null
+  if(run.attempt&&(run.attempt.modelReply||failure.value||check.value?.error))failedAttempt.value=run.attempt
+  if(check.value&&!check.value.error)failedAttempt.value=null
+  checking.value=busy.value=false
+  showLatest()
+}
+function keepTrialError(run){
+  if(!run.lastError)return
+  proposal.value={design:run.lastDesign}
+  replace.value=false
+  check.value={error:run.lastError}
+}
+function stopRun(timedOut=false){
+  const run=activeRun
+  if(!run)return
+  if(!loaded)loading=null
+  run.controller.abort()
+  if(busy.value)proposal.value=null
+  keepTrialError(run)
+  failure.value=timedOut?'连续 3 分钟没有新进度，已停止等待。草稿未修改。':'已停止本次请求，草稿未修改。'
+  finish(run)
+}
+async function verify(run){
+  if(outdated.value||closed)return
+  const standalone=!run
+  run??=startRun()
   check.value=null
-  if(!canApply.value||outdated.value||closed)return
   checking.value=true
-  try{check.value=await props.context.preview(patch.value)}
-  catch(e){
+  try{
+    if(eligible.value.length!==marks.value.length){
+      check.value={error:'有 '+(marks.value.length-eligible.value.length)+' 个标注无法写入，请核对上方标明的位置'}
+      return
+    }
+    if(!canApply.value)return
+    const conflict=protectedConflict(run.before||props.plan,applyProposal(props.plan,patch.value),locks.value,run.onlyEdit)
+    if(conflict){check.value={error:conflict,protected:true};return}
+    const result=await props.context.preview(patch.value)
+    if(current(run)){
+      check.value=result
+      if(standalone&&!outdated.value&&!result.error)rememberVerified(run)
+    }
+  }catch(e){
+    if(!current(run))return
     if(e.status===401)emit('unauthorized',e.message)
     check.value={error:e.message,transport:true}
-  }finally{checking.value=false;showLatest()}
+  }finally{
+    if(current(run))checking.value=false
+    if(standalone)finish(run)
+  }
 }
-const suggestion=computed(()=>props.book?'根据模板表头和当前数据源，帮我配置加工步骤并自动标注空白明细行和合计。':props.fields['计算未收款']?'增加一张未收款大于 0 的清单，保留原来的输出':'按第一张表的分类字段统计各组行数，增加一张汇总表')
-let timer
+const suggestion=computed(()=>props.book?'根据模板表头和当前数据源，帮我配置加工步骤并标注可填写的位置。':'结合当前数据源和已有规则，分析可生成的报表，先确认会影响结果的选择。')
+let timer,lastProgress
+watch([phase,checking],([label,trial])=>{
+  const title=trial?'用本次文件复算结果':label
+  if(title&&title!==phases.value.at(-1)?.title)phases.value.push({title,elapsed:elapsed.value})
+},{flush:'sync'})
+watch([phase,checking,()=>JSON.stringify(trace.value)],()=>{
+  lastProgress=Date.now()
+  waiting.value=false
+})
+watch(waiting,value=>{if(value)showLatest()})
 watch(()=>busy.value||checking.value,active=>{
   clearInterval(timer)
   elapsed.value=0
+  waiting.value=false
   if(active){
     const start=Date.now()
-    timer=setInterval(()=>{elapsed.value=Math.floor((Date.now()-start)/1000)},1000)
+    lastProgress=start
+    timer=setInterval(()=>{
+      const now=Date.now()
+      elapsed.value=Math.floor((now-start)/1000)
+      waiting.value=now-lastProgress>=30000
+      // The backend allows 150 seconds per design. Leave time for delivery
+      // and release the composer on a stalled connection without resending.
+      if(now-lastProgress>=180000)stopRun(true)
+    },1000)
   }
 })
-onBeforeUnmount(()=>{closed=true;clearInterval(timer);agent.value?.abortRun()})
-async function ask(automatic=false,{forcePropose=false,overrideContent=''}={}){
+onBeforeUnmount(()=>{closed=true;clearInterval(timer);activeRun?.controller.abort()})
+function showQuestions(card){
+  clarification.value=card
+  answers.value=Object.fromEntries(card.questions.map(q=>[q.id,{selected:[],custom:''}]))
+}
+async function ask(automatic=false,{manualRetry}={}){
   if(busy.value||checking.value)return
-  const content=automatic===true?layoutPrompt(props.book):overrideContent||question.value.trim()
+  if(unchangedGroup.value){showLatest();return}
+  const card=clarification.value
+  if(automatic===true&&card){showLatest();return}
+  if(card&&unanswered.value.length){
+    failure.value='请先回答上方问题，补充说明会一并提交。'
+    return
+  }
+  const previous=verified.value
+  const imported=!previous&&props.context.imported
+  let forcePropose=!!card
+  const fresh=imported&&!props.plan.steps?.length&&!props.plan.bindings?.length&&!props.plan.split
+  const extra=card?answerSupplement(card,question.value,editingSupplement.value):null
+  const typed=automatic===true?'':card?extra.supplement:
+    (manualRetry??answerSupplement({supplement:failedAttempt.value?.typed},question.value,editingSupplement.value).supplement)
+  const content=automatic===true?(fresh?automaticGoal:layoutPrompt(props.book)):
+    [reply.value,typed].filter(Boolean).join('\n')||(card?'请按当前已确认口径直接生成完整方案。':'')
   if(!content)return
-  if(content.length>2500){failure.value='回答超过 2500 字，请分次提交。';return}
-  const a=agent.value
+  if(content.length>2500){failure.value='回答超过 2500 字，请精简补充说明。';return}
+  const confirmed=card?combineRules(understood.value,[...answerRules(card.questions,answers.value),...pinned.value]):[...understood.value]
+  if(card){
+    if(typed!==card.supplement)delete card.groupChoice
+    card.supplement=typed
+    card.latestSupplement=extra.latestSupplement
+    card.submittedReply=content
+  }
+  const run=startRun()
+  run.attempt={automatic:automatic===true,typed}
+  run.onlyEdit=onlyEdit.value
+  run.before=calculationPlan(previous?.plan||props.plan)
+  run.previousTrial=previous?.check.trial||props.context.current
+  phases.value=[]
+  route.value=reviewRoute({mode:mode.value,primary:modelId.value,advanced:advanced.value,plan:run.before,text:content,
+    reference:!!props.context.referenceFile,retry:!!failedAttempt.value})
+  tab.value='chat'
+  clearInspection()
+  // Dispatch owns this snapshot. Never clear the composer in a response
+  // callback: the next draft may already contain the same words.
+  if(!automatic)question.value=''
+  editingSupplement.value=false
+  failedAttempt.value=null
+  trace.value=[]
   busy.value=true;failure.value='';proposal.value=null;check.value=null;phase.value='';healHistory.value=[];replace.value=false
   base.value=previewKey.value
+  let workspaceId
   try{
-    await loadModels()
-    const token=await api.csrf()
-    a.headers={[token.headerName]:token.token}
-    const [plan,fields]=JSON.parse(base.value)
-    if(closed||outdated.value)return
-    const history=a.messages.slice(-16)
-    // The AG-UI text event only contains the introduction. Keep the questions for free-form replies.
-    if(clarification.value?.questions.length&&history.at(-1)?.role==='assistant'){
-      const prompts=clarification.value.questions.map((q,i)=>(i+1)+'. '+q.question+' '+(q.options||[]).join(' / '))
-      history[history.length-1]={...history.at(-1),content:[clarification.value.message,...prompts].join('\n')}
-    }
+    // Display immediately, including time spent loading models or uploading.
+    const a=agent.value.clone()
+    const history=requestHistory(a.messages,card)
     a.setMessages(history)
     const id=crypto.randomUUID()
     if(automatic===true)automaticIds.add(id)
     a.addMessage({role:'user',id,content})
-    if(!overrideContent)question.value=''
     displayMessages(a.messages)
     showLatest()
+    const ready=await loadModels()
+    if(!current(run))return
+    if(!ready||unavailable.value){
+      if(unavailable.value)failure.value=unavailableHint
+      keepTrialError(run)
+      return
+    }
+    if(route.value.deep&&advanced.value&&!models.value.some(m=>m.id===advanced.value)){
+      failure.value='复杂任务所选模型已不可用，请在核对设置中重新选择。'
+      return
+    }
+    route.value.modelId=route.value.deep&&advanced.value?advanced.value:modelId.value
+    const token=await api.csrf()
+    if(!current(run))return
+    if(outdated.value){failure.value='草稿已改变，请重新提问。';return}
+    a.headers={[token.headerName]:token.token}
+    const draft=clone(calculationPlan(props.plan)),draftFields=clone(props.fields)
+    const plan=previous?{...calculationPlan(previous.plan),instructions:draft.instructions}:draft
+    const fields=previous?.check.availableColumns||previous?.columns||draftFields
+    const fullLayout=!!card?.fullLayout||!!props.book&&(automatic===true||
+      imported&&!history.length&&genericDesignGoal(content))
+    const instructions=automatic===true?'':instructionText(card,answers.value,typed)
+    const hints=layoutHints(props.book)
+    const byLabel=fresh?namedCells(hints,instructions,card?.directives):card?.directives
+    const directives=explicitCells(props.book,instructions,byLabel)
+    const onlyOutputs=imported?explicitOutputs(instructions,card?.onlyOutputs):undefined
+    const layout=hints.map(h=>Object.hasOwn(directives,h.sheet)?{...h,directives:directives[h.sheet]}:h)
     const conversation=clone(a.messages)
+    phase.value='同步临时工作区'
+    workspaceId=await props.context.ensureWorkspace?.(run.controller.signal,previous?plan:undefined)
+    if(!current(run))return
+    phase.value=''
+    const newDesign=workspaceId&&fresh
+    const decisions=newDesign&&card?decisionTurn(card.questions,answers.value,typed):undefined
+    if(decisions&&card.latestSupplement)decisions.latestSupplement=card.latestSupplement
+    if(decisions&&card.groupChoice)decisions.groupChoice=card.groupChoice
+    // A turn is committed only after a clarification or a verified proposal.
+    // A failure leaves the original question card, answers and supplement editable.
+    function commit(){
+      displayMessages(a.messages,true)
+      if(card){
+        const change=proposal.value?.design?.updatedGroup
+        understood.value=change?confirmed.map(rule=>rule===change.question+' '+change.previous
+          ?change.question+' '+change.answer:rule):confirmed
+        clarification.value=null
+        answers.value={}
+      }
+    }
     let repair
-    while(!closed&&!outdated.value){
-      // Replay the same user turn for repairs. Only the final assistant reply enters chat history.
+    while(current(run)&&!outdated.value){
       a.setMessages(clone(conversation))
-      a.setState({plan,fields,fieldEnums:props.context.fieldEnums,modelId:modelId.value,layout:layoutHints(props.book),
-        confirmed:[...understood.value],forcePropose:forcePropose||!!repair,repair})
-      await a.runAgent({}, {onStateChanged:({state})=>{
+      // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
+      a.setState(clone({workspaceId:repair?undefined:workspaceId,fullLayout,imported,
+        designVersion:newDesign&&!repair?1:undefined,
+        decisions,
+        plan,fields,fieldEnums:props.context.fieldEnums,modelId:route.value.modelId,layout,onlyOutputs,
+        locks:locks.value,lockedNotes:pinned.value,onlyEdit:run.onlyEdit||undefined,
+        deepReview:route.value.deep,modelReview:route.value.modelReview,
+        confirmed,forcePropose:forcePropose||!!repair,repair}))
+      await a.runAgent({abortController:run.controller}, {onStateChanged:({state})=>{
+        if(!current(run))return
+        if(state?.progress?.steps||state?.trace){
+          trace.value=state.trace||state.progress.steps
+          showLatest()
+        }
         if(state?.progress?.phase)phase.value=state.progress.phase
       }})
-      if(closed)return
+      if(!current(run))return
       if(outdated.value){failure.value='草稿已改变，请重新提问。';return}
       const res=a.state?.proposal
       if(!res)throw Error('未收到建议')
-      if(!repair&&Array.isArray(res.understood)&&res.understood.length)understood.value=res.understood
-      clarification.value=null
-      answers.value={}
-      const hasPatch=res.split||[...Object.keys(sections),'bindings'].some(k=>res[k]?.length)
+      if(res.failureKind==='modelReply'){
+        // No candidate exists. Keep the user's turn for editing/retry, without
+        // committing the failure or reviving a previous trial's error card.
+        run.attempt.modelReply=true
+        displayMessages(conversation)
+        trace.value=[]
+        return
+      }
+      const hasPatch=hasEdits(res)
       if(res.mode==='clarify'||!hasPatch){
-        if(repair){
-          check.value={error:res.message||repair.error}
+        if(res.trialError){
+          check.value={error:res.trialError}
           replace.value=false
-          proposal.value={}
-        }else if(res.questions?.length){
-          clarification.value={message:res.message,questions:res.questions}
-          answers.value=Object.fromEntries(res.questions.map(q=>[q.id,{selected:[],custom:''}]))
-        }else if(res.mode==='clarify')clarification.value={message:res.message,questions:[]}
+          proposal.value={design:res.design,generatedBy:res.generatedBy,errorCode:res.errorCode,referenceReview:res.referenceReview}
+        }else if(!repair&&!forcePropose&&res.mode==='clarify'){
+          const questions=remainingQuestions(res.questions||[],confirmed)
+          if(res.questions?.length&&!questions.length){
+            forcePropose=true
+            continue
+          }
+          commit()
+          showQuestions({message:res.message,questions,generatedBy:res.generatedBy,understood:res.understood,design:res.design,referenceReview:res.referenceReview,fullLayout,directives,onlyOutputs})
+          return
+        }else{
+          keepTrialError(run)
+          if(res.design)proposal.value={design:res.design}
+          // The server can report a model error in a normal SSE response.
+          // Show it once, below the editable card, outside the next turn's history.
+          failure.value=forcePropose&&res.questions?.length?'已保留你的回答。助手没有给出可试算的方案，草稿未修改。':
+            res.message||'助手没有给出可试算的方案，草稿未修改。'
+          displayMessages(conversation)
+          return
+        }
         displayMessages(a.messages)
         return
       }
       try{
-        const response=normalizeProposal(res,plan,fields)
+        const compiled=res.design?.version===1
+        const response=res.namingOnly&&plan.split?
+          {...res,split:{...plan.split,pattern:res.split.pattern}}:compiled?res:normalizeProposal(res,plan,fields)
         columns.value=projectedFields(plan,fields,response)
-        oneClick.value=automatic===true
-        const resolved=resolveBindingSources(plan,columns.value,response)
-        proposal.value=oneClick.value?matchDetailHeaders(props.book,columns.value,plan,resolved):resolved
-        replace.value=props.context.imported&&!!proposal.value.outputs?.length
-        await verify()
+        oneClick.value=fullLayout
+        const change=compiled?response:resolveBindingSources(plan,columns.value,response,automatic===true&&!fresh?layout:[])
+        proposal.value=previous?cumulativeProposal(draft,plan,change):change
+        if(previous&&!hasEdits(proposal.value)){
+          verified.value=null
+          proposal.value=null
+          a.addMessage({id:crypto.randomUUID(),role:'assistant',content:'修改后的配置与当前草稿一致，无需再次应用。'})
+          commit()
+          return
+        }
+        replace.value=previous?!!proposal.value.replaceOutputs:imported&&!!change.outputs?.length
+        await verify(run)
       }catch(e){
-        proposal.value={}
+        if(!current(run))return
+        proposal.value={design:res.design}
         replace.value=false
         check.value={error:e.message}
       }
-      const next=nextRepair(healHistory.value,check.value?.error,outdated.value,closed||check.value?.transport)
+      if(!current(run)||outdated.value)return
+      if(check.value?.error){
+        run.lastError=check.value.error
+        run.lastDesign=proposal.value?.design
+      }
+      // A compiled design has already been checked on the server. Never send
+      // the complete plan back through the old unstructured repair path.
+      const next=res.design?.version===1||check.value?.protected?null:nextRepair(healHistory.value,check.value?.error,false,check.value?.transport)
       if(!next){
-        if(!closed)displayMessages(a.messages)
+        if(check.value&&!check.value.error){commit();rememberVerified(run);onlyEdit.value=null}
+        else displayMessages(a.messages)
         break
       }
       healHistory.value.push(next)
@@ -208,19 +642,27 @@ async function ask(automatic=false,{forcePropose=false,overrideContent=''}={}){
       await showLatest()
     }
   }catch(e){
+    if(!current(run))return
     if(e.status===401)emit('unauthorized',e.message)
-    if(healHistory.value.length){proposal.value={};replace.value=false;check.value={error:healHistory.value.at(-1).error}}
-    failure.value='助手连接失败。可以继续手动配置，或稍后重试。'
-    if(automatic!==true&&!overrideContent)question.value=content
-  }finally{busy.value=false;showLatest()}
+    if(e.status===403&&workspaceId)props.context.forgetWorkspace?.(workspaceId)
+    keepTrialError(run)
+    failure.value=assistantError(e)
+  }finally{finish(run)}
 }
 function accept(){
   if(!check.value||check.value.error||outdated.value||checking.value)return
-  emit('apply',{...patch.value,instructions:understood.value.join('；')})
+  const conflict=protectedConflict(verified.value?.plan||props.plan,applyProposal(props.plan,patch.value),locks.value)
+  if(conflict){failure.value=conflict;return}
+  const assistantRules={notes:understood.value,locks:locks.value,pinned:pinned.value}
+  const metadata=Object.values(assistantRules).some(v=>v.length)||props.plan.assistantRules?{assistantRules}:{}
+  verified.value=null
+  emit('apply',{...patch.value,...metadata,instructions:understood.value.join('；').slice(0,2000)})
   proposal.value=null
 }
 watch(()=>props.requestId,id=>{
   if(!id||busy.value||checking.value)return
+  if(clarification.value){showLatest();return}
+  tab.value='chat'
   if(props.context.seed)question.value=props.context.seed
   if(!props.book&&!question.value.trim())return
   const automatic=!question.value.trim()
@@ -230,81 +672,172 @@ watch(()=>props.requestId,id=>{
 <template>
 <aside class="assistant">
   <div class="row"><h2><FlowIcon name="sparkle"/>模板助手</h2><button class="link clear" :disabled="busy||checking" @click="clearChat">清空对话</button><button class="link" @click="emit('close')">收起</button></div>
-  <div class="row model">
-    <select v-if="models.length>1" aria-label="当前模型" v-model="modelId" :disabled="busy"><option v-for="m in models" :key="m.id" :value="m.id">{{m.name}}</option></select>
+  <nav aria-label="助手功能" class="tabs">
+    <button v-for="[id,name] in [['chat','对话'],['rules','业务规则'],['audit','业务验收']]" :key="id" type="button" :aria-pressed="tab===id" @click="tab=id">
+      {{name}}<span v-if="id==='rules'&&ruleItems.length"> {{ruleItems.length}}</span><i v-if="id==='audit'&&(reviewTrial?.report?.status==='REVIEW'||latestReview?.ruleReview?.issues?.length||latestReview?.referenceReview?.match===false)" aria-label="待核对"></i>
+    </button>
+  </nav>
+  <AssistantRules v-if="tab==='rules'" :draft="plan" :plan="visiblePlan" :notes="understood" :locks="locks" :locked-notes="pinned"
+    :disabled="busy||checking||locked" :ideas="!outdated?(design?.rules||interpretation):[]" @locate="locate" @request="requestEdit" @lock="toggleLock" @note="editNote" @pin="togglePin"/>
+  <div v-if="tab==='audit'" class="audit-scroll">
+    <small>{{verified?'待应用方案 · 上次试算通过的结果':'当前草稿'}}</small>
+    <ProposalImpact v-if="changes" :value="changes" :title="changedTitle"/>
+    <TrialReport :report="reviewTrial?.report" :reference="latestReview?.referenceReview" :review="latestReview?.ruleReview"/>
+  </div>
+  <div class="row model" v-show="tab==='chat'">
+    <select v-if="models.length>1||unavailable" aria-label="当前模型" v-model="modelId" :disabled="busy" @change="failure=''">
+      <option v-if="unavailable" :value="modelId" disabled>请选择模型</option>
+      <option v-for="m in models" :key="m.id" :value="m.id">{{m.name}}</option>
+      <option v-if="!models.length" :value="null">本机 Ollama</option>
+    </select>
     <span class="local" v-else>{{models[0]?.name||'本机 Ollama'}}</span>
+    <select v-model="mode" aria-label="核对方式" :disabled="busy||checking">
+      <option value="auto">自动核对</option><option value="standard">常规核对</option><option value="deep">深入复核</option>
+    </select>
     <a v-if="isAdmin" href="#settings">模型设置</a>
   </div>
-  <small>发送配置、表头、模板短标签与对话，不发送源表数据行</small>
-  <details><summary>长期规则 · 随模板保存</summary><label>每次都要遵守的处理要求
-    <textarea v-model="plan.instructions" :disabled="locked" rows="3" placeholder="描述角色、目标和业务约束，随模板保存" maxlength="2000"></textarea>
+  <div class="row reference" v-show="tab==='chat'">
+    <input hidden type="file" ref="referenceInput" accept=".xlsx,.zip" @change="selectReference($event.target.files[0]);$event.target.value=''">
+    <button class="link" :disabled="busy||checking" @click="referenceInput.click()">参考成品{{context.referenceFile?' · 更换':' ＋'}}</button>
+    <span v-if="context.referenceFile" :title="context.referenceFile.name">{{context.referenceFile.name}}</span>
+    <button v-if="context.referenceFile" class="link" :disabled="busy||checking" aria-label="清除参考成品" @click="context.setReferenceFile(null)">×</button>
+  </div>
+  <small v-show="tab==='chat'">模型可见配置、表头、短标签、结构统计、部分代码值和对话，不发送源表数据行</small>
+  <details v-show="tab==='chat'"><summary>长期规则与核对设置</summary>
+    <label v-if="models.length>1||advanced">复杂任务模型
+      <select aria-label="复杂任务模型" v-model="advanced" :disabled="busy||checking">
+        <option :value="null">沿用当前模型</option>
+        <option v-for="m in models" :key="m.id" :value="m.id">{{m.name}}</option>
+      </select>
+    </label>
+    <p>自动核对会在跨表、比对成品或重试时增加本地检查。指定复杂任务模型后，这类任务会交给它设计并复核。深入复核会额外请求一次模型检查配置。</p><label>每次都要遵守的处理要求 · 随模板保存
+    <textarea v-model="plan.instructions" :disabled="locked||busy||checking" rows="3" placeholder="描述角色、目标和业务约束，随模板保存" maxlength="2000"></textarea>
   </label></details>
-  <div ref="thread" class="thread" aria-live="polite">
+  <div v-show="tab==='chat'" ref="thread" class="thread" aria-live="polite">
     <p v-for="m in messages.slice(-16)" :key="m.id" :class="{user:m.role==='user'}">{{m.content}}</p>
 
-    <p v-if="failure" class="bad">{{failure}}</p>
+    <details v-if="!busy&&design?.goal" class="interpretation design-summary">
+      <summary>助手理解 · {{design.scope==='split'?'按组分文件':design.scope==='single'?'单个工作簿':'文件范围待确认'}}</summary>
+      <p>{{design.goal}}</p>
+      <p v-if="processLabels[design.process]">加工范围 · {{processLabels[design.process]}}</p>
+      <ul v-if="design.rules?.length"><li v-for="(rule,i) in design.rules" :key="i">{{rule}}</li></ul>
+      <p v-if="design.corrections?.length">局部修正过{{design.corrections.join('、')}}</p>
+    </details>
+    <details v-else-if="!busy&&interpretation.length" class="interpretation">
+      <summary>助手理解 · 待核对</summary>
+      <ul><li v-for="(rule,i) in interpretation" :key="i">{{rule}}</li></ul>
+    </details>
     <details v-if="understood.length" class="confirmed" open>
       <summary>已确认口径（{{understood.length}} 项）</summary>
       <ul>
         <li v-for="(rule,i) in understood" :key="i">
           <span>{{rule}}</span>
-          <button class="link" aria-label="移除此口径" :disabled="busy||checking" @click="understood.splice(i,1)">×</button>
+          <button class="link" aria-label="移除此口径" :disabled="busy||checking||pinned.includes(rule)" @click="editNote(i,'')">×</button>
         </li>
       </ul>
     </details>
+    <details v-if="!busy&&!replyFailed&&excel" class="excel-check" :class="excel.status">
+      <summary>Excel 核对 · {{excel.summary}}</summary>
+      <section v-for="(item,index) in excel.items" :key="index">
+        <header><strong>{{item.name}}</strong><span :class="item.status">{{item.label}}</span></header>
+        <p v-if="item.summary">{{item.summary}}</p>
+        <ul v-if="item.details.length">
+          <li v-for="(detail,i) in item.details" :key="i">{{detail}}</li>
+        </ul>
+      </section>
+    </details>
     <div v-if="clarification?.questions.length" class="clarify-card">
+      <small v-if="clarification.generatedBy" class="model-origin">{{clarification.questions.some(q=>q.localEvidence)?'本地统计与 '+clarification.generatedBy+' 分析':'由 '+clarification.generatedBy+' 生成'}}</small>
       <div class="clarify-head">
         <b class="clarify-title">请确认关键口径 · {{clarification.questions.length}} 项</b>
-        <button v-if="hasUnpickedRecommended" type="button" class="link rec-all" :disabled="busy||checking" @click="pickRecommended">采纳全部推荐</button>
+        <button v-if="recommendations.length" type="button" class="rec-all" :disabled="busy||checking||!hasUnpickedRecommended"
+          @click="pickRecommended">{{hasUnpickedRecommended?'一键采纳推荐':'已保留当前选择'}}</button>
       </div>
+      <p class="clarify-status" role="status">{{unanswered.length?'还需确认 '+unanswered.length+' 项':'已全部回答'}} · 提交后直接试算</p>
+      <p v-if="hasUnpickedRecommended" class="rec-hint">一键采纳只补齐带推荐的未答项，保留手动选择。</p>
       <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" role="group" :aria-label="q.question">
         <b>{{idx+1}}. {{q.question}}</b> <small v-if="q.multi">（可多选）</small>
+        <p v-if="q.localEvidence" class="muted">组数来自本地统计，已排除空值。若另一张表没有对应列，请一并说明明细如何分配。</p>
         <div class="options" v-if="q.options?.length">
-          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :disabled="busy||checking"
-            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span v-if="answers[q.id].selected.includes(option)" class="opt-check" aria-hidden="true">✓</span><span>{{option}}</span><em v-if="i===0&&q.options.length>1&&!/推荐|建议/.test(option)" class="rec-tag" aria-hidden="true">推荐</em></button>
+          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :class="{recommended:option===q.recommendedOption&&canRecommend(q)}" :disabled="busy||checking"
+            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span v-if="answers[q.id].selected.includes(option)" class="opt-check" aria-hidden="true">✓</span><span>{{option}}</span><em v-if="option===q.recommendedOption&&canRecommend(q)" class="rec-tag" aria-hidden="true">推荐</em></button>
         </div>
-        <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)">
+        <small v-if="q.reason" class="reason" :class="{evidence:canRecommend(q)}">{{q.reason}}</small>
+        <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)" @keydown.enter="onComposerKey">
       </div>
       <div class="review-actions">
-        <button class="primary" :disabled="busy||checking||!reply" @click="submitAnswers()">提交回答</button>
-        <button :disabled="busy||checking" @click="submitAnswers(true)">按当前理解直接生成方案</button>
+        <button class="primary" :disabled="busy||locked||checking||unanswered.length>0||!!unchangedGroup" @click="submitAnswers()">提交回答</button>
+        <button v-if="unanswered.length&&unanswered.every(canRecommend)" :disabled="busy||locked||checking" @click="submitAnswers(true)">用推荐补齐并试算</button>
       </div>
     </div>
     <button v-else-if="clarification" :disabled="busy||checking" @click="submitAnswers(true)">按当前理解直接生成方案</button>
+    <div v-if="route&&!busy&&!checking" class="route">{{route.deep?(route.modelReview?'深入复核':'加强本地核对'):'常规核对'}} · {{route.reason}} · {{models.find(m=>m.id===route.modelId)?.name}}</div>
+    <details v-if="phases.length&&!busy&&!checking" class="phase-history">
+      <summary>本次处理过程 · {{phases.length}} 个阶段</summary>
+      <div v-for="(p,i) in phases" :key="i"><time>{{p.elapsed}}s</time> {{p.title}}</div>
+    </details>
+    <details class="trace" v-if="!busy&&trace.length">
+      <summary>{{traceSummary(trace,!!check&&!check.error)}}</summary>
+      <div v-for="step in trace" :key="step.id" :class="{earlier:step.status==='error'}">{{traceLine(step)}}</div>
+    </details>
     <div v-if="!busy&&proposal&&(pending||check?.error)" class="proposal">
-      <h3>建议修改 · 尚未应用</h3>
+      <small v-if="proposal.generatedBy" class="model-origin">由 {{proposal.generatedBy}} 生成</small>
+      <h3>{{pending?'建议修改 · 尚未应用':groupIssue?'请选择明细分配方式':'请核对试算问题'}}</h3>
       <div class="diff" v-if="review.changed.split">
         <b>按 {{proposal.split.input}} · {{proposal.split.field}} 分别生成 Excel</b>
+        <button type="button" class="link jump" @click="locate({type:'pattern'})">定位</button>
         <p>文件名 {{proposal.split.pattern||'{序号}_{分组}'}}</p>
         <p v-for="(field,name) in proposal.split.keys" :key="name">{{name}} 对应 {{field}}</p>
       </div>
       <template v-for="(label,key) in sections" :key="key">
         <div class="diff" v-for="(s,i) in review.changed[key]" :key="i">
           <b>{{plan[key].some(x=>key==='outputs'?x.sheet===s.sheet:x.name===s.name)?'修改':'新增'}}{{label}} · {{s.name||s.sheet}}</b>
+          <button type="button" class="link jump" @click="locate({type:key.slice(0,-1),name:s.name||s.sheet,title:s.name||s.sheet,text:description(s)})">定位</button>
           <p>{{description(s)}}</p>
+          <small v-if="key==='steps'&&stageCounts.has(s.name)" class="step-count">本地试算 {{stageCounts.get(s.name).rows}} 行 · {{stageCounts.get(s.name).columns}} 列</small>
         </div>
       </template>
       <div class="diff" v-for="(b,i) in visibleMarks" :key="'binding'+i">
         <b>{{b.sheet}} · {{b.cell}}</b>
+        <button type="button" class="link jump" @click="locate({type:'binding',name:b.sheet,cell:b.cell})">定位</button>
         <p>{{b.input}} · {{b.field}} → {{modes[b.mode]}}</p>
         <p class="bad" v-if="problem(b)">跳过 · {{problem(b)}}</p>
       </div>
+      <p v-for="name in proposal.remove?.steps" :key="name">移除加工步骤 · {{name}}</p>
+      <p v-for="b in proposal.remove?.bindings" :key="b.sheet+b.cell">移除标注 · {{b.sheet}} {{b.cell}}</p>
+      <p v-if="proposal.remove?.split">取消分文件，保留单个工作簿</p>
+      <p v-if="proposal.stepOrder">步骤顺序 · {{proposal.stepOrder.join(' → ')}}</p>
       <p v-for="s in review.removed" :key="s.sheet">移除原输出表 · {{s.sheet}}</p>
       <details v-if="review.kept.length"><summary>沿用原有配置 · {{review.kept.length}} 项</summary>{{review.kept.join('、')}}</details>
-      <p v-if="unmarked.length" class="bad">尚无标注的工作表有「{{unmarked.join('」「')}}」。可补充起始格、取值字段或计算方式后再提问。</p>
+      <p v-if="pending&&mappingSummary">{{mappingSummary}}</p>
+      <details v-if="pending&&omittedCells.length" class="omissions">
+        <summary>保留原样的位置 · {{omittedCells.length}} 处</summary>
+        <p v-for="item in omittedCells" :key="item.at">{{item.at}}　{{item.reason}}</p>
+      </details>
       <p v-if="outdated">草稿已改变，请重新提问。</p>
-      <label v-if="context.imported&&proposal.outputs?.length" class="replace"><input type="checkbox" v-model="replace" :disabled="checking||outdated" @change="verify">仅保留建议中的输出表</label>
-      <div v-if="!outdated&&!checking" class="check">
+      <label v-if="!clarification&&context.imported&&proposal.outputs?.length&&!proposal.remove&&!proposal.replaceOutputs" class="replace"><input type="checkbox" v-model="replace" :disabled="checking||outdated" @change="verify()">仅保留建议中的输出表</label>
+      <ProposalImpact v-if="changes" :value="changes" :title="changedTitle"/>
+      <div v-if="!outdated&&!checking" class="check" :class="{caution:needsReview}">
         <details class="heals" v-if="healHistory.length">
           <summary>{{healSummary(healHistory,!!check?.error)}}</summary>
           <p v-for="entry in healHistory" :key="entry.attempt">第 {{entry.attempt}} 次 · {{entry.error}}</p>
         </details>
-        <template v-if="check?.error">
+        <div v-if="groupIssue" class="group-recovery">
+          <p role="status">{{check.error}}</p>
+          <p>选择下方方案会替换原分组回答并重新试算，其他回答保留。</p>
+          <button v-for="option in groupIssue.options" :key="option" type="button" :class="{recommended:option===groupIssue.recommendedOption}"
+            :disabled="locked||busy||checking||outdated||!!unanswered.length" @click="useGroup(option)"><strong v-if="option===groupIssue.recommendedOption">采纳推荐并试算 · </strong>{{option}}</button>
+          <small v-if="groupIssue.reason" class="evidence">{{groupIssue.reason}}</small>
+          <small>也可以在下方补充具体的分配规则后发送。</small>
+        </div>
+        <template v-else-if="check?.error">
           <p class="bad">试跑未通过 · {{check.error}}。当前方案未变。</p>
-          <button class="link" @click="question=messages.filter(m=>m.role==='user').at(-1)?.content||''">重新编辑上次要求</button>
         </template>
         <template v-else-if="check">
-          <b>试跑通过{{check.filled?' · 已验证版式填充':''}}</b>
+          <b>{{needsReview?'试跑完成 · 有待核对项':check.filled?'试跑通过 · 已验证版式填充':'试跑通过'}}</b>
+          <button class="link audit-open" @click="tab='audit'">查看业务验收<span v-if="check.trial?.report?.detailRows!=null"> · {{check.trial.report.detailRows}} 行明细</span> →</button>
+          <p v-for="issue in proposal.ruleReview?.issues" :key="issue" class="review-note">{{issue}}</p>
+          <p v-for="note in proposal.reviewNotes" :key="note" class="review-note">{{note}}</p>
           <div v-if="check.files">共 {{check.files}} 份文件 · 已预览第一份</div>
           <template v-if="!check.files||!check.filled">
             <div v-for="o in check.outputs" :key="o.sheet">{{o.sheet}}　{{check.files?'':o.before==null?'新增':o.before+' →'}} {{o.rows}} 行</div>
@@ -317,38 +850,78 @@ watch(()=>props.requestId,id=>{
       </dialog>
       <div class="review-actions">
         <button v-if="check?.workbook&&!outdated" @click="candidate.showModal()">预览建议结果</button>
-        <button class="primary" :disabled="busy||locked||checking||outdated||!canApply||!check||!!check.error" @click="accept">应用并试算</button>
-        <button class="link" :disabled="checking" @click="proposal=null">忽略</button>
+        <button v-if="!groupIssue&&proposal.errorCode!=='FORMULA_MISSING_COLUMN'" class="primary" :disabled="busy||locked||checking||outdated||!canApply||!check||!!check.error" @click="accept">应用并试算</button>
+        <button v-if="!(verified&&check?.error)" class="link" :disabled="checking" @click="dismiss">忽略</button>
       </div>
     </div>
+    <button v-if="verified&&!busy&&!checking&&(!pending||check?.error)" class="link restore" type="button" @click="restoreVerified">恢复上次试算通过的方案</button>
+    <div v-if="replyFailed" class="failure reply-failed" role="status">
+      <strong>助手这次没能生成方案</strong>
+      <p>文件和{{clarification?'回答':'要求'}}都已保留，无需重新上传。</p>
+      <button v-if="retry&&!unavailable&&!unanswered.length" type="button" class="primary"
+        :disabled="locked||busy||checking" @click="retryLast">重新生成</button>
+    </div>
+    <p v-else-if="failure" class="bad failure" role="alert">{{failure}}</p>
     <div v-if="busy||checking" class="live" role="status">
-      <span>{{progress}}</span><time>已用时 {{elapsed}}s</time>
+      <div><div v-if="route">{{models.find(m=>m.id===route.modelId)?.name}} · {{route.reason}}</div>
+        <span>{{progress}}</span>
+        <div class="trace" v-for="step in trace.slice(-2)" :key="step.id" :class="{earlier:step.status==='error'}">{{traceLine(step)}}</div>
+        <div v-if="waiting" class="waiting">已超过 30 秒没有新进度。可以继续等待，或停止后重试。</div>
+      </div><time>已用时 {{elapsed}}s</time>
     </div>
   </div>
-  <button v-if="!messages.length" class="prompt" @click="question=suggestion">{{suggestion}}</button>
-  <form @submit.prevent="ask()">
-    <textarea aria-label="给模板助手的要求" v-model="question" maxlength="2500" rows="3" placeholder="想合并哪些表，如何计算，输出什么？" @keydown.ctrl.enter.prevent="ask()"></textarea>
+  <button v-if="!messages.length&&tab==='chat'" class="prompt" @click="question=suggestion">{{suggestion}}</button>
+  <form v-show="tab==='chat'" @submit.prevent="!locked&&ask()">
+    <small v-if="onlyEdit">限改{{titleFor(onlyEdit)}} <button type="button" class="link" @click="onlyEdit=null">取消限制</button></small>
+    <small id="assistant-requirements" class="requirement-hint">{{requirementHint}}</small>
+    <button v-if="retry&&failedAttempt.typed&&!busy&&!checking" class="link edit-last" type="button" @click="editLast">{{clarification?'重新编辑补充说明':'重新编辑上次要求'}}</button>
+    <small v-if="editingSupplement">正在修改已提交的补充说明，发送后替换原文。</small>
+    <small v-else-if="failedAttempt?.typed&&!clarification">继续补充会带上上次要求。<button type="button" class="link" @click="failedAttempt=null;failure=''">不带上次要求</button></small>
+    <small v-else-if="verified&&!busy&&!checking">可继续修改上次试算通过的方案，应用后才会更新草稿。</small>
+    <textarea ref="composer" aria-label="给模板助手的要求" aria-describedby="assistant-requirements" v-model="question" maxlength="2500" rows="3" :placeholder="clarification?.supplement?'输入新的补充说明…':verified?'还想改哪一步、哪个条件或单元格？':'输入处理要求或补充说明…'" @keydown.enter="onComposerKey"></textarea>
     <div class="composer-foot">
-      <small>Ctrl+Enter 发送</small>
-      <button class="primary" :disabled="busy||locked||checking||!question.trim()">发送要求</button>
+      <button v-if="retry&&!replyFailed&&!groupIssue&&!unavailable&&!busy&&!checking" type="button" class="retry" :disabled="locked||!!unanswered.length" @click="retryLast">{{retry==='answers'?'重试本次回答':'重试上次要求'}}</button>
+      <small v-else>Enter 发送 · Shift+Enter 换行</small>
+      <button v-if="busy||checking" type="button" @click="stopRun()">停止</button>
+      <button v-else class="primary" :disabled="locked||!question.trim()">发送要求</button>
     </div>
   </form>
 </aside>
 </template>
 <style scoped>
+.tabs{display:grid;grid-template-columns:.8fr 1.3fr 1fr;border-bottom:var(--edge);gap:4px}
+.tabs button{position:relative;box-shadow:none;background:transparent;color:var(--secondary);border:0;border-radius:0;height:33px;padding:0 2px;font-size:13px}
+.tabs button[aria-pressed=true]{color:var(--green);font-weight:600;box-shadow:inset 0 -2px var(--green)}
+.tabs button span{margin-left:4px;font-size:11px;font-variant-numeric:tabular-nums}
+.tabs i{display:inline-block;margin:0 0 6px 4px;width:6px;height:6px;border-radius:50%;background:#bc710b}
+.audit-scroll{overflow:auto;min-height:0;padding:0 3px 10px}
+.audit-scroll>small{display:block;margin:0 4px 10px}
+.phase-history{line-height:1.8}
+.phase-history time{display:inline-block;font-variant-numeric:tabular-nums;min-width:34px}
+.route{font-size:12px;color:var(--secondary);margin:8px 0}
+.model select[aria-label="核对方式"]{width:96px;flex:none;padding-inline:6px}
+.model select[aria-label="当前模型"],.model .local{flex:1}
+.assistant button.jump{padding:0 4px;margin-left:5px;font-size:12px;height:auto}
+.assistant button.audit-open{display:block;font-size:12px;padding:0;height:26px}
 .model select,.model span{min-width:0;max-width:75%;height:30px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .model a{white-space:nowrap;color:var(--green);font-size:12px}
 .assistant{
-  min-width:0;padding:16px;display:flex;flex-direction:column;gap:12px;
+  min-width:0;padding:16px;display:flex;flex-direction:column;gap:9px;
   border-left:var(--edge);border-radius:0 0 12px;background:#fbfdfc;overflow-wrap:anywhere
 }
 .row,.row h2,.review-actions,.assistant .replace{display:flex;align-items:center;gap:8px}
 .row button{margin-left:auto}
 .row .clear+button{margin-left:0}
 .row .clear{font-size:12px;color:var(--secondary)}
+.reference span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.reference button{flex:none}
+.trace{font-size:12px;line-height:1.8;color:var(--green)}
+.trace .earlier,.trace.earlier{color:#805000}
 .live{display:flex;align-items:center;gap:8px;padding:10px;background:var(--soft);border-radius:8px;font-size:12px;color:#0f6b48}
 .live::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:currentColor;animation:pulse 1.6s ease-in-out infinite}
 .live time{flex:none;margin-left:auto;font-variant-numeric:tabular-nums}
+.live>div{min-width:0}
+.waiting{color:#805000;line-height:1.6;margin-top:5px}
 @keyframes pulse{50%{opacity:.35}}
 @media(prefers-reduced-motion:reduce){.live::before{animation:none}}
 .assistant .heals{color:inherit;margin:0 0 6px}
@@ -366,8 +939,23 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .thread{position:relative;flex:1;min-height:120px;max-height:min(60vh,680px);overflow:auto;padding:2px 3px 10px}
 .thread:empty{min-height:0}
 .thread p{white-space:pre-wrap}
+.design-summary p{margin:6px 0;line-height:1.6}
+.thread .excel-check{margin:8px 0;background:white;border:var(--edge);border-radius:9px;padding:0 10px;line-height:1.6}
+.excel-check summary{padding:9px 0;color:var(--ink);cursor:pointer}
+.excel-check section{border-top:var(--edge);padding:8px 0}
+.excel-check header{display:flex;gap:8px;align-items:baseline;justify-content:space-between;color:var(--ink)}
+.excel-check header span{flex:none;font-weight:550}
+.excel-check .done{color:var(--green)}
+.excel-check .review,.excel-check.review summary{color:#805000}
+.excel-check .error,.excel-check.error summary{color:#a3381c}
+.excel-check p,.excel-check ul{margin:4px 0 0}
+.excel-check ul{padding-left:17px}
+.step-count{display:block;margin-top:4px;font-variant-numeric:tabular-nums;color:var(--secondary)}
 .thread>p{margin:0 18px 10px 0;background:#f2f5f4;border-radius:12px 12px 12px 3px;padding:9px 12px;width:fit-content}
 .thread>p.user{margin:0 0 10px auto;max-width:calc(100% - 18px);background:#0f6b48;color:white;border-radius:12px 12px 3px 12px}
+.reply-failed{margin:10px 0 0;padding:12px;background:#f2f5f4;border-radius:12px 12px 12px 3px;line-height:1.6}
+.reply-failed p{margin:3px 0 0;color:var(--secondary)}
+.reply-failed button{margin-top:10px;min-height:34px;padding:0 14px}
 .thread .confirmed{background:#f2faf5;border:1px solid #cde4d7;border-radius:9px;margin:0 0 10px;padding:9px 11px}
 .confirmed summary{color:var(--green)}
 .confirmed ul{margin:6px 0 0;padding:0}
@@ -376,14 +964,25 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .confirmed li button.link{margin-left:auto;padding:0;width:24px;height:24px;flex:none;font-size:16px}
 .clarify-card{background:white;border:1px solid #d5e5dc;border-radius:10px;padding:13px;box-shadow:0 4px 12px rgba(15,107,72,.06)}
 .clarify-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.clarify-status{margin:6px 0 0;color:var(--secondary);font-size:12px}
 .clarify-title{display:inline-block;padding:3px 8px;background:var(--soft);color:var(--green);font-size:12px;border-radius:99px}
-.rec-all{font-size:12px;font-weight:600;color:var(--green)}
+.clarify-head .rec-all{min-height:30px;padding:4px 10px;font-size:12px;font-weight:600;color:white;background:var(--green);border-color:var(--green)}
+.clarify-head .rec-all:disabled{color:var(--secondary);background:var(--soft);border-color:transparent;opacity:1}
+.clarify-card .rec-hint{margin:5px 0;color:var(--green);font-size:12px}
+.model-origin,.reason{display:block;font-size:12px;overflow-wrap:anywhere;line-height:1.55;color:var(--secondary)}
+.model-origin{margin-bottom:6px}
+.reason{margin-top:5px}
+.interpretation{margin:8px 0;overflow-wrap:anywhere}
+.interpretation ul{padding-left:18px;margin:6px 0;font-size:13px;line-height:1.6}
 .clarify-question{margin:12px 0;font-size:13px;line-height:1.6}
 .clarify-question small{color:var(--secondary)}
 .options{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
 .options button.opt-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
 .options .opt-chip .opt-check{font-weight:700;color:var(--green)}
-.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:#e4f5ec;color:var(--green);font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
+@media(prefers-reduced-motion:no-preference){.options button.opt-chip{transition:background-color .14s,border-color .14s}}
+.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:var(--green);color:white;font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
+.options button.opt-chip.recommended[aria-pressed=false],.thread .group-recovery button.recommended{background:#e9f8ef;border-color:#75b698;color:#105b3b}
+.clarify-question small.evidence,.group-recovery small.evidence{color:#176343}
 .options .opt-chip[aria-pressed=true]{background:var(--soft);border-color:var(--green);color:var(--green);font-weight:600}
 .options .opt-chip[aria-pressed=true] .rec-tag{background:var(--green);color:white}
 .clarify-question input{display:block;margin-top:7px;width:100%;min-width:0;height:32px;border:1px solid var(--border-input);padding:0 9px;border-radius:6px;font-size:12px}
@@ -395,16 +994,26 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .diff p{color:var(--secondary);margin-top:3px}
 .proposal>p,.proposal details{margin:6px 0}
 .check{margin:12px 0;padding:8px 10px;border-radius:7px;background:#edf9f2;color:#125e43}
+.check.caution{background:#fff7e5;color:#805000}
+.review-note{margin:5px 0}
 .check:has(.bad),.thread>p.bad{background:#fff3ed}
+.check:has(.group-recovery){background:#fff9ed;color:#664409}
+.group-recovery{display:grid;gap:8px;line-height:1.55}
+.group-recovery p{margin:0}
+.group-recovery button{height:auto;min-height:34px;padding:7px 9px;white-space:normal;text-align:left;line-height:1.5;color:var(--green);background:white;border:1px solid #bad7c8;overflow-wrap:anywhere}
+.group-recovery button:hover{background:var(--soft)}
 .review-actions{flex-wrap:wrap;gap:5px}
 .review-actions button{height:31px;padding:0 7px;font-size:12px}
 .assistant .prompt{font-size:12px;height:auto;text-align:left;padding:9px 12px;line-height:1.7;white-space:normal;color:var(--green);border-color:var(--accent-border);border-radius:9px}
 .assistant form{border:1px solid #cfd9d4;border-radius:10px;background:white;padding:8px;transition:border-color .14s,box-shadow .14s}
+.requirement-hint{display:block;padding:1px 4px 7px;margin-bottom:5px;border-bottom:var(--edge);color:var(--secondary);font-size:12px;line-height:1.55}
 .assistant form:focus-within{border-color:var(--green);box-shadow:0 0 0 3px rgba(15,107,72,.11)}
 .assistant form textarea,.assistant form textarea:focus{border:0;padding:3px 4px;box-shadow:none;outline:none;resize:none}
-.composer-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px}
+.composer-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px}
 .composer-foot small{font-size:11px;color:var(--muted)}
 .assistant form button{height:30px;padding:0 12px;font-size:12px}
+.assistant form .retry{color:var(--green);border-color:var(--accent-border);background:var(--soft)}
+.assistant form .edit-last{justify-self:start;padding:0 4px;height:auto;font-size:12px}
 .thread .bad{color:#a3381c}
 .candidate{margin:auto;width:min(960px,93vw);max-height:92vh;padding:18px;border:0;border-radius:12px;box-shadow:0 18px 60px rgba(16,32,25,.2);color:var(--ink)}
 .candidate :deep(.viewport){height:min(68vh,620px);max-height:none;min-height:0}

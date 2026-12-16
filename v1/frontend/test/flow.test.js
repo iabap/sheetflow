@@ -1,7 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {formatClarificationReply,normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,matchDetailHeaders,
+import {formatClarificationReply,normalizeProposal,applyProposal,reviewChanges,examples,rename,clone,newStep,description,layoutHints,bindingProblem,
   layoutPrompt,projectedFields,suggestionProblem,resolveBindingSources,emptyFilterError} from '../src/flow.js'
+
+test('automatic detail alignment requires a complete unique row of actual headers',()=>{
+  const plan={sources:[],steps:[],outputs:[]},fields={清单:['编号','科目','说明']}
+  const proposal={bindings:['A4','B4'].map((cell,i)=>({sheet:'登记',cell,input:'清单',mode:'rows',field:fields.清单[i]}))}
+  const map=detailTargets=>resolveBindingSources(plan,fields,proposal,[{sheet:'登记',detailTargets}])
+  const aligned=map({A4:'科目',B4:'说明'})
+  assert.deepEqual(aligned.bindings.map(b=>b.field),['科目','说明'])
+  assert.match(aligned.reviewNotes[0],/同名表头/)
+  for(const titles of [{A4:'科目',B4:'缺列'},{A4:'科目',B4:'科目'},{A4:'科目',B4:'说明',C4:'编号'}])
+    assert.deepEqual(map(titles).bindings,proposal.bindings)
+  assert.deepEqual(resolveBindingSources(plan,fields,proposal).bindings,proposal.bindings)
+})
 
 test('clarification replies combine options and notes in question order and omit unanswered items',()=>{
   const questions=[{id:'a',question:'拆分字段'},{id:'b',question:'文件命名'},{id:'c',question:'保留科目'},{id:'d',question:'备注'}]
@@ -43,6 +55,8 @@ test('agent receives short layout hints and cannot replace fixed labels or formu
   ]}]}
   const [h]=layoutHints(book)
   assert.deepEqual(h.labels,{A1:'商品'})
+  assert.deepEqual(h.fixedCells,['A2','B2'])
+  assert.doesNotMatch(JSON.stringify(h),/电话|1234567|1200/)
   assert.deepEqual(h.formulas,['B3'])
   assert.deepEqual(h.merges,[['A1',2,1]])
   assert.deepEqual(h.detailTargets,{})
@@ -80,15 +94,15 @@ test('proposals merge by sheet and address and preserve undo state',()=>{
   assert.deepEqual(next.bindings.map(b=>b.input),['建议补货','库存表','库存表'])
   assert.deepEqual(plan.bindings.map(b=>b.input),['商品','商品'])
 })
-test('automatic suggestions use exact headers and avoid a second total under a formula',()=>{
+test('header candidates do not overwrite or complete the model response, and existing totals stay protected',()=>{
   const row=(i,a,b)=>({cells:[a,b].map((text,j)=>({address:'AB'[j]+i,text,across:1,down:1}))})
   const sheet='采购建议',input='建议补货'
   const book={sheets:[{name:sheet,widths:[90,90],lines:[row(1,'商品','补货数量'),row(2,'',''),row(3,'合计','=SUM(B2:B2)'),row(4,'','')]}]}
   const failed={sheet,input,field:'货号',cell:'A2',mode:'rows'}
   const proposal={bindings:[failed]}
-  const result=matchDetailHeaders(book,{[input]:['货号','商品','补货数量']},examples.stock.plan,proposal)
+  const result=resolveBindingSources(examples.stock.plan,{[input]:['货号','商品','补货数量']},proposal)
   assert.match(layoutPrompt(book),/明细 A2\(商品\)、B2\(补货数量\)/)
-  assert.deepEqual(result.bindings.map(b=>[b.cell,b.field]),[['A2','商品'],['B2','补货数量']])
+  assert.deepEqual(result.bindings,[failed])
   assert.equal(proposal.bindings[0].field,'货号')
   assert.match(bindingProblem(book,{sheet,mode:'sum',cell:'B4'},true),/已有合计/)
 })

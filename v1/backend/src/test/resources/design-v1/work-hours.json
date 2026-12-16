@@ -1,0 +1,28 @@
+{
+  "request": "每个组一份登记表。只保留工时大于 1 的记录，按工时数值从高到低排列。A2、B2 逐行填写物料和工时，B3 合计工时。文件名用组名加“_登记”。",
+  "intent": {
+    "version": 1,
+    "goal": "分组生成按工时降序排列的登记表",
+    "scope": "split",
+    "process": "subset",
+    "rules": ["每个组一份文件", "仅保留工时大于 1 的原始行", "按工时数值降序，合计筛选后的工时"],
+    "questions": []
+  },
+  "work": {
+    "version": 1,
+    "steps": [
+      {"op":"filter", "name":"符合要求", "from":"S1", "column":"工时", "test":"gt", "value":"1"},
+      {"op":"sort", "name":"工时降序", "from":"符合要求", "column":"工时", "order":"numDesc"}
+    ]
+  },
+  "delivery": {
+    "version": 1,
+    "outputs": [],
+    "fills": [
+      {"at":"P1!A2", "from":"工时降序", "column":"物料", "mode":"rows"},
+      {"at":"P1!B2", "from":"工时降序", "column":"工时", "mode":"rows"},
+      {"at":"P1!B3", "from":"工时降序", "column":"工时", "mode":"sum"}
+    ],
+    "split": {"from":"工时降序", "by":"组", "pattern":"{分组}_登记"}
+  }
+}

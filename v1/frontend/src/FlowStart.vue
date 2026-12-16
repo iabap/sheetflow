@@ -1,10 +1,17 @@
 <script setup>
+import {referenceProblem} from './agentWorkspace.js'
+import {requirementHint} from './designConversation.js'
 import {author} from './platform.js'
 import {computed,inject,nextTick,ref,watch} from 'vue'
 import {api} from './api.js'
 import {examples,blank,masterGoal,clone} from './flow.js'
 import {sourceProblem,arrange,hasSameStructure,importPlan} from './flowImport.js'
 import WorkbookPreview from './WorkbookPreview.vue'
+const referenceFile=ref(null)
+function pickReference(file){
+  problem.value=referenceProblem(file)
+  if(file&&!problem.value)referenceFile.value=file
+}
 const handoff=inject('flowHandoff')
 const props=defineProps({code:String,saved:Array,busy:String})
 const emit=defineEmits(['begin','open','dirty','unauthorized'])
@@ -23,12 +30,13 @@ function setReuse(value){
   if([caseGoal,revisionGoal].includes(goal.value))goal.value=value?revisionGoal:caseGoal
 }
 function resetSample(){
-  if(sample.value)setReuse(false)
+  if(sample.value&&[caseGoal,revisionGoal].includes(goal.value))goal.value=''
+  reuse.value=false
   sample.value=false
 }
 const selected=computed(()=>rows.value.filter(r=>r.enabled))
 const canMerge=computed(()=>hasSameStructure(rows.value))
-const dirty=computed(()=>!!(rows.value.length||goal.value.trim()||layout.value||reading.value))
+const dirty=computed(()=>!!(rows.value.length||goal.value.trim()||layout.value||referenceFile.value||reading.value))
 const locked=computed(()=>!!props.busy||reading.value)
 const titles={master:'导入底稿 + SAP FBL5N 明细账 + master.xlsx · AI 自然语言配置全流程，预览 3 张表',sales:'合并两个月订单，关联回款与客户名册',stock:'筛选低库存商品，计算补货数量',confirmation:'合并部门底稿，按合同汇总开票金额',
   statement:'分组命名、两段动态明细，打包下载 3 份文件'}
@@ -94,11 +102,10 @@ async function stageMaster(){
     const files=await Promise.all(example.files.flat().map(([key,label])=>api.flowExample(props.code,key,label)))
     const file=await api.flowExample(props.code,'master','master')
     const inspected=await api.inspectLayout(props.code,file)
-    rows.value=[];layout.value={file,...inspected};goal.value=caseGoal
+    rows.value=[];layout.value={file,...inspected};goal.value='';referenceFile.value=null
     reading.value=false
     await read(files)
     sample.value=rows.value.length===files.length&&!problem.value
-    setReuse(false)
   }catch(e){fail(e)}
   finally{reading.value=false}
 }
@@ -107,7 +114,7 @@ function begin(ai){
     problem.value=''
     const inputs=rows.value.length?importPlan(rows.value):{plan:blank(),groups:[[]]}
     if(reuse.value)inputs.plan={...clone(examples.master.plan),sources:inputs.plan.sources}
-    emit('begin',{...inputs,layout:layout.value,goal:goal.value.trim(),ai,reference:reuse.value,sampleTitle:sample.value?examples.master.title:''})
+    emit('begin',{...inputs,referenceFile:referenceFile.value,layout:layout.value,goal:goal.value.trim(),ai,reference:reuse.value,sampleTitle:sample.value?examples.master.title:''})
   }catch(e){fail(e)}
 }
 </script>
@@ -169,21 +176,35 @@ function begin(ai){
           <button v-if="layout" class="link" @click="layout=null;resetSample()">移除版式</button>
         </div>
       </div>
+      <div class="options">
+        <div class="layout-info">
+          <span class="layout-tag">历史成品参考（可选）</span>
+          <strong v-if="referenceFile">{{referenceFile.name}} · {{Math.ceil(referenceFile.size/1024)}} KB</strong>
+          <small>在工作区比对，仅向模型发送结构和差异统计。</small>
+        </div>
+        <div class="layout-actions">
+          <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx,.zip" aria-label="添加历史成品" @change="pickReference($event.target.files[0]);$event.target.value=''">
+            {{referenceFile?'更换成品':'＋ 上传 .xlsx 或 .zip'}}</label>
+          <button v-if="referenceFile" class="link" @click="referenceFile=null;problem=''">移除成品</button>
+        </div>
+      </div>
       <p v-if="layout?.removed.length" class="bad">版式包含 {{layout.removed.length}} 个不支持的公式，导入后请检查被移除的位置。</p>
       <div v-if="sample" class="sample">
         <label><input type="checkbox" :checked="reuse" @change="setReuse($event.target.checked)"> 沿用案例的 9 步加工和 16 处标注</label>
-        <p>{{reuse?'助手会在预设规则上提出修改。取消勾选可让助手从空白方案开始。':'助手将根据表头、模板和要求重新设计方案，请逐项核对。'}}</p>
+        <p>{{reuse?'已选用案例规则。助手会在这些规则上提出修改。':'只加载了案例文件。留空可让模型根据文件分析，也可以自己填写要求。'}}</p>
+        <button v-if="!goal.trim()" class="link" type="button" @click="goal=reuse?revisionGoal:caseGoal">填入案例要求</button>
       </div>
       <label class="goal">
         <span>希望得到什么结果？<small>{{goal.length}} / 1300</small></span>
-        <textarea v-model="goal" aria-label="处理要求" rows="6" maxlength="1300" placeholder="例如：帮我用这两张表按模板给每个客户生成对账单（需求没想全也没关系，助手会先向你提问确认口径再生成方案）。"></textarea>
+        <small id="initial-requirements">{{requirementHint}}</small>
+        <textarea v-model="goal" aria-label="处理要求" aria-describedby="initial-requirements" rows="6" maxlength="1300" placeholder="例如，订单表和回款表按合同号匹配。只统计已到账的回款，按客户汇总后填入模板的「实收金额」列。"></textarea>
       </label>
       <p v-if="problem" role="alert" class="bad">{{problem}}</p>
       <div class="begin">
         <button :disabled="!selected.length&&(!layout||!!rows.length)" @click="begin(false)">{{layout&&!rows.length?'先查看模板':'手动配置'}}</button>
         <button class="primary" :disabled="!selected.length" @click="begin(true)">{{goal.trim()||layout?'让助手生成方案':'进入工作台'}}</button>
       </div>
-      <small>助手向所选模型发送要求、表头、版式短标签和配置，不发送源表明细。</small>
+      <small>助手会用所选模型生成建议，遇到影响结果的疑问时再集中确认。模型可见要求、配置、表头、版式短标签、结构统计和部分代码值，不发送源表数据行。</small>
     </fieldset>
   </section>
   <dialog v-if="preview" ref="previewDialog" :class="preview.book?'layout-preview':'source-preview'"
@@ -261,6 +282,7 @@ fieldset{padding:0;border:0;margin:24px 0 0;min-width:0}
 .goal{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;font-size:14px;font-weight:600;margin-top:18px;margin-bottom:16px}
 .goal span{display:flex;align-items:baseline;justify-content:space-between}
 .goal small{font-weight:400;color:var(--muted)}
+.goal>small{line-height:1.6;color:var(--secondary)}
 textarea{min-width:0;min-height:156px;max-height:360px;field-sizing:content;font-weight:400;font-family:inherit;font-size:14px;line-height:1.7;resize:vertical;width:100%;border:1px solid var(--border-input);border-radius:8px;padding:12px 14px}
 dialog{margin:auto;width:100%;max-width:min(980px,94vw);max-height:92vh;padding:clamp(12px,2vw,22px);border:0;border-radius:12px;color:var(--ink);box-shadow:0 18px 60px rgba(16,32,25,.2)}
 dialog::backdrop{background:#10271c66;backdrop-filter:blur(3px)}

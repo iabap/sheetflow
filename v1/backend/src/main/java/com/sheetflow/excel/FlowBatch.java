@@ -5,8 +5,10 @@ import java.math.BigDecimal;
 import java.nio.file.*;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.text.Normalizer;
 import java.util.*;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -23,6 +25,8 @@ public final class FlowBatch {
     public record Trial(List<FlowEngine.Sample> stages,List<FlowEngine.Sample> outputs,String error,
                         WorkbookView workbook,List<FileInfo> files,int index) implements FlowEngine.TrialResult {}
     private static final Pattern TOKEN=Pattern.compile("\\{([^{}]+)}");
+    private static final Pattern WIDTH=Pattern.compile("0?([1-9]|[1-5][0-9]|60)");
+    private static final Set<String> SPECIAL=Set.of("序号","分组","流水号");
     private static final Pattern INVALID=Pattern.compile("[\\p{Cc}\\p{Cf}<>:\"/\\\\|?*]");
     private static final Pattern RESERVED=Pattern.compile("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?$");
     private final List<FileInfo> files=new ArrayList<>();
@@ -38,7 +42,34 @@ public final class FlowBatch {
     }
     private final List<String> numbers;
     public List<String> numbers(){return numbers;}
+    public byte[] workbook(int index)throws IOException{
+        var group=groups.get(index);
+        return template==null?group.export():template.fill(group,bindings);
+    }
     public int size(){return files.size();}
+    List<FlowEngine> auditGroups(){return Collections.unmodifiableList(groups);}
+    public record HeaderCoverage(int empty,int mixed){}
+    /** Check the actual rows in each file without exposing a group or a cell value. */
+    public HeaderCoverage headerCoverage(FlowLayout.Binding binding){
+        int empty=0,mixed=0;
+        for(var group:groups){
+            group.checkCancelled();
+            if(!group.hasValue(binding))empty++;
+            if(group.hasMultipleValues(binding))mixed++;
+        }
+        return new HeaderCoverage(empty,mixed);
+    }
+    public int filesWithEmptyDetails(){
+        var bands=new LinkedHashMap<String,List<FlowLayout.Binding>>();
+        for(var mark:bindings)if("rows".equals(mark.mode()))
+            bands.computeIfAbsent(mark.sheet()+"!"+mark.cell().replaceAll("[A-Z]",""),k->new ArrayList<>()).add(mark);
+        int empty=0;
+        for(var group:groups){
+            group.checkCancelled();
+            if(bands.values().stream().anyMatch(band->band.stream().noneMatch(group::hasValue)))empty++;
+        }
+        return empty;
+    }
     public FlowBatch(FlowEngine engine,FlowEngine.Plan plan,FlowLayout template,java.util.function.IntFunction<List<String>> serials){
         this.template=template;
         bindings=plan.bindings();
@@ -47,14 +78,17 @@ public final class FlowBatch {
         String pattern=split.pattern()==null||split.pattern().isBlank()?"{序号}_{分组}":split.pattern().strip();
         var literal=TOKEN.matcher(pattern).replaceAll("");
         check(pattern.length()<=160&&!literal.contains("{")&&!literal.contains("}"),"请检查命名规则中的花括号，最多 160 个字符");
+        var tokens=new HashMap<String,NameToken>();
+        TOKEN.matcher(pattern).results().forEach(m->tokens.computeIfAbsent(m.group(1),
+                raw->NameToken.parse(raw,name->engine.hasColumn(split.input(),name))));
         var used=new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         var partition=engine.partition(plan,template!=null);
         numbers=serials.apply(partition.size());
-        check(!pattern.contains("{流水号}")||!numbers.isEmpty(),"请在导出设置中选择流水号规则");
+        check(!numbers.isEmpty()||tokens.values().stream().noneMatch(t->t.field().equals("流水号")),"请在导出设置中选择流水号规则");
         partition.forEach((key,group)->{
             String serial=numbers.isEmpty()?null:numbers.get(groups.size());
             group.serial(serial);
-            String filename=filename(pattern,split.input(),key,group,groups.size()+1,used,serial);
+            String filename=filename(pattern,tokens,split.input(),key,group,groups.size()+1,used,serial);
             var sums=new LinkedHashMap<String,BigDecimal>();
             if(template!=null)for(var b:bindings){
                 var values=group.values(b);
@@ -65,18 +99,56 @@ public final class FlowBatch {
         });
     }
 
-    private static String filename(String pattern,String input,String key,FlowEngine group,int n,Set<String> used,String serial){
+    // An exact legacy header such as "批次:02" wins over the formatting suffix.
+    private static String tokenName(String raw,Predicate<String> known){
+        int colon=raw.lastIndexOf(':');
+        return colon<0||known.test(raw)?raw:raw.substring(0,colon);
+    }
+    static Set<String> namingFields(String pattern,Predicate<String> known){
+        var result=new LinkedHashSet<String>();
+        TOKEN.matcher(Objects.toString(pattern,"")).results().map(m->tokenName(m.group(1),known))
+                .filter(name->!SPECIAL.contains(name)&&!name.isBlank()).forEach(result::add);
+        return result;
+    }
+    public static String localPattern(String pattern,Map<String,String> columns){
+        if(columns.isEmpty())return pattern;
+        return TOKEN.matcher(pattern).replaceAll(m->{
+            String raw=m.group(1),field=tokenName(raw,columns::containsKey);
+            String local=SPECIAL.contains(field)?field:columns.getOrDefault(field,field);
+            return Matcher.quoteReplacement("{"+local+raw.substring(field.length())+"}");
+        });
+    }
+    private record NameToken(String field,int width){
+        static NameToken parse(String raw,Predicate<String> known){
+            String field=tokenName(raw,known);
+            int width=field.equals("序号")?3:0;
+            if(field.length()!=raw.length()){
+                var digits=WIDTH.matcher(raw.substring(field.length()+1));
+                check(!field.isBlank()&&digits.matches(),"文件名补零位数应为 1 至 60，例如 {分组:02}");
+                width=Integer.parseInt(digits.group(1));
+            }
+            check(SPECIAL.contains(field)||known.test(field),"文件名引用了拆分主表中不存在的列，请核对列名「"+field+"」");
+            return new NameToken(field,width);
+        }
+        String format(String value){
+            // Identifiers are text. Never parse them as numbers or discard existing zeroes.
+            if(value.length()>=width||!value.matches("[0-9]+"))return value;
+            return "0".repeat(width-value.length())+value;
+        }
+    }
+    private static String filename(String pattern,Map<String,NameToken> tokens,String input,String key,FlowEngine group,int n,Set<String> used,String serial){
         var result=new StringBuilder();
         var matcher=TOKEN.matcher(pattern);
         int cursor=0;
         while(matcher.find()){
-            String token=matcher.group(1);
-            result.append(pattern,cursor,matcher.start()).append(switch(token){
-                case "序号" -> String.format(Locale.ROOT,"%03d",n);
+            var token=tokens.get(matcher.group(1));
+            String value=switch(token.field()){
+                case "序号" -> Integer.toString(n);
                 case "分组" -> key;
                 case "流水号" -> serial;
-                default -> group.groupValue(input,token);
-            });
+                default -> group.groupValue(input,token.field());
+            };
+            result.append(pattern,cursor,matcher.start()).append(token.format(value));
             cursor=matcher.end();
         }
         result.append(pattern.substring(cursor));

@@ -54,8 +54,14 @@ public final class FlowEngine {
         String error();
     }
     public record Preview(List<Sample> stages, List<Sample> outputs, String error, WorkbookView workbook) implements TrialResult {}
-    private record Data(Map<String,Object> values, List<Origin> origins, int count) {}
-    private record Table(List<String> fields, List<Data> rows, List<String> notes) {
+    // These markers are local to the engine. Labels and row counts cannot reliably
+    // identify a subtotal, or distinguish a fallback copy from an original row.
+    record Assignment(String step,int row,String group,boolean fallback) {}
+    record Data(Map<String,Object> values, List<Origin> origins, int count, boolean subtotal, Assignment assignment) {
+        Data(Map<String,Object> values,List<Origin> origins,int count){this(values,origins,count,false,null);}
+        Data withValues(Map<String,Object> values){return new Data(values,origins,count,subtotal,assignment);}
+    }
+    record Table(List<String> fields, List<Data> rows, List<String> notes) {
         Table(List<String> fields,List<Data> rows){this(fields,rows,List.of());}
         void check(String field) {
             require(field!=null && fields.contains(field),"找不到列「"+field+"」，请核对表头");
@@ -96,6 +102,7 @@ public final class FlowEngine {
     private int fileCount;
     public static final Set<String> COMPARISONS=Set.of("eq","ne","in","notIn","contains","empty","notEmpty","gt","gte","lt","lte");
     public static final Set<String> AGGREGATIONS=Set.of("sum","max","min","count","avg","first");
+    public static final Set<String> CALCULATIONS=Set.of("add","sub","mul","div","concat","coalesce");
     private static final MathContext EXCEL_PRECISION=new MathContext(15,RoundingMode.HALF_UP);
     private static final int MAX_ROWS=TabularReader.MAX_ROWS, MAX_ORIGINS=30;
     private static void require(boolean ok,String message) {
@@ -106,7 +113,7 @@ public final class FlowEngine {
                 "名称须为 1 至 80 个字符，首尾不能有空格");
         return s;
     }
-    private static String display(Object v) {
+    static String display(Object v) {
         return v instanceof BigDecimal d ? d.stripTrailingZeros().toPlainString() : Objects.toString(v,"");
     }
     private boolean cleanableNumber;
@@ -115,7 +122,7 @@ public final class FlowEngine {
         return value.replaceAll("[\\p{javaWhitespace}\\p{Zs}]+","")
                 .replaceFirst("^([+-]?)[¥￥$€£]","$1").replaceFirst("元$","");
     }
-    private BigDecimal decimal(Object v,String field) {
+    BigDecimal decimal(Object v,String field) {
         String raw=display(v);
         if(!(v instanceof String))return parseNumber(raw,field);
         if(overrides.cleanNumbers())return parseNumber(cleanNumber(raw),field);
@@ -149,9 +156,9 @@ public final class FlowEngine {
     private static List<String> key(Data row,List<String> fields) {
         return fields.stream().map(k -> display(row.values.get(k))).toList();
     }
-    private static Data derived(Map<String,Object> values, List<Data> rows) {
+    static Data derived(Map<String,Object> values, List<Data> rows,boolean subtotal,Assignment assignment) {
         return new Data(values,rows.stream().flatMap(r -> r.origins.stream()).limit(MAX_ORIGINS).toList(),
-                (int)Math.min(Integer.MAX_VALUE,rows.stream().mapToLong(Data::count).sum()));
+                (int)Math.min(Integer.MAX_VALUE,rows.stream().mapToLong(Data::count).sum()),subtotal,assignment);
     }
     private static Object read(Cell c,DataFormatter format) {
         if(c==null || c.getCellType()==CellType.BLANK)return null;
@@ -301,6 +308,13 @@ public final class FlowEngine {
         }
         return new Table(fields,rows,notes);
     }
+    // Package-private access for local statistics only. Never serialize this view.
+    List<Map<String,Object>> profileRows(String name){
+        return get(name).rows.stream().map(Data::values).toList();
+    }
+    Table auditTable(String name){return get(name);}
+    Table auditOutput(String name){return outputs.get(name);}
+    final Map<String,TrialAudit.Check> cleanupChecks=new HashMap<>();
     private Table get(String id) {
         require(id!=null && data.containsKey(id),"找不到输入表「"+id+"」，请核对上游名称和顺序");
         return data.get(id);
@@ -310,6 +324,19 @@ public final class FlowEngine {
                 .filter(v->!v.isEmpty()).collect(Collectors.toSet());
         require(!items.isEmpty(),"请填写至少一个比较值，多个值用逗号分隔");
         return items;
+    }
+    private static final java.util.regex.Pattern DATE_TEXT=java.util.regex.Pattern.compile("([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})");
+    private static java.time.LocalDate parseDate(Object v){
+        String s=display(v).strip();
+        if(s.isEmpty()||s.length()>32)return null;
+        int sep=s.indexOf(' ');
+        if(sep<0)sep=s.indexOf('T');
+        if(sep>0)s=s.substring(0,sep);
+        if(s.endsWith("日"))s=s.substring(0,s.length()-1).replace('年','-').replace('月','-');
+        var m=DATE_TEXT.matcher(s);
+        if(!m.matches())return null;
+        try{return java.time.LocalDate.of(Integer.parseInt(m.group(1)),Integer.parseInt(m.group(2)),Integer.parseInt(m.group(3)));}
+        catch(java.time.DateTimeException e){return null;}
     }
     private boolean compare(Object a,String fn,Object b,String field) {
         return switch(fn) {
@@ -326,6 +353,16 @@ public final class FlowEngine {
             case "notEmpty" -> !display(a).isEmpty();
             case "empty" -> display(a).isEmpty();
             case "gt","gte","lt","lte" -> {
+                var bd=parseDate(b);
+                if(bd!=null){
+                    String raw=display(a).strip();
+                    if(raw.isEmpty())yield false;
+                    var ad=parseDate(raw);
+                    require(ad!=null,"「"+field+"」包含无效日期，请先筛选或补齐");
+                    int cmp=ad.compareTo(bd);
+                    yield switch(fn){case "gt" -> cmp>0;case "gte" -> cmp>=0;case "lt" -> cmp<0;default -> cmp<=0;};
+                }
+                if(display(a).isBlank()||display(b).isBlank()&&parseDate(a)!=null)yield false;
                 int cmp=decimal(a,field).compareTo(decimal(b,"比较值"));
                 yield switch(fn){case "gt" -> cmp>0;case "gte" -> cmp>=0;case "lt" -> cmp<0;default -> cmp<=0;};
             }
@@ -356,7 +393,7 @@ public final class FlowEngine {
         boolean filter=s.op.equals("filter"),calc=s.op.equals("calc");
         boolean unary=!calc && Set.of("empty","notEmpty").contains(name(s.fn));
         if(!unary && !s.constant)t.check(s.arg);
-        if(calc)require(Set.of("add","sub","mul","div","concat","coalesce").contains(name(s.fn)),"请选择计算方式");
+        if(calc)require(CALCULATIONS.contains(name(s.fn)),"请选择计算方式");
         else require(COMPARISONS.contains(name(s.fn)),"请选择比较方式");
         Object constant=s.constant&&Set.of("in","notIn").contains(s.fn)?choices(s.arg):Objects.toString(s.arg,"");
         var fields=new ArrayList<>(t.fields);
@@ -373,7 +410,7 @@ public final class FlowEngine {
                     Object v=calc?calculate(s,a,b):compare(a,s.fn,b,s.field)?s.yes:s.no;
                     require(display(v).length()<=4096,"计算值过长");
                     values.put(s.as,v);
-                    out.add(new Data(values,row.origins,row.count));
+                    out.add(row.withValues(values));
                 }
             } catch(IllegalArgumentException e) {
                 Origin origin=row.origins.get(0);
@@ -411,14 +448,14 @@ public final class FlowEngine {
                     values.put("贷方",amount.negate());
                 }
                 values.put("滚动余额",debit.subtract(credit));
-                result.add(new Data(values,line.origins,line.count));
+                result.add(line.withValues(values));
             }
             var summary=new LinkedHashMap<String,Object>();
             for(String key:s.keys)summary.put(key,group.get(0).values.get(key));
             summary.put(s.arg,display(summary.get(s.keys.get(s.keys.size()-1)))+" 小计");
             summary.put("借方",debit);summary.put("贷方",credit);
             summary.put("滚动余额",debit.subtract(credit));
-            result.add(derived(summary,group));
+            result.add(derived(summary,group,true,null));
         }
         return new Table(fields,result,List.of("按输入顺序逐笔累计，共 "+groups.size()+" 组小计。汇总净额请使用原始流水。"));
     }
@@ -454,7 +491,7 @@ public final class FlowEngine {
                 };
                 values.put(col.as,value);
             }
-            out.add(derived(values,rows));
+            out.add(derived(values,rows,false,null));
         }
         return new Table(fields,out,List.of(t.rows.size()+" 行 → "+out.size()+" 组"));
     }
@@ -498,7 +535,7 @@ public final class FlowEngine {
             for(var other:matches){
                 var values=new LinkedHashMap<>(row.values);
                 extra.forEach((f,dest)->values.put(dest,other.values.get(f)));
-                out.add(derived(values,List.of(row,other)));
+                out.add(derived(values,List.of(row,other),row.subtotal,row.assignment));
             }
         }
         int unused=index.entrySet().stream().filter(entry->!matched.contains(entry.getKey())).mapToInt(entry->entry.getValue().size()).sum();
@@ -536,7 +573,7 @@ public final class FlowEngine {
             summary.put(s.field,display(summary.get(field))+" 小计");
             for(String col:s.match)summary.put(col,block.stream().map(row->decimal(row.values.get(col),col))
                     .reduce(BigDecimal.ZERO,BigDecimal::add));
-            result.add(derived(summary,block));
+            result.add(derived(summary,block,true,null));
         }
     }
     private Table formula(Step s,Table t) throws IOException {
@@ -548,7 +585,7 @@ public final class FlowEngine {
                 if(rows.size()%256==0)checkCancelled();
                 var values=new LinkedHashMap<>(line.values);
                 values.put(s.as,formula.calculate(line.values,rows.size()+1));
-                rows.add(new Data(values,line.origins,line.count));
+                rows.add(line.withValues(values));
             }
         }
         return new Table(fields,rows);
@@ -564,6 +601,21 @@ public final class FlowEngine {
             }
             case "join" -> join(s,t,get(s.right));
             case "group" -> group(s,t);
+            case "reconcile" -> {
+                Table right=get(s.right);
+                require(right!=t,"请选择不同的流水表和底稿表");
+                require(s.keys!=null && s.keys.size()==7 && s.match!=null && s.match.size()==3,
+                        "请依次指定流水的客户、合同、科目、凭证类型、凭证编号、凭证日期、反记账，以及底稿的客户、合同、分组");
+                require("matched".equals(s.fn)||"fallback".equals(s.fn),"请选择仅保留匹配合同，或整组无匹配时保留客户有效流水");
+                var inputs=new ArrayList<>(s.keys);
+                t.check(s.field);t.check(s.arg);
+                inputs.add(s.field);inputs.add(s.arg);
+                distinct(inputs).forEach(t::check);
+                distinct(s.match).forEach(right::check);
+                var fields=new ArrayList<>(t.fields);
+                fields.add(name(s.as));
+                yield FlowReconciliation.run(this,s,t,right,distinct(fields),TabularReader.MAX_CELLS-cells);
+            }
             case "ledger" -> ledger(s,t);
             case "subtotal" -> subtotal(s,t);
             case "formula" -> formula(s,t);
@@ -574,14 +626,33 @@ public final class FlowEngine {
                 boolean numbers=s.fn.startsWith("num");
                 boolean descending=s.fn.equals("desc")||s.fn.equals("numDesc");
                 var parsed=new IdentityHashMap<Data,BigDecimal>();
-                if(numbers)for(var row:rows){
-                    Object v=row.values.get(s.field);
-                    if(!display(v).isEmpty())parsed.put(row,decimal(v,s.field));
+                var dates=new IdentityHashMap<Data,java.time.LocalDate>();
+                boolean useDates=!numbers;
+                if(!numbers)for(var row:rows){
+                    Object value=row.values.get(s.field);
+                    if(display(value).isEmpty())continue;
+                    var date=parseDate(value);
+                    if(date==null){useDates=false;break;}
+                    dates.put(row,date);
                 }
+                if(numbers){
+                    useDates=rows.stream().map(r->r.values.get(s.field)).filter(v->!display(v).isEmpty())
+                            .findFirst().map(v->parseDate(v)!=null).orElse(false);
+                    for(var row:rows){
+                        Object v=row.values.get(s.field);
+                        if(display(v).isEmpty())continue;
+                        if(useDates){
+                            var d=parseDate(v);
+                            require(d!=null,"「"+s.field+"」包含无效日期，请先筛选或补齐");
+                            dates.put(row,d);
+                        }else parsed.put(row,decimal(v,s.field));
+                    }
+                }
+                boolean sortByDate=useDates;
                 rows.sort((a,b)->{
                     String av=display(a.values.get(s.field)),bv=display(b.values.get(s.field));
                     if(av.isEmpty()||bv.isEmpty())return Boolean.compare(av.isEmpty(),bv.isEmpty());
-                    int cmp=numbers?parsed.get(a).compareTo(parsed.get(b)):av.compareTo(bv);
+                    int cmp=sortByDate?dates.get(a).compareTo(dates.get(b)):numbers?parsed.get(a).compareTo(parsed.get(b)):av.compareTo(bv);
                     return descending?-cmp:cmp;
                 });
                 yield new Table(t.fields,rows,List.of("空值排在最后，同值保留原顺序"));
@@ -612,7 +683,7 @@ public final class FlowEngine {
         for(var row:t.rows) {
             var values=new LinkedHashMap<String,Object>();
             for(int i=0;i<cols.size();i++)values.put(fields.get(i),row.values.get(cols.get(i).field));
-            rows.add(new Data(values,row.origins,row.count));
+            rows.add(row.withValues(values));
         }
         return new Table(fields,rows);
     }
@@ -640,6 +711,14 @@ public final class FlowEngine {
     }
     public Preview run(Plan plan,List<List<Upload>> files) {return run(plan,files,()->{});}
     public Preview run(Plan plan,List<List<Upload>> files,Runnable processing) {
+        return runWithStepResolver(plan,files,processing,null);
+    }
+    /** Resolve references against the real upstream schema, without exposing row values. */
+    @FunctionalInterface public interface StepResolver<E extends Exception> {
+        Step prepare(int index,Step step,List<String> left,List<String> right)throws E;
+    }
+    public <E extends Exception> Preview runWithStepResolver(Plan plan,List<List<Upload>> files,Runnable processing,
+                                                            StepResolver<E> resolver)throws E {
         require(data.isEmpty(),"请使用新的试算实例");
         String at="方案";
         String error=null;
@@ -654,10 +733,13 @@ public final class FlowEngine {
                 put(data,at,source(src,files.get(i)));
             }
             processing.run();
-            for(var step:plan.steps) {
+            for(int index=0;index<plan.steps.size();index++) {
                 checkCancelled();
+                var step=plan.steps.get(index);
                 require(step!=null,"请设置步骤");
                 at=name(step.name);
+                if(resolver!=null)step=resolver.prepare(index,step,List.copyOf(get(step.input).fields),
+                        step.right==null||step.right.isBlank()?List.of():List.copyOf(get(step.right).fields));
                 put(data,at,step(step));
             }
             require(!plan.outputs.isEmpty(),"请添加输出表");
@@ -704,14 +786,18 @@ public final class FlowEngine {
         return counts;
     }
 
+    static Set<String> splitInputs(Plan plan,boolean layout){
+        var inputs=new LinkedHashSet<String>();
+        inputs.add(plan.split().input());
+        if(layout)plan.bindings().stream().filter(b->!"serial".equals(b.mode())).forEach(b->inputs.add(b.input()));
+        else plan.outputs().forEach(o->inputs.add(o.input()));
+        return inputs;
+    }
     // Partition the actual input to each output, before projection can hide the grouping column.
     // A group engine never carries a reference to any other group's tables.
     Map<String,FlowEngine> partition(Plan plan,boolean layout){
         var split=plan.split();
-        var inputs=new LinkedHashSet<String>();
-        inputs.add(split.input());
-        if(layout)plan.bindings().stream().filter(b->!"serial".equals(b.mode())).forEach(b->inputs.add(b.input()));
-        else plan.outputs().forEach(o->inputs.add(o.input()));
+        var inputs=splitInputs(plan,layout);
         var groups=new LinkedHashMap<String,FlowEngine>();
         // Index by comparison key, but keep the original primary key for filenames and previews.
         var originals=new HashMap<String,String>();
@@ -773,6 +859,7 @@ public final class FlowEngine {
     List<Sample> outputSamples(){
         return outputs.entrySet().stream().map(e->e.getValue().sample(e.getKey())).toList();
     }
+    boolean hasColumn(String input,String field){return data.containsKey(input)&&data.get(input).fields.contains(field);}
     String groupValue(String input,String field){
         var table=get(input);
         table.check(field);
@@ -782,6 +869,20 @@ public final class FlowEngine {
     }
     private String serial;
     public void serial(String value){serial=value;}
+    /** Check for completely blank mappings across the full stage without exporting any values. */
+    public boolean hasValue(FlowLayout.Binding binding){
+        var table=get(binding.input());
+        table.check(binding.field());
+        if("first".equals(binding.mode()))
+            return !table.rows.isEmpty()&&!display(table.rows.get(0).values.get(binding.field())).isBlank();
+        return table.rows.stream().anyMatch(row->!display(row.values.get(binding.field())).isBlank());
+    }
+    public boolean hasMultipleValues(FlowLayout.Binding binding){
+        var table=get(binding.input());
+        table.check(binding.field());
+        return table.rows.stream().map(r->display(r.values.get(binding.field()))).filter(v->!v.isBlank())
+                .distinct().limit(2).count()>1;
+    }
     List<Object> values(FlowLayout.Binding binding) {
         if("serial".equals(binding.mode())){
             require(serial!=null,"请在导出设置中选择流水号规则");

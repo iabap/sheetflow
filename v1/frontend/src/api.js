@@ -152,6 +152,8 @@ export const api = {
     const response=await request('/api/flows/layout/'+id+'?'+new URLSearchParams({code}),{accept:xlsx})
     return new File([await response.blob()],'已保存版式.xlsx',{type:xlsx})
   },
+  createAgentWorkspace:body=>post('/api/flows/agent/workspace',body),
+  deleteAgentWorkspace:id=>mutate('flows/agent/workspace/'+encodeURIComponent(id),'DELETE'),
   flowTrial: body => post('/api/flows/trial',body),
   flowSave: body => post('/api/flows/save',body),
   flowExport: async body => {

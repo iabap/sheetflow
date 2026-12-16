@@ -1,5 +1,5 @@
 export const operations={
-  formula:'Excel 公式',subtotal:'多层分组小计',sort:'排序',dedup:'去重',ledger:'流水余额与小计',
+  formula:'Excel 公式',subtotal:'多层分组小计',sort:'排序',dedup:'去重',ledger:'流水余额与小计',reconcile:'清理流水与合同匹配',
   group:'分组汇总',join:'关联两表',filter:'筛选行',calc:'计算列',if:'条件分类',append:'纵向追加',select:'选列与改名'
 }
 export const functions={
@@ -108,6 +108,7 @@ export function newStep(op,name,input,right){
   const step={name,op,input}
   if(op==='formula')return {...step,arg:'',as:name}
   if(op==='subtotal')return {...step,keys:[],match:[],field:''}
+  if(op==='reconcile')return {...step,right,keys:Array(7).fill(''),match:Array(3).fill(''),field:'',arg:'',as:'归属分组',fn:'matched'}
   if(op==='ledger')return {...step,keys:[],field:'',arg:''}
   if(op==='sort')return {...step,field:'',fn:'numDesc'}
   if(op==='dedup')return {...step,keys:[],fn:'first'}
@@ -179,6 +180,66 @@ export function normalizeProposal(changes,plan,fields){
   return {...changes,steps}
 }
 
+// Mirror the local trial's dependency order. A new filter can feed an existing
+// calculation without the model rewriting every intervening step.
+function orderedSteps(steps,order){
+  const byName=new Map(steps.map(s=>[s.name,s]))
+  const done=new Set(),visiting=new Set()
+  function visit(name){
+    if(!byName.has(name)||done.has(name))return
+    if(visiting.has(name))throw Error('加工步骤「'+name+'」循环引用，请调整来源')
+    visiting.add(name)
+    const s=byName.get(name)
+    visit(s.input)
+    if(['join','append','reconcile'].includes(s.op))visit(s.right)
+    visiting.delete(name)
+    done.add(name)
+  }
+  for(const name of order||byName.keys())visit(name)
+  const names=[...done]
+  if(names.length!==steps.length||order&&(order.length!==names.length||order.some((v,i)=>v!==names[i])))
+    throw Error('请检查步骤名称和顺序，先生成要引用的列')
+  return names.map(name=>byName.get(name))
+}
+
+export function hasEdits(patch){
+  return !!(patch?.split||patch?.stepOrder?.length||Object.keys(patch?.remove||{}).length||
+    [...Object.keys(sections),'bindings'].some(key=>patch?.[key]?.length))
+}
+
+// Rebase the latest verified revision onto the unmodified editor draft.
+// Compute deletions from the final state, including cancelled earlier edits.
+export function cumulativeProposal(base,previous,delta){
+  const next=applyProposal(previous,delta)
+  const remove={}
+  const patch={...delta,replaceOutputs:false}
+  delete patch.remove
+  delete patch.stepOrder
+  delete patch.split
+  for(const key of [...Object.keys(sections),'bindings']){
+    const id=v=>key==='bindings'?v.sheet+'!'+v.cell:key==='outputs'?v.sheet:v.name
+    const ids=new Set((next[key]||[]).map(id))
+    const missing=(base[key]||[]).filter(v=>!ids.has(id(v)))
+    if(key!=='sources'&&missing.length)remove[key]=missing.map(v=>key==='bindings'?{sheet:v.sheet,cell:v.cell}:id(v))
+    patch[key]=next[key]||[]
+  }
+  if(next.split)patch.split=next.split
+  else if(base.split)remove.split=true
+  if(Object.keys(remove).length)patch.remove=remove
+  const {changed}=reviewChanges(base,patch)
+  Object.assign(patch,changed)
+  if(!changed.split)delete patch.split
+  const order=next.steps.map(s=>s.name)
+  const computed=applyProposal(base,patch)
+  if(computed.steps.some((s,i)=>s.name!==order[i]))patch.stepOrder=order
+  // Keep the full output order if the first suggestion replaced imported defaults.
+  if(computed.outputs.some((o,i)=>o.sheet!==next.outputs[i].sheet)){
+    patch.replaceOutputs=true
+    patch.outputs=next.outputs
+  }
+  return patch
+}
+
 export function applyProposal(plan,changes){
   const next=clone(plan)
   if(changes.split){
@@ -205,6 +266,15 @@ export function applyProposal(plan,changes){
     if(i<0)list.push(clone(binding))
     else list[i]=clone(binding)
   }
+  const remove=changes.remove
+  if(remove?.split){
+    if(next.split?.serialRule)next.serialRule=next.split.serialRule
+    delete next.split
+  }
+  if(remove?.steps)next.steps=next.steps.filter(s=>!remove.steps.includes(s.name))
+  if(remove?.outputs)next.outputs=next.outputs.filter(o=>!remove.outputs.includes(o.sheet))
+  if(remove?.bindings)next.bindings=(next.bindings||[]).filter(b=>!remove.bindings.some(r=>r.sheet===b.sheet&&r.cell===b.cell))
+  if(changes.steps?.length||changes.stepOrder)next.steps=orderedSteps(next.steps,changes.stepOrder)
   return next
 }
 
@@ -217,7 +287,7 @@ export function projectedFields(plan,fields,proposal){
     const left=columns[s.input]
     if(!left)continue
     let names=left
-    if(['calc','if','formula'].includes(s.op))names=[...left,s.as]
+    if(['calc','if','formula','reconcile'].includes(s.op))names=[...left,s.as]
     if(s.op==='ledger')names=[...left,'借方','贷方','滚动余额']
     if(s.op==='select'&&s.metrics?.length)names=s.metrics.map(c=>c.as||c.field)
     if(s.op==='group')names=[...(s.keys||[]),...(s.metrics||[]).map(c=>c.as)]
@@ -242,7 +312,7 @@ export function suggestionProblem(book,b,columns,marks,automatic){
 
 // An output is a projection of a stage. Resolve it to the actual field before
 // showing the suggestion. Only calc/if/formula preserve both row order and all inputs.
-export function resolveBindingSources(plan,fields,proposal){
+export function resolveBindingSources(plan,fields,proposal,automaticLayout=[]){
   if(!proposal?.bindings?.length)return proposal
   const next=applyProposal(plan,proposal)
   const marks=proposal.bindings.map(b=>{
@@ -267,10 +337,26 @@ export function resolveBindingSources(plan,fields,proposal){
       }
     }
   }
-  return {...proposal,bindings:marks}
+  // Legacy automatic suggestions may copy columns by ordinal position.
+  // Only align a complete row with an unambiguous one-to-one header match.
+  const adjustments=[]
+  for(const group of detailBands(marks)){
+    if(!automaticLayout.length||group.length<2||new Set(group.map(b=>b.input)).size!==1)continue
+    const titles=automaticLayout.find(s=>s.sheet===group[0].sheet)?.detailTargets
+    const columns=fields[group[0].input]
+    if(!titles||!columns)continue
+    const names=group.map(b=>titles[b.cell])
+    if(new Set(names).size!==group.length||!names.every(n=>n&&columns.includes(n)))continue
+    if(Object.keys(titles).filter(at=>rowNumber({cell:at})===rowNumber(group[0])).length!==group.length)continue
+    if(group.every((b,i)=>b.field===names[i]))continue
+    group.forEach((b,i)=>{b.field=names[i]})
+    adjustments.push(group[0].sheet+' 第 '+rowNumber(group[0])+' 行已按同名表头对齐，请核对。')
+  }
+  return {...proposal,bindings:marks,...(adjustments.length?{reviewNotes:[...(proposal.reviewNotes||[]),...adjustments]}:{})}
 }
 
-const placeholder=value=>/^x{2,}/i.test(value)&&!/(合计|小计|汇总|总计)/.test(value)
+const placeholder=value=>/^(?:\{\{[^{}]{1,80}\}\}|\$\{[^{}]{1,80}\})$/.test(value)||
+  /^x{2,}/i.test(value)&&!/(合计|小计|汇总|总计)/.test(value)
 const rowNumber=b=>Number(b.cell.match(/\d+$/)[0])
 export function detailBands(marks){
   const bands=new Map()
@@ -283,46 +369,10 @@ export function detailBands(marks){
   return [...bands.values()].sort((a,b)=>rowNumber(a[0])-rowNumber(b[0]))
 }
 
-// For a one-click suggestion, match a unique header row against the chosen stage.
-// Never infer a different stage, override manual annotations or reinterpret a custom prompt.
-export function matchDetailHeaders(book,fields,plan,proposal){
-  if(!book||!proposal?.bindings||!proposal.bindings.length)return proposal
-  let marks=proposal.bindings.map(b=>{
-    const target=book.sheets.find(s=>s.name===b.sheet)?.lines.flatMap(l=>l.cells).find(c=>c.address===b.cell)
-    return b.mode==='rows'&&placeholder(target?.text.trim())?{...b,mode:'first'}:b
-  })
-  for(const sheet of book.sheets){
-    const same=b=>b.sheet===sheet.name
-    const existing=(plan.bindings||[]).filter(same)
-    const bands=detailBands([...existing,...marks.filter(same)])
-    for(const rows of bands.length?bands:[[]]){
-      const output=proposal.outputs?.find(s=>s.sheet===sheet.name)||plan.outputs.find(s=>s.sheet===sheet.name)
-      const input=rows[0]?.input||output?.input
-      if(!Object.hasOwn(fields,input)||rows.some(b=>b.input!==input))continue
-      const candidates=[]
-      for(const [i,line] of sheet.lines.entries()){
-        if(!sheet.lines[i+1]||rows.some(b=>rowNumber(b)!==i+2))continue
-        const headers=line.cells.filter(c=>c.across===1&&c.down===1&&fields[input].includes(c.text.trim()))
-        if(headers.length>=2&&new Set(headers.map(c=>c.text.trim())).size===headers.length)candidates.push({i,headers})
-      }
-      if(candidates.length!==1)continue
-      const {i,headers}=candidates[0]
-      for(const h of headers){
-        const cell=h.address.replace(/\d+$/,String(i+2))
-        const b={sheet:sheet.name,cell,input,field:h.text.trim(),mode:'rows'}
-        if(existing.some(v=>v.cell===cell)||bindingProblem(book,b,true))continue
-        marks=marks.filter(v=>!same(v)||v.cell!==cell)
-        marks.push(b)
-      }
-    }
-  }
-  return {...proposal,bindings:marks}
-}
-
 export function layoutHints(book){
   if(!book)return []
   return book.sheets.map(s=>{
-    const labels={},formulas=[],merges=[],detailTargets={},valueTargets={}
+    const labels={},formulas=[],merges=[],fixedCells=[],detailTargets={},valueTargets={}
     const formulaRows=new Set()
     for(let j=0;j<s.lines.length;j++)for(const c of s.lines[j].cells){
       const text=c.text.trim().replace(/\d{4}[.\/-]\d{1,2}[.\/-]\d{1,2}/g,'…')
@@ -330,6 +380,8 @@ export function layoutHints(book){
       if(text.startsWith('=')){formulas.push(c.address);formulaRows.add(j)}
       else if(text && text.length<=24 && !/[0-9]{4,}|@|(?<![贵本])公司|联系人|电话|地址|邮编/.test(text) && !/^[-+.,…0-9% ]+$/.test(text)
         && Object.keys(labels).length<65)labels[c.address]=text
+      // Redacted text still occupies a cell. Disclose the protected coordinate only.
+      else if(text&&!placeholder(text)&&fixedCells.length<80)fixedCells.push(c.address)
     }
     const colHeader=new Map()
     for(let j=0;j<s.lines.length;j++){
@@ -363,30 +415,22 @@ export function layoutHints(book){
         valueTargets[c.address]=parts.join(' / ')
       }
     }
-    return {sheet:s.name,rows:s.lines.length,columns:s.widths.length,labels,formulas:formulas.slice(0,60),merges:merges.slice(0,40),detailTargets,valueTargets}
+    return {sheet:s.name,rows:s.lines.length,columns:s.widths.length,labels,fixedCells,formulas:formulas.slice(0,60),merges:merges.slice(0,40),detailTargets,valueTargets}
   })
 }
 
 // Give the model the actual destination coordinates, not just the labels above them.
 export function layoutPrompt(book){
   const hints=layoutHints(book)
-  const lines=['复用已有步骤，按下面的模板位置逐表建议标注，返回 bindings。明细用 rows 逐列对应表头，优先用已有加工结果，必要时增加计算步骤。保留已有公式和输出，不另加合计。跳过不确定的字段。']
+  const lines=['按 layout 逐表判断哪些位置需要填入数据，保留已有公式和固定内容。返回 bindings，只填写实际存在的区域，不新增模板中没有的明细或合计。能唯一确定时直接试算，影响结果的歧义集中一次确认。']
   for(const [i,s] of book.sheets.entries()){
     const labels=hints[i].labels
+    const values=Object.entries(hints[i].valueTargets)
+    if(values.length)lines.push(s.name+'：单值候选 '+values.map(([k,v])=>k+'('+v+')').join('、')+'。')
     const placeholders=Object.entries(labels).filter(([,v])=>placeholder(v))
     if(placeholders.length)lines.push(s.name+'：首行值 first '+placeholders.map(([k,v])=>k+'('+v+')').join('、')+'。')
-    for(let j=0;j<s.lines.length-1;j++){
-      const next=s.lines[j+1].cells
-      if(next.some(c=>c.across>1||c.down>1))continue
-      const targets=[]
-      for(const c of s.lines[j].cells){
-        const label=labels[c.address]
-        if(!label||/[:：]/.test(label)||c.across>1||c.down>1)continue
-        const dest=c.address.replace(/\d+$/,String(j+2))
-        if(next.some(d=>d.address===dest&&!d.text.trim()))targets.push(dest+'('+label+')')
-      }
-      if(targets.length>=2)lines.push(s.name+'：明细 '+targets.join('、')+'。')
-    }
+    const targets=Object.entries(hints[i].detailTargets)
+    if(targets.length)lines.push(s.name+'：明细 '+targets.map(([k,v])=>k+'('+v+')').join('、')+'。')
   }
   return lines.join('\n').slice(0,1500)
 }
@@ -419,6 +463,7 @@ export function description(s){
   const fn=functions[s.fn]||''
   if(s.op==='formula')return s.input+' 用 '+s.arg+' 计算「'+s.as+'」'
   if(s.op==='subtotal')return s.input+' 按 '+s.keys?.join(' → ')+' 逐层小计 '+s.match?.join('、')
+  if(s.op==='reconcile')return s.input+' 清理零净额重分类、清账、空摘要凭证组、反记账对与提前开票税金调整，按 '+s.keys.slice(0,2).join('、')+' 匹配 '+s.right+' 的 '+s.match.slice(0,2).join('、')+'，将 '+s.match[2]+' 写入 '+s.as+(s.fn==='fallback'?'。整组无匹配时取该客户全部有效流水，可能跨组重复':'。仅保留匹配的流水')
   if(s.op==='ledger')return s.input+' 按 '+(s.keys||[]).join('、')+' 逐笔累计「'+s.field+'」，正数记借方、负数记贷方，每组末尾加小计'
   if(s.op==='dedup')return s.input+' 按 '+(s.keys||[]).join('、')+' 去重，'+(s.fn==='first'?'保留首行':fn)
   if(s.op==='group')return s.input+' 按 '+(s.keys?.join('、')||'全表')+' 汇总 '+s.metrics?.map(c=>(c.field||'行')+functions[c.fn]+' → '+c.as).join('，')
@@ -452,7 +497,7 @@ export function reviewChanges(plan,patch){
     if(same(plan.split,patch.split))kept.push('文件分组与命名')
     else changed.split=patch.split
   }
-  const removed=patch.replaceOutputs?plan.outputs.filter(o=>!patch.outputs.some(v=>v.sheet===o.sheet)):[]
+  const removed=plan.outputs.filter(o=>patch.remove?.outputs?.includes(o.sheet)||patch.replaceOutputs&&!patch.outputs.some(v=>v.sheet===o.sheet))
   return {changed,kept,removed}
 }
 
@@ -526,11 +571,14 @@ export function readChat(key){
   try{
     const raw=sessionStorage.getItem(key)
     if(!raw||raw.length>64000)return null
-    const {messages,understood,clarification,answers}=JSON.parse(raw)
+    const {messages,understood,clarification,answers,answeredOnce,modelId}=JSON.parse(raw)
     if(!Array.isArray(messages)||!Array.isArray(understood)||!answers||typeof answers!=='object')return null
+    // A cached question card from a legacy local shortcut cannot stand in for a model response.
+    if(clarification?.standard||clarification?.localDesign)return null
     if(clarification&&(!Array.isArray(clarification.questions)||clarification.questions.some(q=>
       !Array.isArray(answers[q.id]?.selected)||typeof answers[q.id]?.custom!=='string')))return null
-    return {messages:chatMessages(messages),understood:understood.filter(v=>typeof v==='string').slice(0,20),clarification,answers}
+    return {messages:chatMessages(messages),understood:understood.filter(v=>typeof v==='string').slice(0,20),clarification,answers,
+      ...(Number.isSafeInteger(modelId)&&modelId>0?{modelId}:{}),...(answeredOnce===true?{answeredOnce:true}:{})}
   }catch{return null}
 }
 export function saveChat(key,session){
@@ -538,6 +586,8 @@ export function saveChat(key,session){
     if(!session){sessionStorage.removeItem(key);return}
     const {messages,understood,clarification,answers}=session
     const data={messages:chatMessages(messages),understood:understood.slice(0,20),clarification,answers}
+    if(session.answeredOnce)data.answeredOnce=true
+    if(Number.isSafeInteger(session.modelId)&&session.modelId>0)data.modelId=session.modelId
     for(const answer of Object.values(answers))if(answer.custom.length>2500)return
     let text=JSON.stringify(data)
     while(text.length>64000&&data.messages.length){data.messages.shift();text=JSON.stringify(data)}

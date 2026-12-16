@@ -1,9 +1,10 @@
 <script setup>
 import {computed,ref,watch} from 'vue'
 import WorkbookPreview from './WorkbookPreview.vue'
+import TracePreview from './TracePreview.vue'
 import {modes,bindingProblem,detailBands} from './flow.js'
-const props=defineProps({layout:Object,bindings:Array,fields:Object,result:Object,ready:Boolean})
-const emit=defineEmits(['annotate','trial','bind','remove','detach','upload'])
+const props=defineProps({layout:Object,bindings:Array,fields:Object,result:Object,ready:Boolean,traces:Map,trialResult:Object})
+const emit=defineEmits(['annotate','trial','bind','remove','detach','upload','follow'])
 const selected=ref(null),input=ref(''),field=ref(''),mode=ref('rows')
 const filled=ref(false)
 const book=computed(()=>props.layout.book)
@@ -22,6 +23,7 @@ function pick(at){
   field.value=old?.field||''
   mode.value=old?.mode||(target.value?.across>1||target.value?.down>1?'first':'rows')
 }
+defineExpose({showBindings(){filled.value=false},locate(at){filled.value=false;pick(at)}})
 function changeMode(value){
   if((value==='serial')!==(mode.value==='serial'))field.value=''
   mode.value=value
@@ -73,7 +75,9 @@ watch(()=>props.result,v=>{filled.value=!!v},{immediate:true})
     <small v-if="warning">{{warning}}</small>
     <button v-if="current" class="link" @click="emit('remove',current)">取消此标注</button>
   </div>
-  <WorkbookPreview :result="filled&&result?result:book" :bindable="!filled" :bindings="bindings" :active-cell="selected" @pick="pick"/>
+  <TracePreview v-if="filled&&result" :result="trialResult" :traces="traces" layout
+    @follow="(...args)=>emit('follow',...args)" @locate="rule=>{filled=false;pick({sheet:rule.name,cell:rule.cell})}"/>
+  <WorkbookPreview v-else :result="book" bindable :bindings="bindings" :active-cell="selected" @pick="pick"/>
   <details v-if="bindings.length">
     <summary>核对全部标注（{{bindings.length}}）</summary>
     <div class="mapped" v-for="b in bindings" :key="b.sheet+'!'+b.cell">

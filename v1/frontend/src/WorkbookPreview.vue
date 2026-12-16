@@ -1,13 +1,14 @@
 <script setup>
-import {computed, ref, shallowRef, watch} from 'vue'
+import {computed, nextTick, ref, shallowRef, watch} from 'vue'
 import CellEditor from './CellEditor.vue'
 import {templateRequest} from './templateProtocol.js'
 const props = defineProps({profileId:[Number,String], file:File, published:Boolean,
-  bindable:Boolean,bindings:Array,activeCell:Object,adapter:Object, result:Object, rows:Number, standard:Boolean, locked:Boolean, invalid:Boolean})
-const emit = defineEmits(['pick','unauthorized','pending','apply'])
+  bindable:Boolean,bindings:Array,activeCell:Object,traces:Map,adapter:Object, result:Object, rows:Number, standard:Boolean, locked:Boolean, invalid:Boolean})
+const emit = defineEmits(['pick','unauthorized','pending','apply','sheet'])
 const markup = ref(props.invalid), index = ref(0), loading = ref(false), error = ref('')
 const pages = shallowRef([]), selected = shallowRef(null)
 const page = computed(() => pages.value[index.value])
+const traced=computed(()=>props.traces?.get(page.value?.name))
 const bound=computed(()=>new Map((props.bindings||[]).filter(b=>b.sheet===page.value?.name).map(b=>[b.cell,b.mode==='serial'?(b.field||'')+'{流水号}':b.field])))
 const width = computed(() => page.value.widths.reduce((sum,n) => sum + Math.max(n,32), 0))
 const fields = computed(() => page.value?.lines.flatMap(row => row.cells).filter(marked) || [])
@@ -78,13 +79,27 @@ watch([()=>props.result, markup, () => props.file, () => props.published, () => 
     }
   } finally { if(active) loading.value=false }
 }, {immediate:true})
+const bookElement=ref(null)
+watch([()=>props.activeCell,pages],async ([target])=>{
+  if(!target||(!props.bindable&&!props.traces))return
+  const i=pages.value.findIndex(s=>s.name===target.sheet)
+  if(i<0)return
+  index.value=i
+  await nextTick()
+  bookElement.value?.querySelector('.viewport button[aria-pressed="true"]')?.scrollIntoView({block:'nearest',inline:'nearest'})
+},{flush:'post',immediate:true})
+function switchPage(i){
+  if(i===index.value)return
+  index.value=i
+  emit('sheet',page.value.name)
+}
 </script>
 
 <template>
-<section class="book" aria-label="Excel 在线预览">
+<section ref="bookElement" class="book" aria-label="Excel 在线预览">
   <div class="book-bar">
     <div class="sheets" aria-label="工作表">
-      <button type="button" v-for="(s,i) in pages" :key="s.name" :data-label="s.name" :aria-pressed="i===index" @click="index=i">{{s.name}}</button>
+      <button type="button" v-for="(s,i) in pages" :key="s.name" :data-label="s.name" :aria-pressed="i===index" @click="switchPage(i)">{{s.name}}</button>
     </div>
     <div v-if="!result" class="toggle">
       <button type="button" :disabled="invalid || !!changes.size" :aria-pressed="!markup" @click="markup=false">填充样张</button>
@@ -94,6 +109,7 @@ watch([()=>props.result, markup, () => props.file, () => props.published, () => 
   <div v-if="loading" role="status" class="status">正在读取工作表…</div>
   <div v-else-if="error" role="alert" class="status bad">{{error}}</div>
   <template v-else-if="page">
+    <slot v-if="traced?.size" name="trace"/>
     <template v-if="markup && editable">
       <CellEditor v-if="selected" :key="key(selected)" :cell="selected" :sheet="page" :locked="locked" :change="change(selected)" :first-change="firstChange" @update="setChange"/>
       <div class="edit-bar">
@@ -119,7 +135,11 @@ watch([()=>props.result, markup, () => props.file, () => props.published, () => 
           <tbody>
             <tr v-for="(line,i) in page.lines" :key="i" :style="{height:Math.min(200,line.height*1.28)+'px'}">
               <td v-for="c in line.cells" :key="c.address" :colspan="c.across" :rowspan="c.down" :style="cellStyle(c)">
-                <button type="button" v-if="bindable" :aria-label="page.name+' '+c.address"
+                <button type="button" v-if="traced?.has(c.address)" class="trace-value"
+                  :aria-label="'追溯 '+page.name+' '+c.address+' '+c.text" :title="c.address+' · 查看取值来源'"
+                  :aria-pressed="activeCell?.sheet===page.name&&activeCell?.cell===c.address"
+                  @click="emit('pick',{sheet:page.name,cell:c.address,text:c.text})">{{c.text}}</button>
+                <button type="button" v-else-if="bindable" :aria-label="page.name+' '+c.address"
                   :aria-pressed="activeCell?.sheet===page.name&&activeCell?.cell===c.address" :class="{plain:!bound.has(c.address)}"
                   :title="c.address+' '+c.text" @click="emit('pick',{sheet:page.name,cell:c.address})">{{bound.has(c.address)?'〔'+bound.get(c.address)+'〕':c.text}}</button>
                 <button type="button" v-else-if="markup && (editable || marked(c))" :aria-label="c.address+' '+c.text" :aria-pressed="c===selected"
@@ -169,6 +189,8 @@ td button.plain{background:transparent;color:inherit}
 td button.changed{background:#fff0c4;color:#7b4400}
 td button:hover,td button.plain:hover{background:#dfeaff}
 td button:empty{min-height:22px}
+td button.trace-value{padding:0;color:inherit;background:#eff9f3;box-shadow:inset 0 -1px #8abca1}
+td button.trace-value:hover,td button.trace-value[aria-pressed=true]{color:#095f3d;background:#dcf5e6;outline:2px solid var(--green);z-index:1}
 .inspector strong{color:#1849a0}
 .caption{background:#fafcfb;border-top:1px solid #e6ece9;font-size:12px;color:var(--muted)}
 @media(max-width:720px){.viewport{padding:10px}.book-bar{padding:6px}.sheets{gap:1px}}

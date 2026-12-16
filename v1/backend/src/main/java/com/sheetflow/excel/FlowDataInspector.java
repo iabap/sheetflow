@@ -81,7 +81,7 @@ public final class FlowDataInspector {
         var proposed=new HashMap<>(rules.sources());
         for(int i=0;i<plan.sources().size();i++){
             var source=plan.sources().get(i);
-            var required=requiredFields(source.name(),plan,layout);
+            var required=requiredFields(source.name(),plan,layout,engine);
             var rule=rules.forSource(source.name());
             var headers=new LinkedHashSet<Integer>();
             var schemas=new ArrayList<List<String>>();
@@ -139,10 +139,10 @@ public final class FlowDataInspector {
             engine.invalidNumber(binding.input(),binding.field());
     }
 
-    private static Set<String> requiredFields(String input,Plan plan,boolean layout){
+    private static Set<String> requiredFields(String input,Plan plan,boolean layout,FlowEngine engine){
         var fields=new LinkedHashSet<String>();
         for(var step:plan.steps()){
-            if("join".equals(step.op()) && input.equals(step.right()))fields.addAll(step.match());
+            if(("join".equals(step.op())||"reconcile".equals(step.op())) && input.equals(step.right()))fields.addAll(step.match());
             if(!input.equals(step.input()))continue;
             switch(step.op()){
                 case "filter","if","calc" -> {
@@ -151,7 +151,7 @@ public final class FlowDataInspector {
                 }
                 case "sort" -> fields.add(step.field());
                 case "join","dedup" -> fields.addAll(step.keys());
-                case "ledger" -> {fields.addAll(step.keys());fields.add(step.field());fields.add(step.arg());}
+                case "ledger","reconcile" -> {fields.addAll(step.keys());fields.add(step.field());fields.add(step.arg());}
                 case "subtotal" -> {fields.addAll(step.keys());fields.add(step.field());fields.addAll(step.match());}
                 case "group" -> {
                     fields.addAll(step.keys());
@@ -174,8 +174,7 @@ public final class FlowDataInspector {
         if(split!=null){
             if(input.equals(split.input())){
                 fields.add(split.field());
-                Pattern.compile("\\{([^{}]+)}").matcher(Objects.toString(split.pattern(),"")).results()
-                        .map(m->m.group(1)).filter(k->!Set.of("序号","分组","流水号").contains(k)).forEach(fields::add);
+                fields.addAll(FlowBatch.namingFields(split.pattern(),name->engine.hasColumn(input,name)));
             }else if(partitioned)fields.add(split.keys()==null?split.field():split.keys().getOrDefault(input,split.field()));
         }
         return fields;
@@ -271,7 +270,7 @@ public final class FlowDataInspector {
                     }
                     case "group" -> step.metrics().stream().filter(c->!Set.of("first","count").contains(c.fn()))
                             .forEach(c->numeric.add(c.field()));
-                    case "ledger" -> numeric.add(step.field());
+                    case "ledger","reconcile" -> numeric.add(step.field());
                 }
                 for(String field:numeric)engine.invalidNumber(step.input(),field).ifPresent(o->
                     add("error","数值列为空或格式错误",step.name()+" · "+o.file()+" · 第 "+o.row()+" 行",
@@ -299,7 +298,7 @@ public final class FlowDataInspector {
                 steps.put(step.name(),step);
                 var parents=new LinkedHashSet<String>();
                 include(parents,step.input());
-                if("join".equals(step.op())||"append".equals(step.op()))include(parents,step.right());
+                if(Set.of("join","append","reconcile").contains(step.op()))include(parents,step.right());
                 ancestors.put(step.name(),parents);
                 roots.put(step.name(),root(step.input()));
             }

@@ -1,5 +1,6 @@
 package com.sheetflow.excel;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.*;
@@ -9,7 +10,12 @@ import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
 /** Text-only view. Never execute workbook formulas, links, drawings or HTML in the client. */
-public record WorkbookView(List<Page> sheets) {
+public record WorkbookView(List<Page> sheets, @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Trace> traces) {
+    static final int MAX_ROWS=100;
+    public WorkbookView(List<Page> sheets){this(sheets,List.of());}
+    /** One entry per binding or output column. Rows are zero-based offsets in the full input stage. */
+    public record Trace(String sheet,String cell,String start,String input,String mode,String field,
+                        int count,List<Integer> rows) {}
     public record Page(String name, List<Integer> widths, List<Line> lines, boolean truncated) {}
     public record Line(int height, List<Value> cells) {}
     public record Value(String address, String text, String note, int across, int down,
@@ -58,7 +64,7 @@ public record WorkbookView(List<Page> sheets) {
         // JXLS may leave an empty row after it removes the prototype for a zero-item list.
         while (last > 0 && empty(sheet.getRow(last))) last--;
         // A header-only layout still needs a selectable detail row. Never write padding to the file.
-        int height = Math.min(100, last + 1 + (extendForInput ? 1 : 0));
+        int height = Math.min(MAX_ROWS, last + 1 + (extendForInput ? 1 : 0));
         int width = 1;
         for (Row row : sheet) width = Math.max(width, row.getLastCellNum());
         var spans = new CellRangeAddress[height][64];

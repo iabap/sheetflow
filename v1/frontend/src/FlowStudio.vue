@@ -1,9 +1,11 @@
 <script setup>
 import FlowJob from './FlowJob.vue'
 import {useFlowJob} from './flowJobs.js'
+import {isFreshImport} from './agentWorkspace.js'
 import {sourceProblem} from './flowImport.js'
 import FlowIcon from './FlowIcon.vue'
-import {computed,provide,inject,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
+import {calculationPlan,executionKey,trialSummary,changeSet} from './assistantReview.js'
+import {computed,nextTick,provide,inject,onBeforeUnmount,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
 import {readChat,saveChat,operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename,emptyFilterError} from './flow.js'
@@ -11,10 +13,17 @@ import FlowLayout from './FlowLayout.vue'
 import FlowEditor from './FlowEditor.vue'
 import FlowStart from './FlowStart.vue'
 import FlowGraph from './FlowGraph.vue'
-import WorkbookPreview from './WorkbookPreview.vue'
+import StepTree from './StepTree.vue'
+import StepResult from './StepResult.vue'
+import DesignStages from './DesignStages.vue'
+import TracePreview from './TracePreview.vue'
+import {traceIndex,destinations} from './flowTrace.js'
 import SerialPicker from './SerialPicker.vue'
 import FlowDelivery from './FlowDelivery.vue'
+import AssistantDivider from './AssistantDivider.vue'
+import {defaultAssistantWidth} from './assistantPane.js'
 const FlowCopilot=defineAsyncComponent(()=>import('./FlowCopilot.vue'))
+const assistantWidth=ref(defaultAssistantWidth)
 const handoff=inject('flowHandoff')
 const visibility=ref('SHARED'),initialVisibility=ref('SHARED'),rules=ref([])
 const notes=ref(''),initialNotes=ref(''),changeNote=ref('')
@@ -26,12 +35,23 @@ const {busy,error,run}=useApiActions(emit)
 const {job,exporting,submit,cancel}=useFlowJob(emit,error)
 const codes=ref([]),code=ref(''),saved=ref([]),choice=ref('home'),session=ref(0)
 const home=computed(()=>choice.value==='home')
-const starting=ref(false),seed=ref(''),fileVersion=ref(0),initialPlan=ref(''),changesOnly=ref(false)
+const starting=ref(false),seed=ref(''),fileVersion=ref(0),initialPlan=ref('')
 const title=ref(''),baseName=ref(''),revision=ref(0),base=ref(''),notice=ref('')
 const plan=ref(blank()),groups=ref([]),section=ref('sources'),index=ref(0),assistant=ref(false)
-const current=shallowRef(null),baseline=shallowRef(null),undo=shallowRef(null),row=ref(-1)
+const appliedReview=shallowRef(null)
+const current=shallowRef(null),baseline=shallowRef(null),undo=shallowRef(null)
+const editorOpen=ref(true),treeOpen=ref(false),focus=ref(null),originCell=shallowRef(null)
+const proposed=shallowRef(null)
+const traces=computed(()=>traceIndex(current.value?.workbook))
 const view=ref('edit'),deliveryOpen=ref(false)
-function openLayout(){view.value='edit';layoutOpen.value=true}
+function openLayout(){
+  view.value='edit';layoutOpen.value=true;treeOpen.value=false
+}
+async function editLayout(){
+  openLayout()
+  await nextTick()
+  layoutEditor.value?.showBindings()
+}
 async function finalPreview(){
   if(awaitingProposal.value)return
   if(!current.value?.workbook)await trial()
@@ -45,6 +65,7 @@ function downloadTemplate(){
 }
 const layout=shallowRef(null),layoutOpen=ref(false),layoutInput=ref(null),layoutChanged=ref(false),requestId=ref(0)
 const snapshot=computed(()=>JSON.stringify(plan.value))
+const calculation=computed(()=>JSON.stringify(calculationPlan(plan.value)))
 const dirty=computed(()=>home.value?starting.value:!!base.value&&(visibility.value!==initialVisibility.value||notes.value!==initialNotes.value||layoutChanged.value||snapshot.value!==base.value||title.value!==baseName.value))
 const item=computed(()=>plan.value[section.value][index.value])
 const tables=computed(()=>[...plan.value.sources,...plan.value.steps.slice(0,section.value==='steps'?index.value:undefined)].map(t=>t.name))
@@ -53,7 +74,8 @@ const selected=computed(()=>resultFor(current.value,section.value,index.value))
 const prior=computed(()=>resultFor(baseline.value,section.value,index.value))
 const fields=shallowRef({}),fieldEnums=shallowRef({})
 const totalFiles=computed(()=>groups.value.flat().length)
-const awaitingProposal=computed(()=>choice.value==='import'&&assistant.value&&!!requestId.value&&initialPlan.value===snapshot.value)
+const freshImport=computed(()=>choice.value==='import'&&!revision.value&&isFreshImport(plan.value,initialPlan.value))
+const awaitingProposal=computed(()=>freshImport.value&&assistant.value&&!!requestId.value)
 const isReady=computed(()=>!awaitingProposal.value&&!!current.value&&!current.value.error&&(!layout.value||!!current.value.workbook))
 const isUpgrade=computed(()=>revision.value>0&&title.value===baseName.value)
 const readOnly=computed(()=>isUpgrade.value&&!saved.value[choice.value]?.canEdit)
@@ -63,13 +85,63 @@ const historical=computed(()=>isUpgrade.value&&saved.value.some(t=>t.name===base
 const canSave=computed(()=>!readOnly.value&&!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||dirty.value))
 const savedTitle=computed(()=>isUpgrade.value?'v'+revision.value:'新模板')
 watch(dirty,v=>emit('dirty',v))
-watch(snapshot,()=>invalidate(),{flush:'sync'})
+watch(()=>executionKey(plan.value),()=>invalidate(),{flush:'sync'})
 function invalidate(reset=false){
+  appliedReview.value=null
   if(reset){baseline.value=null;fields.value={};fieldEnums.value={};fileVersion.value++}
   else if(current.value&&!current.value.error)baseline.value=current.value
-  current.value=null;row.value=-1;notice.value='';error.value=''
+  current.value=null;focus.value=null;originCell.value=null;notice.value='';error.value=''
 }
-function select(key,i){view.value='edit';layoutOpen.value=false;section.value=key;index.value=i;row.value=-1;changesOnly.value=false}
+const editing=computed(()=>view.value==='edit'&&!layoutOpen.value)
+const activePhase=computed(()=>{
+  if(home.value)return 'sources'
+  if(view.value==='final')return 'final'
+  if(view.value==='graph'||view.value==='empty'||layout.value&&editing.value&&section.value==='outputs')return 'steps'
+  if(view.value==='inspect')return inspection.value?.type==='step'?'steps':'outputs'
+  return layoutOpen.value?'outputs':section.value
+})
+function select(key,i){
+  view.value='edit';layoutOpen.value=false;section.value=key;index.value=i
+  treeOpen.value=false;focus.value=null;originCell.value=null
+  editorOpen.value=key!=='steps'||!selected.value
+}
+function stageView(key){
+  treeOpen.value=false
+  if(key==='final')return finalPreview()
+  if(key==='outputs'&&layout.value)return editLayout()
+  if(key==='steps'&&!plan.value.steps.length){view.value='empty';layoutOpen.value=false;return}
+  const missing=key==='sources'?groups.value.findIndex(g=>!g.length):-1
+  select(key,missing>=0?missing:section.value===key&&item.value?index.value:0)
+}
+function addFromTree(key,op){
+  const input=editing.value&&section.value!=='outputs'?item.value?.name:null
+  add(key,op,input)
+}
+function follow(name,row=-1,field='',fromCell=originCell.value){
+  const key=plan.value.sources.some(s=>s.name===name)?'sources':'steps'
+  const i=plan.value[key].findIndex(s=>s.name===name)
+  if(i<0)return
+  select(key,i)
+  originCell.value=fromCell
+  focus.value={row,field:selected.value?.fields.includes(field)?field:''}
+  if(selected.value)editorOpen.value=false
+  nextTick(()=>document.querySelector('.step-canvas .edit-top')?.scrollIntoView({block:'nearest'}))
+}
+async function showCell(target){
+  if(awaitingProposal.value)return
+  let t=target
+  if(target.index!=null){
+    await run('preview',()=>evaluate(target.index))
+    if(current.value?.index!==target.index||error.value)return
+    t=destinations(traces.value,target.input,target.row,target.field)[0]
+    if(!t){
+      notice.value='已切换到对应文件，这一行没有可定位的成品单元格。'
+      return
+    }
+  }
+  originCell.value={target:{sheet:t.sheet,cell:t.address},trace:t}
+  await finalPreview()
+}
 function annotate(){
   seed.value=''
   assistant.value=true
@@ -81,6 +153,7 @@ function bind(binding){
 }
 function detach(){
   if(!confirm('移除当前 Excel 版式及其标注，保留加工步骤和数据表输出？'))return
+  saveChat(chatKey.value,null)
   layout.value=null;layoutChanged.value=true;layoutOpen.value=false;undo.value=null
   requestId.value=0;session.value++
   delete plan.value.bindings
@@ -92,9 +165,13 @@ function upload(file){
   return run('upload',async()=>{
     if(!file.size||file.size>5242880||!/[.]xlsx$/i.test(file.name))throw Error('请选择不超过 5 MB 的非空 .xlsx 模板')
     const inspected=await api.inspectLayout(code.value,file)
+    const fresh=freshImport.value
+    // Positions and pending source choices are only meaningful for the inspected layout.
+    saveChat(chatKey.value,null)
     layout.value={file,...inspected}
     requestId.value=0;session.value++;undo.value=null;layoutChanged.value=true
     plan.value.bindings=[];openLayout()
+    if(fresh)initialPlan.value=snapshot.value
     if(groups.value.every(a=>a.length))await evaluate()
   })
 }
@@ -111,11 +188,12 @@ async function previewProposal(changes){
   const next=applyProposal(plan.value,changes)
   const res=await api.flowTrial(form(JSON.stringify(next)))
   const zeroError=!res.error?emptyFilterError(next,res.stages):''
-  return {error:res.error||zeroError||null,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
+  return {trial:trialSummary(res),error:res.error||zeroError||null,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
     sheet:o.name,rows:o.count,before:current.value?.outputs.find(v=>v.name===o.name)?.count
   })),workbook:res.workbook,filled:!!layout.value&&!!res.workbook,files:res.files?.length}
 }
-const chatKey=computed(()=>'flow-chat:'+code.value+':'+(saved.value[choice.value]?.id||choice.value))
+const chatKeyFor=id=>'flow-chat:'+JSON.stringify([props.grants.user.username,code.value,id])
+const chatKey=computed(()=>chatKeyFor(saved.value[choice.value]?.id||choice.value))
 function forgetChat(){
   assistant.value=false
   saveChat(chatKey.value,null)
@@ -127,8 +205,70 @@ watch([assistant,chatKey],()=>{
     user:props.grants.user.username,sources:choice.value==='import'?clone(plan.value.sources):undefined}:null
   history.replaceState({...history.state,flowChat},'')
 })
-const context=computed(()=>({chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
-  imported:!plan.value.steps.length&&!!initialPlan.value&&initialPlan.value===snapshot.value&&!revision.value}))
+const referenceFile=shallowRef(null),workspace=ref(null)
+let generation=0
+function clearWorkspace(){
+  generation++
+  if(workspace.value)api.deleteAgentWorkspace(workspace.value.id).catch(()=>{})
+  workspace.value=null
+}
+watch([code,groups,layout,referenceFile,calculation],clearWorkspace,{deep:true,flush:'sync'})
+onBeforeUnmount(clearWorkspace)
+function forgetWorkspace(id){
+  // A restarted server or another tab can retire a cached workspace early.
+  // Never retry an authorization failure or delete a newer session.
+  if(id&&workspace.value?.id===id)workspace.value=null
+}
+async function ensureWorkspace(signal,revisionPlan){
+  if(!totalFiles.value)return undefined
+  const definition=revisionPlan?JSON.stringify(calculationPlan(revisionPlan)):calculation.value
+  if(workspace.value?.definition===definition&&Date.now()-workspace.value.created<25*60_000)return workspace.value.id
+  clearWorkspace()
+  const key=generation,body=form(definition)
+  if(referenceFile.value)body.set('reference',referenceFile.value)
+  const {workspaceId:id,referenceFiles}=await api.createAgentWorkspace(body)
+  if(key!==generation||signal?.aborted){
+    api.deleteAgentWorkspace(id).catch(()=>{})
+    throw Error('草稿已更改')
+  }
+  workspace.value={id,key,referenceFiles,definition,created:Date.now()}
+  return id
+}
+const layoutEditor=ref(null),inspection=ref(null)
+async function locate(rule){
+  if(busy.value)return
+  treeOpen.value=false
+  if(rule.type==='binding'&&layout.value){
+    openLayout()
+    await nextTick()
+    layoutEditor.value?.locate({sheet:rule.name,cell:rule.cell})
+    return
+  }
+  const key={step:'steps',output:'outputs',source:'sources'}[rule.type]
+  if(key){
+    const i=plan.value[key].findIndex(s=>(s.name||s.sheet)===rule.name)
+    if(i>=0&&!rule.pending)select(key,i)
+    else {inspection.value=rule;view.value='inspect'}
+  }else if(plan.value.split&&!rule.pending){
+    deliveryOpen.value=true
+    await nextTick()
+    document.querySelector(rule.type==='pattern'?'[aria-label="文件名规则"]':'[aria-label="拆分字段"]')?.focus()
+    return
+  }else {inspection.value=rule;view.value='inspect'}
+  await nextTick()
+  document.querySelector('.workspace .canvas')?.scrollIntoView({block:'nearest'})
+}
+function clearInspection(){if(view.value==='inspect')view.value='edit';inspection.value=null}
+watch([calculation,assistant],clearInspection)
+watch(referenceFile,()=>{appliedReview.value=null})
+const editorMemory=computed(()=>({session:session.value}))
+function showReview(review){proposed.value=review}
+const review=computed(()=>assistant.value?proposed.value:null)
+const changes=computed(()=>review.value?.changes||appliedReview.value?.changes||[])
+const previousStep=computed(()=>inspection.value?.type==='step'&&plan.value.steps.find(s=>s.name===inspection.value.name))
+const proposedSteps=computed(()=>review.value?.changes.filter(c=>c.type==='step'&&c.action!=='移除')||[])
+const context=computed(()=>({memory:editorMemory.value,locate,clearInspection,showReview,appliedReview:appliedReview.value,current:trialSummary(current.value),ensureWorkspace,forgetWorkspace,referenceFile:referenceFile.value,setReferenceFile:file=>{referenceFile.value=file},chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
+  imported:freshImport.value}))
 function exportResult(){
   run('export',()=>submit(api.flowJobCreate(form())))
 }
@@ -167,10 +307,11 @@ async function evaluate(i=0){
   // A failed split still has usable upstream fields for correcting the key mapping.
   fields.value=Object.fromEntries(res.stages.map(s=>[s.name,s.fields]))
   fieldEnums.value=Object.fromEntries(res.stages.filter(s=>s.enums&&Object.keys(s.enums).length).map(s=>[s.name,s.enums]))
-  current.value=res;row.value=-1
+  current.value=res;focus.value=null;originCell.value=null
 }
 function trial(){return run('trial',evaluate)}
 async function load(value){
+  referenceFile.value=null
   if(!exporting.value)job.value=null
   deliveryOpen.value=false;view.value='edit'
   if(value==='home'){
@@ -205,12 +346,12 @@ async function open(codeValue){
   saved.value=list;code.value=codeValue
   await load('home')
 }
-function begin({plan:next,groups:files,goal,ai,layout:original,reference,sampleTitle}){
+function begin({plan:next,groups:files,goal,ai,layout:original,reference,referenceFile:historyFile,sampleTitle}){
   run('import',async()=>{
-    saveChat('flow-chat:'+code.value+':import',null)
+    saveChat(chatKeyFor('import'),null)
     choice.value='import';title.value=baseName.value=sampleTitle||(next.sources.length===1?next.sources[0].name:'合成工作簿')
     revision.value=0;visibility.value=initialVisibility.value='SHARED';notes.value=initialNotes.value=''
-    plan.value=next;groups.value=files;layout.value=original
+    plan.value=next;groups.value=files;layout.value=original;referenceFile.value=historyFile||null
     if(original&&!reference)plan.value.bindings=[]
     layoutChanged.value=false;session.value++;undo.value=null;requestId.value=0
     base.value='{}';initialPlan.value=snapshot.value
@@ -239,7 +380,7 @@ onMounted(()=>run('init',async()=>{
     const i=saved.value.findIndex(t=>t.id===target.id)
     if(i<0)throw Error('未找到该模板版本')
     await load(String(i))
-  }else if(restore&&readChat('flow-chat:'+code.value+':'+(resume.id||resume.choice))){
+  }else if(restore&&readChat(chatKeyFor(resume.id||resume.choice))){
     const value=resume.id?String(saved.value.findIndex(t=>t.id===resume.id)):resume.choice
     if(value==='-1')return
     await load(value)
@@ -248,6 +389,7 @@ onMounted(()=>run('init',async()=>{
       plan.value.outputs=resume.sources.map(s=>output(s.name,s.name))
       groups.value=resume.sources.map(()=>[])
       base.value=snapshot.value
+      initialPlan.value=snapshot.value
     }
     if(!totalFiles.value)notice.value='对话已恢复。请重新选择本次试算所需的文件。'
     assistant.value=true
@@ -363,14 +505,19 @@ function removeFile(i){
 function apply(proposal){
   if(busy.value)return
   undo.value={snapshot:snapshot.value,groups:groups.value.map(a=>a.slice())}
+  const saved=plan.value.assistantRules?.notes
+  const generated=Array.isArray(saved)&&plan.value.instructions===saved.join('；').slice(0,2000)
+  const before=plan.value
   plan.value=applyProposal(plan.value,proposal)
-  if(!plan.value.instructions?.trim()&&proposal.instructions)plan.value.instructions=proposal.instructions
+  if(proposal.assistantRules)plan.value.assistantRules=clone(proposal.assistantRules)
+  if(generated||!plan.value.instructions?.trim()&&proposal.instructions)plan.value.instructions=proposal.instructions||''
   while(groups.value.length<plan.value.sources.length)groups.value.push([])
-  const key=proposal.outputs?.length?'outputs':proposal.steps.length?'steps':'sources'
+  const key=proposal.outputs?.length?'outputs':proposal.steps?.length?'steps':'sources'
   const last=proposal[key]?.at(-1)
   if(proposal.bindings?.length)layoutOpen.value=true
   else if(!last){select('outputs',0);layoutOpen.value=!!layout.value}
   else select(key,plan.value[key].findIndex(v=>key==='outputs'?v.sheet===last.sheet:v.name===last.name))
+  appliedReview.value={referenceReview:proposal.referenceReview,ruleReview:proposal.ruleReview,changes:changeSet(before,plan.value)}
   undo.value.applied=snapshot.value
   requestId.value=0;seed.value=''
   finalPreview()
@@ -382,8 +529,6 @@ function revert(){
 }
 const compared=computed(()=>prior.value&&selected.value&&prior.value.name===selected.value.name&&prior.value.fields.join('\0')===selected.value.fields.join('\0')&&
   (section.value!=='outputs'||baseline.value?.files?.[baseline.value.index]?.key===current.value?.files?.[current.value.index]?.key))
-const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).filter(({r,i})=>
-  !changesOnly.value||!compared.value||r.values.some((v,j)=>prior.value.rows[i]?.values[j]!==v)))
 </script>
 
 <template>
@@ -421,6 +566,8 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
       <button class="primary" :disabled="!!busy||exporting||!isReady" @click="exportResult"><FlowIcon name="download"/>{{plan.split?'导出 ZIP':'导出 Excel'}}</button>
     </div>
   </header>
+  <DesignStages v-if="code" :inert="!!busy" :home="home" :plan="plan" :current="activePhase" :layout="!!layout"
+    :result="current" :awaiting="awaitingProposal" :files-ready="!home&&groups.length>0&&groups.every(g=>g.length)" @go="stageView"/>
   <FlowJob v-if="job" :job="job" @cancel="cancel" @dismiss="job=null"/>
   <dialog ref="saveModal" class="save-modal" aria-labelledby="save-title" @cancel.prevent="cancelSave">
     <form v-if="beforeSave" @submit.prevent="save">
@@ -469,26 +616,30 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
     @preview="previewFile" @trial="trial" @single="single"/>
   <FlowStart v-if="home&&code" :key="session" :code="code" :saved="saved" :busy="busy" @dirty="starting=$event"
     @open="switchTo" @begin="begin" @unauthorized="emit('unauthorized',$event)"/>
-  <div v-else-if="code" class="workspace" :class="{withAgent:assistant}">
-    <aside class="outline" :inert="!!busy">
+  <div v-else-if="code" class="workspace" :class="{withAgent:assistant}" :style="{'--assistant-width':assistantWidth+'px'}">
+    <button class="tree-toggle" :aria-expanded="treeOpen" :disabled="!!busy" aria-controls="design-outline" @click="treeOpen=!treeOpen">
+      <FlowIcon name="graph"/>{{treeOpen?'收起目录':'步骤目录'}}<small>{{plan.sources.length}} 个数据源 · {{plan.steps.length}} 步加工</small>
+    </button>
+    <aside id="design-outline" class="outline" :class="{expanded:treeOpen}" :inert="!!busy">
       <section class="views">
-        <button :disabled="awaitingProposal" :aria-pressed="view==='final'" @click="finalPreview"><FlowIcon name="preview"/>最终预览</button>
-        <button :aria-pressed="view==='graph'" @click="view='graph'"><FlowIcon name="graph"/>流程画布</button>
+        <button :aria-pressed="view!=='graph'" @click="stageView('steps')"><FlowIcon name="sources"/>步骤视图</button>
+        <button :aria-pressed="view==='graph'" @click="view='graph';treeOpen=false"><FlowIcon name="graph"/>流程画布</button>
       </section>
-      <section v-for="(label,key) in sections" :key="key">
-        <div class="rail-head"><b>{{layout&&key==='outputs'?'中间结果表':label}}</b>
-          <select v-if="key==='steps'" aria-label="添加加工步骤" value="" @change="if($event.target.value)add(key,$event.target.value);$event.target.value=''">
-            <option value="">＋ 添加</option><option v-for="(op,k) in operations" :key="k" :value="k">{{op}}</option>
-          </select>
-          <button v-else class="link" :aria-label="'添加'+label" @click="add(key)">＋ 添加</button>
+      <details v-if="proposedSteps.length" class="proposal-steps" :open="proposedSteps.length<=4">
+        <summary>助手建议 · {{proposedSteps.length}} 步{{review.caution?'待核对':'待应用'}}</summary>
+        <button v-for="c in proposedSteps" :key="c.name" class="link" @click="locate(c)">{{c.action}} · {{c.name}}</button>
+      </details>
+      <StepTree :plan="plan" :groups="groups" :result="current" :section="section" :index="index" :editing="editing"
+        :changes="changes" :pending="!!review" @select="select" @add="addFromTree"/>
+      <section>
+        <div class="rail-head"><b>{{layout?'中间结果表':'输出表'}}</b>
+          <button class="link" aria-label="添加输出表" @click="add('outputs')">＋ 添加</button>
         </div>
-        <button class="node" v-for="(t,i) in plan[key]" :key="i" :aria-pressed="view==='edit'&&!layoutOpen&&section===key&&index===i" @click="select(key,i)">
-          <span class="num" v-if="key==='steps'">{{String(i+1).padStart(2,'0')}}</span>
-          <span class="num" v-else><FlowIcon :name="key"/></span>
-          <span>{{t.name||t.sheet||'未命名'}}<small>{{key==='sources'?groups[i]?.length+' 份文件':key==='steps'?operations[t.op]:t.input}}</small></span>
-          <small class="count" v-if="resultFor(current,key,i)">{{resultFor(current,key,i).count}} 行</small>
+        <button class="node" v-for="(t,i) in plan.outputs" :key="i" :aria-pressed="editing&&section==='outputs'&&index===i" @click="select('outputs',i)">
+          <span class="num"><FlowIcon name="outputs"/></span>
+          <span>{{t.sheet||'未命名'}}<small>{{t.input}}</small></span>
+          <small class="count" v-if="current?.outputs[i]">{{current.outputs[i].count}} 行</small>
         </button>
-        <small class="empty" v-if="!plan[key].length">按需添加{{label}}</small>
       </section>
       <section class="delivery">
         <div class="rail-head"><b>输出模板</b></div>
@@ -499,7 +650,27 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         </div>
       </section>
     </aside>
-    <main v-if="view==='graph'" class="canvas" :inert="!!busy">
+    <main v-if="view==='empty'" class="canvas empty-steps" :inert="!!busy">
+      <h2>加工数据</h2>
+      <p>可以直接使用原表，也可以先筛选、计算或汇总。选择操作后可指定输入表。</p>
+      <div class="actions">
+        <button v-for="(label,op) in operations" :key="op" @click="add('steps',op)">{{label}}</button>
+      </div>
+      <button class="primary" @click="stageView('outputs')">{{layout?'直接标注模板':'直接配置输出'}} →</button>
+    </main>
+    <main v-else-if="view==='inspect'&&inspection" class="canvas inspecting">
+      <div class="edit-top">
+        <h2>{{inspection.title}}</h2>
+        <small>助手建议 · 尚未应用</small>
+      </div>
+      <template v-if="previousStep">
+        <b>当前规则</b><p>{{description(previousStep)}}</p>
+      </template>
+      <b>建议{{inspection.action||'配置'}}</b><p>{{inspection.text}}</p>
+      <p v-if="inspection.stage">本地试算 {{inspection.stage.rows}} 行 · {{inspection.stage.columns}} 列</p>
+      <button @click="view='edit'">返回草稿</button>
+    </main>
+    <main v-else-if="view==='graph'" class="canvas" :inert="!!busy">
       <FlowGraph :plan="plan" :layout="layout" :result="current" @select="select" @layout="openLayout" @add="(op,input)=>add('steps',op,input)"/>
     </main>
     <main v-else-if="view==='final'" class="canvas final-view" :inert="!!busy">
@@ -507,7 +678,7 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         <h2>最终预览 · {{current?.workbook?.sheets.length||0}} 张工作表</h2>
         <div class="actions">
           <button v-if="layout" class="link" @click="downloadTemplate"><FlowIcon name="download"/>下载原始版式</button>
-          <button v-if="layout" @click="openLayout"><FlowIcon name="edit"/>调整模板标注</button>
+          <button v-if="layout" @click="editLayout"><FlowIcon name="edit"/>调整模板标注</button>
         </div>
       </div>
       <details class="rules">
@@ -521,15 +692,17 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         <template v-else><p v-for="s in plan.outputs" :key="s.sheet">{{s.sheet}} · {{description(s)}}</p></template>
       </details>
       <p v-if="layout?.removed.length" class="problem">以下公式不支持，导入时已移除。{{layout.removed.join('、')}}</p>
-      <WorkbookPreview v-if="current?.workbook" :result="current.workbook"/>
+      <TracePreview v-if="current?.workbook" :result="current" :traces="traces" :layout="!!layout" :target="originCell?.target"
+        @focus="originCell=null" @locate="locate" @follow="follow"/>
       <p v-else>请核对配置并重新运行试算。</p>
     </main>
     <main v-else-if="layoutOpen&&layout" :inert="!!busy" class="canvas">
-      <FlowLayout :key="session" :layout="layout" :bindings="plan.bindings" :result="current?.workbook"
+      <FlowLayout ref="layoutEditor" :key="session" :layout="layout" :bindings="plan.bindings" :result="current?.workbook"
+        :trial-result="current" :traces="traces" @locate="locate" @follow="follow"
         :fields="fields" :ready="!!Object.keys(fields).length" @annotate="annotate" @trial="trial" @bind="bind"
         @remove="b=>plan.bindings=plan.bindings.filter(v=>v!==b)" @detach="detach" @upload="layoutInput.click()"/>
     </main>
-    <main v-else-if="item" :inert="!!busy" class="canvas">
+    <main v-else-if="item" :inert="!!busy" class="canvas step-canvas">
       <section v-if="revision&&groups.some(a=>!a.length)" class="refill">
         <b>为已保存的模板补充数据</b>
         <div v-for="(src,i) in plan.sources" :key="i">
@@ -540,54 +713,33 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
         </div>
       </section>
       <div class="edit-top">
-        <h2>{{sections[section]}} · {{item.name||item.sheet}}</h2>
-        <div>
-          <template v-if="section==='steps'">
+        <h2>{{section==='steps'?String(index+1).padStart(2,'0')+' · '+item.name:sections[section]+' · '+(item.name||item.sheet)}}</h2>
+        <div class="actions">
+          <button v-if="originCell" class="link" @click="finalPreview">← 返回 {{originCell.target.sheet}} {{originCell.target.cell}}</button>
+          <button v-if="selected" class="edit-toggle" :aria-expanded="editorOpen" @click="editorOpen=!editorOpen">
+            <FlowIcon name="edit"/>{{editorOpen?'收起配置':section==='steps'?'编辑规则':'编辑配置'}}
+          </button>
+          <template v-if="section==='steps'&&(editorOpen||!selected)">
             <button class="link" :disabled="index===0" @click="move(-1)">上移</button>
             <button class="link" :disabled="index===plan.steps.length-1" @click="move(1)">下移</button>
           </template>
-          <button class="link" v-if="section==='steps'||plan[section].length>1" @click="remove">删除</button>
+          <button class="link" v-if="(editorOpen||!selected)&&(section==='steps'||plan[section].length>1)" @click="remove">删除</button>
         </div>
       </div>
-      <FlowEditor :key="session+'-'+section+index" :section="section" :item="item" :fields="fields" :files="groups[index]||[]" :tables="tables"
+      <FlowEditor v-if="editorOpen||!selected" :key="session+'-'+section+index" :section="section" :item="item" :fields="fields" :files="groups[index]||[]" :tables="tables"
         @rename="changeName" @op="changeOp" @files="append" @remove-file="removeFile"/>
-      <section class="result">
-        <div class="edit-top">
-          <h2>试算结果</h2>
-          <small>{{totalFiles}} 份文件 · {{plan.steps.length}} 步加工 · {{plan.outputs.length}} 张输出表</small>
-        </div>
-        <template v-if="selected">
-          <p class="description">{{description(item)}}</p>
-          <p v-if="current?.files">{{section==='outputs'&&!layout?'当前文件 · '+current.files[current.index].name:'这里显示所有文件的合并数据。'+(layout?'请在最终预览中切换文件。':'请点选输出表核对分组。')}}</p>
-          <p v-for="note in selected.notes" :key="note">{{note}}</p>
-          <p v-if="compared">上次 {{prior.count}} 行 → 本次 {{selected.count}} 行。按相同位置对比。
-            <label><input type="checkbox" v-model="changesOnly">只看变化行</label></p>
-          <div class="data-scroll">
-            <table aria-label="步骤试算结果">
-              <thead><tr><th>来源</th><th v-for="f in selected.fields" :key="f">{{f}}</th></tr></thead>
-              <tbody>
-                <tr v-for="{r,i} in visibleRows" :key="i" :class="{active:row===i}" @click="row=i">
-                  <td><button class="link" :aria-label="'查看第 '+(i+1)+' 行来源'">{{r.originCount}} 行</button></td>
-                  <td v-for="(v,j) in r.values" :key="j" :class="{changed:compared&&prior.rows[i]?.values[j]!==v}"
-                    :title="compared?'上次 '+(prior.rows[i]?.values[j]??'无'):v">{{v||'—'}}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p>共 {{selected.count}} 行，预览前 30 行。点击行查看来源。{{changesOnly&&compared?'其中 '+visibleRows.length+' 行有变化。':''}}</p>
-          <div v-if="selected.rows[row]" class="origin">
-            <b>第 {{row+1}} 行来自 {{selected.rows[row].originCount}} 条记录</b>
-            <p v-for="(o,i) in selected.rows[row].origins" :key="i"><strong>{{o.source}}</strong><span>{{o.file}} · {{o.sheet}}</span><span>第 {{o.row}} 行</span></p>
-            <small v-if="selected.rows[row].originCount>30">这里只展示前 30 条来源。</small>
-          </div>
-        </template>
-        <div v-else class="placeholder">
+      <StepResult v-if="selected" :selected="selected" :item="item" :section="section" :plan="plan" :layout="!!layout"
+        :result="current" :prior="compared?prior:null" :traces="traces" :focus="focus" :trace="originCell?.trace"
+        @follow="follow" @preview="showCell" @locate="locate"/>
+      <section v-else class="result">
+        <div class="placeholder">
           <p v-if="busy">正在读取数据…</p>
           <p v-else-if="current?.error">请先修正上方提示。点击已完成的步骤仍可查看中间结果。</p>
           <p v-else>{{totalFiles?'配置已更新，请运行试算查看结果。':'选择左侧数据源，添加 Excel 文件后即可试算。'}}</p>
         </div>
       </section>
     </main>
+    <AssistantDivider v-if="assistant" @resize="assistantWidth=$event"/>
     <FlowCopilot v-if="assistant" :context="context" :book="layout?.book" :request-id="requestId" :key="session" :code="code" :plan="plan" :fields="fields" :locked="!!busy"
       @unauthorized="emit('unauthorized',$event)" @apply="apply" @close="assistant=false;seed='';requestId=0"/>
   </div>
@@ -595,6 +747,36 @@ const visibleRows=computed(()=>(selected.value?.rows||[]).map((r,i)=>({r,i})).fi
 </template>
 <style src="./flow.css"></style>
 <style scoped>
+@media(min-width:1051px){
+  .studio .workspace.withAgent{
+    position:relative;
+    grid-template-columns:clamp(200px,calc((100% - var(--assistant-width)) * .35),236px) minmax(0,1fr) var(--assistant-width)
+  }
+  .workspace.withAgent .canvas{padding-inline:clamp(12px,3%,20px);overflow-x:auto}
+}
+.inspecting{overflow-wrap:anywhere}
+.inspecting p{margin:5px 0 16px;line-height:1.8;color:var(--secondary)}
+.inspecting small{color:#925308}
+.tree-toggle{display:none}
+@media(max-width:720px){
+  .studio .outline:not(.expanded){display:none}
+  .studio .outline.expanded{max-height:55dvh}
+  .studio .tree-toggle{display:flex;align-items:center;gap:7px;text-align:left;height:39px;background:#f8fbfa;color:var(--green);border:0;border-bottom:var(--edge);border-radius:0}
+  .tree-toggle small{margin-left:auto}
+  .tree-toggle:after{content:'';border-right:1.5px solid;border-bottom:1.5px solid;transform:rotate(45deg);width:6px;height:6px;margin:0 4px 3px}
+  .tree-toggle[aria-expanded=true]:after{transform:rotate(225deg);margin-bottom:-2px}
+  .studio .bar .title .divider-line{display:none}
+  .studio .workspace{min-height:0;align-content:start}
+}
+.step-canvas .edit-top{scroll-margin-top:90px}
+.step-canvas .edit-top h2{font-size:17px}
+.step-canvas .edit-top button.edit-toggle{display:inline-flex;align-items:center;gap:5px;height:30px;color:var(--green);font-size:12px}
+.step-canvas>.edit-top+.result{margin-top:12px}
+.proposal-steps{padding:8px 6px;margin-top:10px;background:#fff7e8;color:#87530a;font-size:12px;border-radius:6px}
+.proposal-steps button.link{display:block;text-align:left;color:inherit;overflow-wrap:anywhere;white-space:normal}
+.proposal-steps summary{font-weight:600}
+.empty-steps p,.empty-steps .actions{margin:14px 0;color:var(--secondary)}
+.empty-steps .actions button{font-size:13px;height:32px}
 .save-modal{width:min(calc(100% - 24px),510px);max-height:92dvh;padding:24px;border:var(--edge);border-radius:14px;color:inherit;box-shadow:0 16px 52px #10201925}
 .save-modal::backdrop{background:#10201952}
 .save-modal h2{font-size:18px}

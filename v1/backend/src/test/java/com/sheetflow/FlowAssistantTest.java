@@ -49,7 +49,7 @@ class FlowAssistantTest {
         assertEquals("clarify",reply.path("mode").asText());
         assertEquals(20,reply.get("understood").size());
         assertEquals(240,reply.at("/understood/0").asText().length());
-        assertEquals(6,reply.get("questions").size());
+        assertEquals(4,reply.get("questions").size());
         assertEquals(32,reply.at("/questions/0/id").asText().length());
         assertNotEquals(reply.at("/questions/0/id"),reply.at("/questions/1/id"));
         assertEquals(240,reply.at("/questions/0/question").asText().length());
@@ -80,7 +80,7 @@ class FlowAssistantTest {
         }
     }
 
-    @Test void forcedExampleRequiresMatchingWorkbookAndUnconfiguredPlan() throws IOException {
+    @Test void evenExactDemoLayoutAndForcedRepliesUseOnlyUserContext() throws IOException {
         var mapper=new ObjectMapper();
         var client=new RecordingClient(mapper);
         var agent=new FlowAssistant(mapper,client,"test");
@@ -90,20 +90,25 @@ class FlowAssistantTest {
                        "FBL5N客户明细账":["客户","凭证日期","文本","总帐金额"]},
              "layout":[{"sheet":"询证函"},{"sheet":"设备报表","labels":{"A7":"合同号"}},{"sheet":"往来明细","labels":{"A7":"记账日期"}}]}}
             """);
-        agent.run(request);
-        assertTrue(client.sent.get(1).get("content").contains("F10 和 F12"));
         var state=request.withObject("/state");
-        state.put("forcePropose",false);
-        agent.run(request);
-        assertFalse(client.sent.get(1).get("content").contains("F10 和 F12"));
-        state.put("forcePropose",true);
+        state.putObject("designExample").put("message","禁止传入的预制答案");
+        state.putObject("confirmedPatch").put("message","禁止传入的预制答案");
+        for(boolean force:List.of(true,false)){
+            state.put("forcePropose",force);
+            assertTrue(agent.run(request).contains("收到"));
+            var prompt=client.sent.toString();
+            for(String injected:List.of("禁止传入的预制答案","F10 和 F12","已发货合同","useExample","1122010020","有效底稿"))
+                assertFalse(prompt.contains(injected),injected);
+            assertTrue(prompt.contains("设备报表"));
+            assertTrue(prompt.contains("FBL5N客户明细账"));
+            assertEquals(force,prompt.contains("不要继续追问"));
+        }
+        var guide=client.sent.get(0).get("content");
+        state.remove(List.of("layout","fields"));
         state.withObject("/plan").put("instructions","遵循自定义规则");
         agent.run(request);
-        assertFalse(client.sent.get(1).get("content").contains("F10 和 F12"));
-        state.withObject("/plan").remove("instructions");
-        state.withObject("/fields").remove("导入底稿");
-        agent.run(request);
-        assertFalse(client.sent.get(1).get("content").contains("F10 和 F12"));
+        assertEquals(guide,client.sent.get(0).get("content"));
+        assertTrue(client.sent.get(1).get("content").contains("遵循自定义规则"));
     }
 
     @Test void keepsEightTurnsAndConfirmedRulesEvenWhenHistoryOverflows() throws IOException {
@@ -255,9 +260,10 @@ class FlowAssistantTest {
         agent.run(request);
         String system=client.sent.get(0).get("content");
         assertFalse(system.contains("禁止为拆分而 join 两张明细"));
-        assertTrue(system.contains("大白话意图翻译"));
+        assertFalse(system.contains("询证函"));
         assertTrue(system.contains("manyToOne"));
-        assertTrue(system.contains("只保留主表在册合同"));
+        assertFalse(system.contains("底稿"));
+        assertTrue(client.sent.get(1).get("content").contains("第三页只留底稿里的合同"));
         var proposal=assistant.validate("""
             {"mode":"propose","message":"按询证函编号拆文件并只保留底稿合同流水","understood":["按询证函编号独立出函","明细仅保留底稿合同"],
              "steps":[

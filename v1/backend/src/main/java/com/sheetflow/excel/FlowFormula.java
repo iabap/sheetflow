@@ -15,7 +15,8 @@ final class FlowFormula implements Closeable {
     private static final Set<String> BLOCKED=Set.of("INDIRECT","OFFSET","HYPERLINK","WEBSERVICE","RTD","CELL","INFO","RAND","RANDBETWEEN","NOW");
     private static final Pattern CALL=Pattern.compile("([\\p{L}\\d_.]+)\\s*\\(");
     private static final Pattern STRING=Pattern.compile("\"(?:[^\"\\r\\n]|\"\")*\"");
-    private static final Pattern FIELD=Pattern.compile("\\[([^\\[\\]]+)]");
+    // A bracket in an Excel string is literal text, including after an escaped quote.
+    private static final Pattern TERMS=Pattern.compile(STRING.pattern()+"|\\[([^\\[\\]]+)]");
     private static final Pattern AREA=Pattern.compile("(?i)([A-Z]+)(\\d*):([A-Z]+)(\\d*)|([0-9]+):([0-9]+)");
     static boolean allowed(String expression){
         if(expression==null||expression.isBlank()||expression.length()>2048)return false;
@@ -68,16 +69,21 @@ final class FlowFormula implements Closeable {
     FlowFormula(List<String> fields,String raw) throws IOException {
         if(raw==null||raw.isBlank()||raw.length()>2048)throw new IllegalArgumentException("请输入本行公式");
         String expression=raw.strip().replaceFirst("^=","");
-        String literal=STRING.matcher(FIELD.matcher(expression).replaceAll("0")).replaceAll("0");
+        String literal=TERMS.matcher(expression).replaceAll("0");
         if(Pattern.compile("(?i)(?<![A-Z0-9_.])[$]?[A-Z]{1,3}[$]?[0-9]+(?![A-Z0-9_(])").matcher(literal).find())
             throw new IllegalArgumentException("请用 [列名] 代替本行公式中的单元格坐标");
         var columns=new LinkedHashMap<String,Integer>();
-        var formula=FIELD.matcher(expression).replaceAll(m->{
-            String name=m.group(1);
-            if(!fields.contains(name))throw new IllegalArgumentException("公式找不到列「"+name+"」");
+        var terms=TERMS.matcher(expression);
+        var rewritten=new StringBuilder();
+        int reference=0;
+        while(terms.find())if(terms.group(1)!=null){
+            String name=terms.group(1);
+            reference++;
+            if(!fields.contains(name))throw new IllegalArgumentException("公式找不到列「"+name+"」（第 "+reference+" 个列引用）");
             int col=columns.computeIfAbsent(name,k->columns.size());
-            return CellReference.convertNumToColString(col)+"1";
-        });
+            terms.appendReplacement(rewritten,CellReference.convertNumToColString(col)+"1");
+        }
+        String formula=terms.appendTail(rewritten).toString();
         if(!allowed(formula)||columns.isEmpty()||formula.contains("!")||formula.contains(":"))
             throw new IllegalArgumentException("请用 [列名] 编写本行公式，如 ROUND([单价]*[数量],2)");
         book=new XSSFWorkbook();

@@ -51,6 +51,7 @@ class ModelConfigTest extends PlatformTest {
                 var response=send(a,post("/api/flows/agent?code=DEMO"),Map.of("state",Map.of("modelId",id),
                         "messages",List.of(Map.of("content","test")))).andReturn().getResponse().getContentAsString();
                 assertTrue(response.contains("mock-ok"));
+                assertTrue(response.contains("\"generatedBy\":\"mock\""));
                 var body=requests.get(0);
                 assertEquals("mock",body.path("model").asText());
                 if(provider.equals("OLLAMA")){
@@ -65,6 +66,13 @@ class ModelConfigTest extends PlatformTest {
                 }
                 assertTrue(auth.stream().allMatch("Bearer secret-value"::equals));
                 ok(a,delete("/api/models/"+id),null);
+                int before=requests.size();
+                var stale=send(a,post("/api/flows/agent?code=DEMO"),Map.of("state",Map.of("modelId",id),
+                        "messages",List.of(Map.of("content","test")))).andReturn().getResponse()
+                        .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+                assertTrue(stale.contains("所选模型已停用或不存在"),stale);
+                assertFalse(stale.contains("generatedBy"));
+                assertEquals(before,requests.size());
                 for(String action:List.of("MODEL_CREATE","MODEL_UPDATE","MODEL_DELETE")){
                     var events=ok(a,get("/api/audit?action="+action),null);
                     assertTrue(events.get("total").asInt()>0);

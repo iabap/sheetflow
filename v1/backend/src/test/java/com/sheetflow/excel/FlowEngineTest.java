@@ -232,4 +232,31 @@ class FlowEngineTest {
         assertThat(result.outputs().get(0).rows()).extracting(Line::values)
                 .containsExactly(List.of("甲","2026-08-31","318910"),List.of("乙","",""));
     }
+
+    @Test void filterAndSortSupportDatesWithBlankFooterRows() throws Exception {
+        var ledger=book("流水.xlsx",new Object[]{"凭证日期","金额"},
+                new Object[]{"2026-10-31",100},new Object[]{"2026-11-01",200},
+                new Object[]{"2026/1/9",50},new Object[]{"",350});
+        var result=new FlowEngine().run(plan("""
+            {"name":"截止内","op":"filter","input":"A","field":"凭证日期","fn":"lte","constant":true,"arg":"2026-10-31"},
+            {"name":"C","op":"sort","input":"截止内","field":"凭证日期","fn":"numAsc"}
+            """,OUT),List.of(List.of(ledger),List.of(products())));
+        assertThat(result.error()).isNull();
+        assertThat(result.outputs().get(0).rows()).extracting(Line::values)
+                .containsExactly(List.of("2026/1/9","50"),List.of("2026-10-31","100"));
+    }
+    @Test void dateTextSortAndComparison()throws Exception{
+        var file=book("日期.xlsx",new Object[]{"日期","金额"},
+                new Object[]{"2026/1/10",10},new Object[]{"2026/1/9",9},new Object[]{"2026.1.8",8},
+                new Object[]{"2026年1月7日 10:01",7},new Object[]{"2026年1月6日",6},new Object[]{"",1});
+        for(String fn:List.of("asc","desc","numAsc","numDesc")){
+            var result=new FlowEngine().run(plan("""
+                {"name":"日期内","op":"filter","input":"A","field":"日期","fn":"gte","constant":true,"arg":"2026.1.7"},
+                {"name":"C","op":"sort","input":"日期内","field":"日期","fn":"%s"}
+                """.formatted(fn),OUT),List.of(List.of(file),List.of(products())));
+            assertThat(result.error()).isNull();
+            assertThat(result.outputs().get(0).rows()).extracting(r->r.values().get(1))
+                    .containsExactlyElementsOf(fn.toLowerCase().endsWith("asc")?List.of("7","8","9","10"):List.of("10","9","8","7"));
+        }
+    }
 }

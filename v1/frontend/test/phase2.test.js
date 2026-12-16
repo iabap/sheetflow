@@ -41,13 +41,17 @@ test('session restores confirmed rules, clarification and answers only for match
     getItem:key=>store.get(key),setItem:(key,value)=>store.set(key,value),removeItem:key=>store.delete(key)}})
   t.after(()=>delete globalThis.sessionStorage)
   const key='flow-chat:DEMO:4'
-  const session={messages:[{role:'user',id:'1',content:'汇总'}],understood:['按客户汇总'],
+  const session={modelId:23,messages:[{role:'user',id:'1',content:'汇总'}],understood:['按客户汇总'],
     clarification:{message:'如何汇总',questions:[{id:'q1',question:'口径'}]},answers:{q1:{selected:['求和'],custom:'按月'}}}
   saveChat(key,{...session,workbook:{rows:['private']},proposal:{}})
   assert.deepEqual(readChat(key),session)
   assert.equal(readChat('flow-chat:DEMO:5'),null)
   saveChat(key,null)
   assert.equal(readChat(key),null)
+  for(const flag of ['standard','localDesign']){
+    store.set(key,JSON.stringify({...session,clarification:{...session.clarification,[flag]:true}}))
+    assert.equal(readChat(key),null)
+  }
   store.set(key,'{broken')
   assert.equal(readChat(key),null)
   store.set(key,JSON.stringify({...session,answers:{}}))

@@ -44,11 +44,12 @@ function token(event){
     <select aria-label="插入命名字段" value="" @change="token">
       <option value="">＋ 插入字段</option>
       <option v-if="split.serialRule" value="{流水号}">流水号</option><option value="{序号}">三位序号</option><option value="{分组}">分组值</option>
+      <option value="{分组:02}">分组值 · 补足两位</option><option value="{序号:02}">序号 · 补足两位</option>
       <option v-for="f in fields[split.input]" :key="f" :value="'{'+f+'}'">{{f}}</option>
     </select>
     <button class="primary" :disabled="!split.field" @click="emit('trial')">预览文件清单</button>
   </div>
-  <small>例如选择客户编号，两个客户会得到两份 Excel，分别只包含各自的数据。文件名可用组内唯一的值，自动添加 .xlsx，重名加编号。每批最多 2000 份。</small>
+  <small>例如选择客户编号，两个客户会得到两份 Excel，分别只包含各自的数据。用 {分组:02} 将原编号 7 补为 07，用 {序号:02} 重新编号。文件名可用组内唯一的值，自动添加 .xlsx，重名加编号。每批最多 2000 份。</small>
   <div v-if="sources.length" class="pairs">
     <b>其他表的对应字段</b>
     <label v-for="src in sources" :key="src">{{src}}
@@ -110,6 +111,13 @@ header{justify-content:space-between;font-size:13px;color:var(--ink)}
 .manifest span{border-radius:5px;font-family:ui-monospace,monospace;justify-self:start}
 .manifest small{border-radius:12px;text-align:right;justify-self:end}
 .manifest button[aria-pressed=true] :is(span,small){background:white;color:var(--green)}
+@media(max-width:720px){
+  .delivery-editor:not(.configure) .preview{gap:4px 8px}
+  .delivery-editor:not(.configure) .preview b{padding:0;background:none}
+  .delivery-editor:not(.configure) .preview label{order:3;width:100%}
+  .delivery-editor:not(.configure) .preview button{margin-left:auto}
+  .delivery-editor:not(.configure) .preview select{flex:1}
+}
 @media(max-width:940px){
   .setup{grid-template-columns:repeat(2,minmax(0,1fr))}
   .setup label:nth-child(3){grid-column:span 2}
