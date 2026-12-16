@@ -111,9 +111,10 @@ function commit(){
   })
 }
 function showMarket(){
-  if(!busy.value)select(null)
+  if(busy.value)return false
+  select(null)
 }
-defineExpose({showMarket})
+defineExpose({showHome:showMarket})
 watch(error,()=>alert.value?.scrollIntoView({block:'nearest'}),{flush:'post'})
 const publisher=computed(()=>props.grants.publishers.includes(code.value))
 const directory=computed(()=>{
@@ -561,11 +562,10 @@ function changePreview(event){
 <style scoped>
 .serial-note{color:var(--secondary);margin-bottom:12px;font-size:12px}
 .serial-note a{color:var(--green)}
-.runner{min-height:540px;overflow-wrap:anywhere;padding:26px clamp(16px,2.5vw,40px) 32px}
+.runner{overflow-wrap:anywhere}
 .line,.cluster,.runner h2,.runner button,.file,.zone{display:flex;align-items:center;gap:8px}
 .line,.cluster{flex-wrap:wrap;min-width:0}
 .line{justify-content:space-between}
-.runner h1{font-size:23px}
 .runner header p,.description,.issue p{color:var(--secondary);margin-top:6px}
 .runner small{color:#607269}
 .runner select{min-width:0;max-width:100%;text-overflow:ellipsis}
@@ -710,7 +710,6 @@ function changePreview(event){
 .results>details{margin-top:16px}
 .counts{border-top:var(--edge);margin-top:8px;padding:8px 0 0}
 @media(max-width:900px){
-  .runner{padding:18px 14px}
   .filters{gap:10px}
   .filters button{font-size:12px;padding:0 7px}
   .market-card{padding:15px}

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {api} from '../src/api.js'
-import {assistantError,isFreshImport,referenceProblem,requestHistory,traceLine,traceSummary} from '../src/agentWorkspace.js'
+import {assistantError,isFreshImport,referenceProblem,requestHistory,traceLine,traceSummary,trialMessage} from '../src/agentWorkspace.js'
 
 test('long-term instructions keep an imported plan eligible; custom outputs and prior edits do not',()=>{
   const plan={instructions:'',sources:[{name:'来源',header:2}],outputs:[{input:'来源',sheet:'清单',columns:[]}],steps:[],bindings:[]}
@@ -69,4 +69,12 @@ test('workspace upload and deletion use csrf and encoded id',async t=>{
   const {workspaceId}=await api.createAgentWorkspace(body)
   await api.deleteAgentWorkspace(workspaceId)
   assert.deepEqual(calls,[['/api/flows/agent/workspace','POST',body],['/api/flows/agent/workspace/a%2Fb','DELETE',undefined]])
+})
+
+test('legacy trial errors and failed trace steps do not show repair instructions',()=>{
+  const raw='分文件 · SPLIT_EMPTY: 拆分字段存在空值。不要将其他表的列名加入本表'
+  assert.match(trialMessage(raw),/分组列为空/)
+  assert.doesNotMatch(traceLine({title:'核对分文件',status:'error',summary:raw}),/SPLIT_|不要将/)
+  assert.doesNotMatch(trialMessage('SPLIT_KEYS: 请检查 split.keys'),/split|SPLIT/)
+  assert.equal(trialMessage('第 3 步的公式找不到「金额」'),'第 3 步的公式找不到「金额」')
 })

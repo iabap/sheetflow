@@ -105,11 +105,23 @@ const origin=r=>r.runMode==='RUNNER'?'模板运行':'设计台'
 </template>
 <style scoped>
 .active-jobs{margin:12px 0}.active-jobs h2{font-size:14px;margin-bottom:8px}
-.search-box{flex:1 1 220px}
-.platform .pagination{flex-wrap:wrap;margin-top:18px}
+.platform{display:flex;flex-direction:column}
+.toolbar{margin-top:0}
+.search-box{flex:1 1 200px}
+.platform .pagination{flex-wrap:wrap;margin-top:auto;padding-top:18px}
 .pagination span{margin-right:auto;color:var(--secondary)}
 .pagination :is(select,button){height:32px}
 .toolbar label{min-width:0;font-size:12px}
+@media(min-width:701px) and (max-width:1000px){
+  .toolbar{display:grid;grid-template-columns:1fr 1fr 110px}
+  .toolbar:has(select:only-of-type) .search-box{grid-column:span 2}
+  .toolbar input[type=date]{flex:1}
+  .platform :is(th,td){padding-inline:6px}
+  .platform tr>:nth-child(6){display:none}
+}
+@media(min-width:701px) and (max-width:840px){
+  .platform tr>:nth-child(4){display:none}
+}
 @media(max-width:700px){
   .toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   .toolbar .search-box{grid-column:1/-1;width:100%}
@@ -132,7 +144,7 @@ const origin=r=>r.runMode==='RUNNER'?'模板运行':'设计台'
 }
 .files{max-width:142px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
 td:nth-child(2),td:nth-child(5){min-width:145px;max-width:220px}
-td:nth-child(6){min-width:165px;width:264px}
+td:nth-child(6){min-width:150px;width:clamp(150px,60vw - 480px,264px)}
 td:nth-child(6) code{word-break:keep-all;text-wrap:balance}
 td:nth-child(3){min-width:64px}
 td .tools{flex-wrap:nowrap}

@@ -88,7 +88,8 @@ final class DesignProtocol {
         String selected=PROCESS.get(intent.path("process").asText());
         if(selected!=null)intent.put("process",selected);
         intent.remove(List.of("message","summary","explanation","analysis","reasoning","confidence","notes",
-                "mode","understood","generatedBy","recommendedOption","reason"));
+                "mode","understood","generatedBy"));
+        QuestionRecommendation.discard(intent);
         var questions=intent.path("questions");
         if(!questions.isArray())return;
         if(closed&&questions.isEmpty())intent.remove("questions");
@@ -96,10 +97,7 @@ final class DesignProtocol {
             // A provider cannot mark its questions as measured locally or
             // supply control IDs. A disabled recommendation stays disabled.
             question.remove(List.of("id","localEvidence","explanation","confidence"));
-            var flag=question.remove("recommended");
-            if(flag!=null&&!flag.equals(BooleanNode.TRUE)||!question.path("recommendedOption").isTextual()
-                    ||!question.path("reason").isTextual())
-                question.remove(List.of("recommendedOption","reason"));
+            QuestionRecommendation.normalize(question);
         }
     }
     static ObjectNode providerIntent(boolean answered,boolean allowProjection){

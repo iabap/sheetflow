@@ -324,7 +324,7 @@ async function load(value){
   const files=await Promise.all(next.sources.map((_,i)=>Promise.all((demo?.files[i]||[]).map(([key,label])=>api.flowExample(code.value,key,label)))))
   let original=null
   if(record?.hasLayout||demo?.layout){
-    const file=demo?.layout?await api.flowExample(code.value,demo.layout,demo.layout==='master'?'master':'客户对账单'):await api.savedLayout(code.value,record.id)
+    const file=demo?.layout?await api.flowExample(code.value,demo.layout,demo.layout):await api.savedLayout(code.value,record.id)
     original={file,...await api.inspectLayout(code.value,file)}
   }
   layout.value=original;layoutChanged.value=false;requestId.value=0
@@ -401,10 +401,13 @@ function choose(event,isCode=false){
   switchTo(value,isCode)
 }
 function switchTo(value,isCode=false){
-  if(dirty.value&&!confirm('切换会放弃当前草稿，继续吗？'))return
+  if(busy.value||dirty.value&&!confirm('切换会放弃当前草稿，继续吗？'))return false
   forgetChat()
   run('open',()=>isCode?open(value):load(value))
+  return true
 }
+function showHome(){return home.value||switchTo('home')}
+defineExpose({showHome})
 function openSave(){
   beforeSave.value={title:title.value,notes:notes.value,visibility:visibility.value}
   error.value=''
@@ -532,10 +535,10 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
 </script>
 
 <template>
-<section class="studio panel">
+<section class="studio panel" :class="{home}">
   <header class="bar">
     <div class="title">
-      <button v-if="!home" class="link back" :disabled="!!busy" @click="switchTo('home')">← 新建任务</button>
+      <button v-if="!home" class="link back" :disabled="!!busy" @click="showHome">← 新建任务</button>
       <b v-else>新建任务</b>
       <select v-if="codes.length>1" :value="code" :disabled="!!busy" aria-label="模板主体" @change="choose($event,true)"><option v-for="c in codes" :key="c">{{c}}</option></select>
       <template v-if="!home">
@@ -747,6 +750,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
 </template>
 <style src="./flow.css"></style>
 <style scoped>
+.studio.home{display:flex;flex-direction:column}
 @media(min-width:1051px){
   .studio .workspace.withAgent{
     position:relative;

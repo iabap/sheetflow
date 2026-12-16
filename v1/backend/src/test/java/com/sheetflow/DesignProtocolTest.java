@@ -135,6 +135,37 @@ class DesignProtocolTest {
         }
         throw new AssertionError("No proposal");
     }
+    @Test void emptySplitHasALocalVerifiedOptInAndNeverChangesTheKey()throws Exception{
+        var ws=workspace(true,"物料,工时,班组\nA,1,甲\nB,2,乙\n合计,3,\n");
+        var req=request(ws);
+        ((ObjectNode)req.get("state")).put("forcePropose",true);
+        var response=run(ws,req,"""
+            {"version":1,"goal":"按班组分文件","rules":[],"scope":"split","process":"direct","questions":[]}
+            ""","""
+            {"version":1,"outputs":[],"fills":%s,"split":{"from":"S1","by":"班组"}}
+            """.formatted(MARKS));
+        assertEquals("SPLIT_EMPTY",response.path("errorCode").asText(),response::toString);
+        assertEquals(1,response.at("/splitIssue/blankRows").asInt());
+        assertTrue(response.path("trialError").asText().contains("班组"));
+        assertFalse(response.has("steps")||response.has("bindings")||response.path("design").has("groupingIssue"));
+        assertFalse(response.path("trialError").asText().contains("SPLIT_")||response.get("design").toString().contains("split.keys"));
+        assertTrue(response.path("splitAction").asText().contains("跳过 1 行"),response::toString);
+        var suggestion=response.path("splitSuggestion");
+        assertEquals("班组",suggestion.at("/split/field").asText());
+        assertEquals("notEmpty",suggestion.at("/steps/0/fn").asText());
+        assertEquals(suggestion.at("/steps/0/name"),suggestion.at("/split/input"));
+        for(var binding:suggestion.path("bindings"))assertEquals(suggestion.at("/split/input"),binding.get("input"));
+        var test=tools.new Session(ws,json.readTree(HINTS),false,true).execute("test_plan",suggestion.toString());
+        assertEquals(2,test.at("/splitSummary/fileCount").asInt(),test::toString);
+    }
+    @Test void repairInstructionsAreNotUserMessages(){
+        for(String raw:List.of("SPLIT_EMPTY: 不要将其他表的列名加入本表","SPLIT_KEYS: 请在 split.keys 中配置",
+                "GROUP_INVALID_NUMBER: steps[0].metrics[1].field","SUBTOTAL_COLUMNS: keys、match、field",
+                "invalid_calc_arg: constant:true","SPLIT_UNMATCHED_GROUP: 核对 split.input")){
+            var text=FlowAssistant.trialIssue(raw);
+            assertFalse(text.matches("(?s).*[A-Za-z_].*")||text.contains("不要将")||text.isBlank(),text);
+        }
+    }
     @Test void documentedExampleExportsTheExactRowsTotalsAndFileNames()throws Exception{
         var ws=workspace(true,FIRST+"东,K5,1,1,不应导出\n");
         JsonNode example;
@@ -813,6 +844,51 @@ class DesignProtocolTest {
         var result=run(ws,request(ws),goal.toString(),fill(MARKS));
         assertEquals("propose",result.path("mode").asText());
         assertFalse(contexts.get(1).path("intent").has("confidence"));
+    }
+    @Test void fourQuestionsKeepTheirOwnSupportedRecommendationsInOneCall()throws Exception{
+        var ws=workspace(true,FIRST);
+        var intent=read(DIRECT);
+        intent.set("questions",json.readTree("""
+            [{"question":"按什么分文件？","options":["按「组」分组（2 组）","按物料分组（3 组）"],
+              "recommended_option":"按组分组","recommended_reason":"组有两个不同值，符合两份文件的要求"},
+             {"question":"备注如何处理？","options":["保留","忽略"],"recommended":false,
+              "recommendedOption":"保留","reason":"备注列非空"},
+             {"question":"填哪一列？","options":["工时","目标"],"recommendedOptions":["工 时"],"recommendedReason":"模板和源表均有工时列"},
+             {"question":"物料怎样展示？","options":["按行","合并"],"multi":true,"localEvidence":true,
+              "recommendation":{"option":"按行","reason":"模板预留了物料明细行"}}]
+            """));
+        var card=run(ws,request(ws),intent.toString());
+        assertEquals(1,formats.size());
+        var q=card.path("questions");
+        assertEquals(4,q.size());
+        for(int index:new int[]{0,2,3}){
+            assertTrue(q.get(index).path("recommended").asBoolean(),q.toString());
+            assertEquals(q.get(index).at("/options/0"),q.get(index).get("recommendedOption"));
+            assertFalse(q.get(index).path("reason").asText().isBlank());
+        }
+        assertFalse(q.get(1).path("recommended").asBoolean(true));
+        assertFalse(q.get(1).has("reason"));
+        assertFalse(q.get(3).has("localEvidence"));
+        assertTrue(q.get(3).path("multi").asBoolean());
+    }
+    @Test void measuredGroupingPreservesTheOtherQuestionsAndTheirEvidence()throws Exception{
+        var ws=workspace(true,"档案号,编号,物料,工时\nQ1,A,K1,3\nQ2,A,K2,4\nQ3,B,K3,2\n","代号,备注\nA,x\nB,y\n");
+        var req=request(ws);
+        ((ObjectNode)req.at("/messages/0")).put("content","按组生成 3 份文件");
+        var intent=read(DIRECT).put("scope","split");
+        intent.set("questions",json.readTree("""
+            [{"question":"物料取哪张表？","options":["S1","S2"],"recommended":"Ｓ１","reason":"只有 S1 同时含物料、档案号和编号列"},
+             {"question":"工时如何展示？","options":["合计","按行"],"recommendedOption":"","reason":""},
+             {"question":"备注来源？","options":["S1","S2"],"recommendedOption":"S2","reason":"只有 S2 有备注列"}]
+            """));
+        var card=run(ws,req,intent.toString());
+        assertEquals(4,card.path("questions").size());
+        assertTrue(card.at("/questions/0/localEvidence").asBoolean());
+        assertTrue(card.at("/questions/0/recommended").asBoolean());
+        assertEquals("S1",card.at("/questions/1/recommendedOption").asText());
+        assertFalse(card.at("/questions/2/recommended").asBoolean(true));
+        assertEquals("S2",card.at("/questions/3/recommendedOption").asText());
+        assertFalse(card.at("/questions/3/localEvidence").asBoolean());
     }
     @Test void incompatibleRepliesAreBoundedAndDoNotMasqueradeAsSpreadsheetErrors()throws Exception{
         var ws=workspace(true,FIRST);

@@ -54,7 +54,9 @@ export async function verify({url,trial,target}){
   const shot=name=>page.screenshot({path:path.join(evidence,name+'.png'),animations:'disabled'})
   const messages=[]
   page.on('pageerror',e=>messages.push(e.message))
-  page.on('dialog',d=>d.accept())
+  let discard=true
+  page.on('dialog',d=>discard?d.accept():d.dismiss())
+  const home=page.getByRole('link',{name:'SheetFlow 返回首页'})
   async function mobile(key){
     await page.setViewportSize({width:390,height:844})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,key)
@@ -77,6 +79,31 @@ export async function verify({url,trial,target}){
     await login('trial',trial,['Excel 合成','使用模板','运行记录','系统设置'])
     await btn('进入工作台').waitFor()
     await mobile('studio')
+    const frame=async()=>page.locator('.shell').evaluate(el=>{
+      const {left,top,width,height}=el.getBoundingClientRect()
+      return {left,top,width,height}
+    })
+    const initialFrame=await frame()
+    await field('处理要求').fill('保留首页输入')
+    await home.click()
+    assert.equal(await field('处理要求').inputValue(),'保留首页输入')
+    await field('处理要求').fill('')
+    await field('打开模板').selectOption('blank')
+    await field('模板名称').fill('未保存草稿')
+    discard=false
+    await home.click()
+    assert.equal(await field('模板名称').inputValue(),'未保存草稿')
+    discard=true
+    await home.press('Enter')
+    await btn('进入工作台').waitFor()
+    for(const [route,title] of [['run','模板市场'],['history','运行记录'],['settings','系统设置']]){
+      await nav(route)
+      await page.getByRole('heading',{name:title,exact:true}).waitFor()
+      assert.deepEqual(await frame(),initialFrame)
+      await home.click()
+      await btn('进入工作台').waitFor()
+    }
+    console.log('PASS shared frame / home link / draft confirmation / keyboard return')
     phase='settings'
     await nav('settings')
     await btn('＋ 新增模型').click()
@@ -176,7 +203,7 @@ export async function verify({url,trial,target}){
     await btn('开始试算并预览').waitFor()
     await mobile('run')
     assert.equal(await btn('在设计台编辑').count(),0)
-    await btn('← 返回模板市场').click()
+    await home.click()
     await page.locator('.market-grid').waitFor()
     await nav('history')
     await page.getByText('暂无符合条件的导出记录').waitFor()

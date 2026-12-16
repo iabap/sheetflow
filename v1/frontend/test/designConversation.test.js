@@ -166,3 +166,9 @@ test('explicit coordinates survive clarification, without promoting ranges or ad
   assert.deepEqual(explicitCells(book,'A8 填数量'),{})
   assert.deepEqual(explicitCells(book,'询证函!$F$2 填编号，设备报表!A8 取明细'),{询证函:{F2:'fill'},设备报表:{A8:'fill'}})
 })
+
+test('the Excel check also hides old diagnostic instructions',()=>{
+  const report=excelSkillReport([{name:'交付校验',status:'error',summary:'分文件 · SPLIT_EMPTY: 拆分字段存在空值',details:['请核对 split.input']}])
+  assert.match(report.items[0].summary,/分组列为空/)
+  assert.doesNotMatch(JSON.stringify(report),/SPLIT_|split\./)
+})

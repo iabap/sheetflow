@@ -22,12 +22,15 @@ const allowed=computed(()=>routes.filter(({id})=>{
   if(id==='run')return grants.value.operators.length||grants.value.publishers.length
   return id!=='studio'||grants.value.publishers.length
 }))
-const activeRoute = computed(() => allowed.value.find(route => route.id === routeId.value) || allowed.value[0])
+const homeRoute = computed(() => allowed.value[0])
+const activeRoute = computed(() => allowed.value.find(route => route.id === routeId.value) || homeRoute.value)
 const sessionMessage = ref('')
-const wide=computed(()=>['studio','run'].includes(activeRoute.value?.id))
 const activePage=ref(null)
-function revisit(id){
-  if(id==='run'&&activeRoute.value?.id==='run')activePage.value?.showMarket()
+function revisit(event,id){
+  if(activeRoute.value.id!==id)return
+  // An editor can be open on the default route even when the URL has no hash.
+  event.preventDefault()
+  if(activePage.value?.showHome?.()!==false)window.scrollTo(0,0)
 }
 const settingsTab=ref('')
 provide('settingsTab',settingsTab)
@@ -57,6 +60,7 @@ function syncRoute() {
   routeId.value=location.hash.slice(1)
   if(routeId.value!=='studio')studio=null
   if(routeId.value!=='run')runner=null
+  window.scrollTo(0,0)
 }
 function unload(e){if(dirty.value){e.preventDefault();e.returnValue=''}}
 onMounted(async()=>{window.addEventListener('beforeunload',unload);try{grants.value=await api.access();startChatSession(grants.value.user?.username);ready.value=true}catch(e){if(e.status===401)expire(e.message);else loadError.value=e.message}})
@@ -68,18 +72,24 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncRoute))
 
 <template>
   <header class="topbar">
-    <div class="topbar-inner wide">
-      <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23"><rect x="2" y="2" width="20" height="20" rx="4" fill="var(--green)"/><path fill="none" stroke="white" stroke-width="1.4" d="M6 8h12M6 12h12M6 16h12M11 8v8"/></svg>SheetFlow</div>
+    <div class="topbar-inner">
+      <a class="brand" :href="'#'+homeRoute.id" aria-label="SheetFlow 返回首页" title="返回首页" @click.exact="revisit($event,homeRoute.id)">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23"><rect x="2" y="2" width="20" height="20" rx="4" fill="var(--green)"/><path fill="none" stroke="white" stroke-width="1.4" d="M6 8h12M6 12h12M6 16h12M11 8v8"/></svg>
+        SheetFlow
+      </a>
       <nav aria-label="主导航">
-        <a v-for="route in allowed" :key="route.id" :href="`#${route.id}`" @click="revisit(route.id)" :aria-current="activeRoute.id === route.id ? 'page' : undefined"><svg v-if="route.id==='settings'" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m10 2 4 0 1 3 3-1 2 3-2 3 2 2-1 4-3 1-1 3h-5l-1-3-3-1-1-4 2-2-2-3 2-3 3 1z"/><circle cx="12" cy="11" r="3"/></svg>{{ route.label }}</a>
+        <a v-for="route in allowed" :key="route.id" :href="`#${route.id}`" @click.exact="revisit($event,route.id)" :aria-current="activeRoute.id === route.id ? 'page' : undefined"><svg v-if="route.id==='settings'" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m10 2 4 0 1 3 3-1 2 3-2 3 2 2-1 4-3 1-1 3h-5l-1-3-3-1-1-4 2-2-2-3 2-3 3 1z"/><circle cx="12" cy="11" r="3"/></svg>{{ route.label }}</a>
       </nav>
       <div v-if="ready" class="account">
-        <a href="#settings" @click="openAccount"><b>{{grants.user.displayName}}</b><small>{{roles[grants.user.role]}}</small></a>
+        <a href="#settings" @click="openAccount">
+          <b>{{grants.user.displayName}}</b>
+          <small v-if="grants.user.displayName!==roles[grants.user.role]">{{roles[grants.user.role]}}</small>
+        </a>
         <button @click="logout">退出</button>
       </div>
     </div>
   </header>
-  <main class="shell" :class="{wide}">
+  <main class="shell">
     <section v-if="sessionMessage" class="panel" aria-labelledby="signin-title">
       <h1 id="signin-title">请先登录</h1>
       <p role="alert">{{ sessionMessage }}</p>

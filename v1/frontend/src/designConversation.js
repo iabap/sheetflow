@@ -1,3 +1,5 @@
+import {trialMessage} from './agentWorkspace.js'
+
 // Display only. This guidance must never become part of the user's request.
 export const requirementHint='请尽量写清各表按哪些列匹配、如何筛选和计算、结果填到哪里。可以分次补充，不必等助手逐项追问。'
 
@@ -11,8 +13,9 @@ export function excelSkillReport(skills){
   for(const skill of skills){
     const name=text(skill?.name),status=skill?.status
     if(!name||typeof status!=='string'||!Object.hasOwn(labels,status))continue
-    const details=Array.isArray(skill.details)?skill.details.map(text).filter(Boolean):[]
-    items.push({name,status,label:labels[status],summary:text(skill.summary),details})
+    const display=value=>status==='error'?trialMessage(text(value)):text(value)
+    const details=Array.isArray(skill.details)?skill.details.map(display).filter(Boolean):[]
+    items.push({name,status,label:labels[status],summary:display(skill.summary),details})
   }
   if(!items.length)return null
   const errors=items.filter(item=>item.status==='error').length

@@ -145,6 +145,8 @@ class AgentTools {
         private BestCandidate priorBest;
         String lastError;
         JsonNode locks,onlyEdit,referenceInference;
+        JsonNode lastSplitIssue;
+        ObjectNode lastSplitPatch;
         boolean analyzeEdit;
         private FailedFormula failedFormula;
         final Map<String,List<String>> missingSplitFields=new LinkedHashMap<>();
@@ -326,21 +328,6 @@ class AgentTools {
             }
             return null;
         }
-        // A filter the model actually proposed may have been bypassed. Report the
-        // dependency, never silently redirect the split or remove a source row.
-        private String splitError(String issue,Plan plan,List<SourceProfiler.SplitCheck> checks){
-            if(!issue.startsWith("SPLIT_EMPTY:"))return issue;
-            for(var check:checks)if(check.primary()&&check.blankRows()>0){
-                for(int i=0;i<plan.steps().size();i++){
-                    var step=plan.steps().get(i);
-                    if("filter".equals(step.op())&&"notEmpty".equals(step.fn())
-                            &&plan.split().input().equals(step.input())&&plan.split().field().equals(step.field()))
-                        return "SPLIT_EMPTY: 拆分主表有 "+check.blankRows()+" 行拆分字段为空。第 "+(i+1)
-                                +" 步已筛选该列非空，拆分主表仍指向筛选前的表。请按用户要求核对 split.input 是否应引用筛选结果，并逐项核对取值表和 split.keys";
-                }
-            }
-            return issue;
-        }
         boolean verified(JsonNode proposal){
             try{return tested!=null&&tested.equals(merge(ws.basePlan(),proposal,imported));}
             catch(Exception e){return false;}
@@ -365,6 +352,7 @@ class AgentTools {
                         yield info;
                     }
                     case "test_plan"->{
+                        lastSplitIssue=null;lastSplitPatch=null;
                         priorBest=bestVerified;emptyDetails=0;notes.clear();missingSplitFields.clear();
                         tested=null;books=null;comparison=null;lastValidPatch=null;complete=false;
                         parsedArgs=unpack(arguments);
@@ -526,10 +514,20 @@ class AgentTools {
                 try{
                     batch=new FlowBatch(engine,plan,template,n->plan.activeRule()==null?List.of():serials.preview(plan.activeRule(),n));
                 }catch(IllegalArgumentException invalid){
-                    var issue=safeError("test_plan",invalid,patch);
+                    String issue;
+                    if(invalid instanceof SplitIssue.EmptyKey empty){
+                        // Retain the actual aligned trial privately, never the raw model
+                        // arguments. The tool response contains only the measured issue.
+                        var detail=empty.issue();
+                        lastSplitIssue=json.valueToTree(detail);
+                        lastSplitPatch=((ObjectNode)patch).deepCopy();
+                        result.put("splitIssue",detail);
+                        issue="SPLIT_EMPTY: "+detail.message();
+                        if(detail.filterUsable())issue+=detail.primary()?" 请核对 split.input。":" 请核对取值表和 split.keys。";
+                    }else issue=safeError("test_plan",invalid,patch);
                     if(!issue.startsWith("SPLIT_"))throw invalid;
                     var checks=SourceProfiler.splitChecks(engine,plan,preview,template!=null);
-                    result.put("error",splitError(issue,plan,checks));
+                    result.put("error",issue);
                     result.put("splitChecks",checks);
                     if(!notes.isEmpty())result.put("reviewNotes",notes.stream().limit(12).toList());
                     // Keep names local to this session. Only a stage explicitly referenced

@@ -1,6 +1,6 @@
 <script setup>
 import {requirementHint,excelSkillReport,retryAction,answerSupplement,composerEnter,genericDesignGoal,remainingQuestions,answered,answerRules,decisionTurn,canRecommend,combineRules,instructionText,explicitCells,explicitOutputs,namedCells} from './designConversation.js'
-import {assistantError,referenceProblem,requestHistory,traceLine,traceSummary} from './agentWorkspace.js'
+import {assistantError,referenceProblem,requestHistory,traceLine,traceSummary,trialMessage} from './agentWorkspace.js'
 import {inject,computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
 import {useAgent} from '@copilotkit/vue/v2'
 import FlowIcon from './FlowIcon.vue'
@@ -93,8 +93,9 @@ const progress=computed(()=>{
   if(checking.value)return '正在用你的文件试跑校验…'
   if(healing.value){
     const {error,attempt}=healHistory.value.at(-1)
-    return '试跑发现问题（'+error.slice(0,36)+'），助手正在自动修正（第 '+attempt+' / 2 次）…'
+    return '试跑发现问题（'+trialMessage(error).slice(0,36)+'），助手正在自动修正（第 '+attempt+' / 2 次）…'
   }
+  if(phase.value.includes('空白行'))return phase.value+'…'
   if(trace.value.at(-1)?.tool==='test_plan'&&trace.value.at(-1).status==='error')
     return '试算发现问题，助手正在自动修正…'
   return (phase.value||'正在分析表头与模板')+'…'
@@ -149,14 +150,17 @@ function toggleOption(q,option){
     if(answer.selected.length)answer.custom=''
   }
 }
+const splitIssue=computed(()=>check.value?.error&&proposal.value?.splitIssue)
+const splitSource=computed(()=>props.plan.sources?.[splitIssue.value?.source-1]?.name)
 const groupIssue=computed(()=>{
+  if(splitIssue.value)return null
   const issue=proposal.value?.design?.groupingIssue
   if(!check.value?.error||!issue?.options?.length)return null
   const q=clarification.value?.questions.find(q=>q.localEvidence&&q.question===issue.question)
   if(!q||!issue.options.every(option=>q.options.includes(option)))return null
   return {id:q.id,options:issue.options,recommendedOption:issue.recommendedOption,reason:issue.reason}
 })
-const unchangedGroup=computed(()=>groupIssue.value&&!question.value.trim()&&!editingSupplement.value&&
+const unchangedReply=computed(()=>(groupIssue.value||splitIssue.value&&(!proposal.value.splitAttempt||proposal.value.splitAttempt.key===answerKey()))&&clarification.value&&!question.value.trim()&&!editingSupplement.value&&
   [reply.value,clarification.value.supplement].filter(Boolean).join('\n')===clarification.value.submittedReply)
 function useGroup(option){
   const issue=groupIssue.value
@@ -166,9 +170,14 @@ function useGroup(option){
   submitAnswers()
 }
 const recommendations=computed(()=>(clarification.value?.questions||[]).filter(canRecommend))
-const hasUnpickedRecommended=computed(()=>unanswered.value.some(canRecommend))
-function pickRecommended(){
-  for(const q of unanswered.value)if(canRecommend(q))answers.value[q.id].selected=[q.recommendedOption]
+const openRecommendations=computed(()=>unanswered.value.filter(canRecommend))
+const manualQuestions=computed(()=>(clarification.value?.questions||[]).flatMap((q,i)=>
+  !canRecommend(q)&&!answered(answers.value[q.id])?[i+1]:[]))
+async function pickRecommended(){
+  for(const q of openRecommendations.value)answers.value[q.id].selected=[q.recommendedOption]
+  await nextTick()
+  const target=thread.value?.querySelector('.clarify-question[data-unanswered="true"],.clarify-card .review-actions')
+  if(target)thread.value.scrollTop=target.offsetTop-6
 }
 function submitAnswers(fillDefaults=false){
   if(fillDefaults)pickRecommended()
@@ -179,7 +188,7 @@ async function showLatest(){
   await nextTick()
   if(!thread.value)return
   const panel=thread.value
-  const target=panel.querySelector('.failure')||panel.querySelector('.group-recovery,.check .bad')||
+  const target=panel.querySelector('.failure')||panel.querySelector('.split-recovery,.group-recovery,.check .bad')||
     (!busy.value&&!checking.value&&clarification.value&&panel.querySelector('.excel-check,.clarify-card'))
   const bottom=panel.scrollHeight-panel.clientHeight
   panel.scrollTop=target?Math.min(bottom,target.offsetTop-6):bottom
@@ -203,7 +212,12 @@ if(memory?.current?.key===previewKey.value){
   advanced.value=saved.advanced||null
   route.value=saved.route
   if(!clarification.value)failedAttempt.value=saved.failed
-  if(verified.value&&!clarification.value&&!failedAttempt.value){
+  if(saved.splitFailure){
+    base.value=previewKey.value
+    proposal.value=saved.splitFailure
+    check.value={error:saved.splitFailure.splitIssue.message}
+    onMounted(()=>showLatest())
+  }else if(verified.value&&!clarification.value&&!failedAttempt.value){
     base.value=previewKey.value
     proposal.value=verified.value.proposal
     check.value=verified.value.check
@@ -215,6 +229,7 @@ if(memory?.current?.key===previewKey.value){
 if(memory)memory.current=null
 onBeforeUnmount(()=>{
   if(memory)memory.current={key:previewKey.value,verified:verified.value,question:question.value,
+    splitFailure:splitIssue.value&&!outdated.value?proposal.value:null,
     failed:failedAttempt.value,onlyEdit:onlyEdit.value,mode:mode.value,advanced:advanced.value,route:route.value}
 })
 watch(previewKey,()=>{
@@ -359,7 +374,7 @@ function finish(run){
 }
 function keepTrialError(run){
   if(!run.lastError)return
-  proposal.value={design:run.lastDesign}
+  proposal.value=run.splitFailure||{design:run.lastDesign}
   replace.value=false
   check.value={error:run.lastError}
 }
@@ -434,9 +449,51 @@ function showQuestions(card){
   clarification.value=card
   answers.value=Object.fromEntries(card.questions.map(q=>[q.id,{selected:[],custom:''}]))
 }
+// An opt-in alternative belongs to one request. Never apply an earlier
+// answer set to edited choices or a new set of files.
+const answerKey=()=>JSON.stringify([answers.value,understood.value,locks.value,pinned.value,onlyEdit.value])
+const splitReady=computed(()=>!!splitIssue.value&&!!proposal.value.splitSuggestion&&
+  proposal.value.splitAttempt?.key===answerKey()&&!question.value.trim()&&!editingSupplement.value&&!outdated.value)
+function confirmAnswers(confirmed,change){
+  understood.value=change?confirmed.map(rule=>rule===change.question+' '+change.previous
+    ?change.question+' '+change.answer:rule):confirmed
+  clarification.value=null
+  answers.value={}
+}
+async function useSplitSuggestion(){
+  if(!splitReady.value||busy.value||checking.value||props.locked)return
+  const failed=proposal.value,attempt=failed.splitAttempt
+  const run=startRun()
+  run.before=calculationPlan(props.plan)
+  run.splitFailure=failed
+  run.onlyEdit=onlyEdit.value
+  failure.value=''
+  try{
+    proposal.value={...failed.splitSuggestion,localFix:true}
+    columns.value=projectedFields(props.plan,props.fields,proposal.value)
+    replace.value=props.context.imported&&!!proposal.value.outputs?.length
+    oneClick.value=attempt.fullLayout
+    await verify(run)
+    if(!current(run)||outdated.value)return
+    if(!check.value||check.value.error||attempt.key!==answerKey()){
+      failure.value=trialMessage(check.value?.error)||'回答或规则已改变，请重新提交。'
+      keepTrialError(run)
+      return
+    }
+    displayMessages([...attempt.conversation,
+      {role:'user',id:crypto.randomUUID(),content:failed.splitAction},
+      {role:'assistant',id:crypto.randomUUID(),content:'已按你选择的方式重新试算，请核对后应用。'}],true)
+    confirmAnswers(combineRules(attempt.confirmed,[failed.splitAction]),failed.design?.updatedGroup)
+    trace.value=[];route.value=null;phases.value=[];healHistory.value=[]
+    rememberVerified(run)
+    onlyEdit.value=null
+  }catch(e){
+    if(current(run)){failure.value=assistantError(e);keepTrialError(run)}
+  }finally{finish(run)}
+}
 async function ask(automatic=false,{manualRetry}={}){
   if(busy.value||checking.value)return
-  if(unchangedGroup.value){showLatest();return}
+  if(unchangedReply.value){showLatest();return}
   const card=clarification.value
   if(automatic===true&&card){showLatest();return}
   if(card&&unanswered.value.length){
@@ -462,6 +519,7 @@ async function ask(automatic=false,{manualRetry}={}){
     card.submittedReply=content
   }
   const run=startRun()
+  const submittedKey=answerKey()
   run.attempt={automatic:automatic===true,typed}
   run.onlyEdit=onlyEdit.value
   run.before=calculationPlan(previous?.plan||props.plan)
@@ -530,13 +588,7 @@ async function ask(automatic=false,{manualRetry}={}){
     // A failure leaves the original question card, answers and supplement editable.
     function commit(){
       displayMessages(a.messages,true)
-      if(card){
-        const change=proposal.value?.design?.updatedGroup
-        understood.value=change?confirmed.map(rule=>rule===change.question+' '+change.previous
-          ?change.question+' '+change.answer:rule):confirmed
-        clarification.value=null
-        answers.value={}
-      }
+      if(card)confirmAnswers(confirmed,proposal.value?.design?.updatedGroup)
     }
     let repair
     while(current(run)&&!outdated.value){
@@ -572,9 +624,11 @@ async function ask(automatic=false,{manualRetry}={}){
       const hasPatch=hasEdits(res)
       if(res.mode==='clarify'||!hasPatch){
         if(res.trialError){
-          check.value={error:res.trialError}
+          check.value={error:trialMessage(res.trialError)}
           replace.value=false
-          proposal.value={design:res.design,generatedBy:res.generatedBy,errorCode:res.errorCode,referenceReview:res.referenceReview}
+          proposal.value={design:res.design,generatedBy:res.generatedBy,errorCode:res.errorCode,referenceReview:res.referenceReview,
+            splitIssue:res.splitIssue,splitAction:res.splitAction,splitFileCount:res.splitFileCount,splitSuggestion:fresh?res.splitSuggestion:null,
+            splitAttempt:res.splitSuggestion&&fresh?{key:submittedKey,conversation,confirmed,fullLayout}:null}
         }else if(!repair&&!forcePropose&&res.mode==='clarify'){
           const questions=remainingQuestions(res.questions||[],confirmed)
           if(res.questions?.length&&!questions.length){
@@ -750,13 +804,17 @@ watch(()=>props.requestId,id=>{
       <small v-if="clarification.generatedBy" class="model-origin">{{clarification.questions.some(q=>q.localEvidence)?'本地统计与 '+clarification.generatedBy+' 分析':'由 '+clarification.generatedBy+' 生成'}}</small>
       <div class="clarify-head">
         <b class="clarify-title">请确认关键口径 · {{clarification.questions.length}} 项</b>
-        <button v-if="recommendations.length" type="button" class="rec-all" :disabled="busy||checking||!hasUnpickedRecommended"
-          @click="pickRecommended">{{hasUnpickedRecommended?'一键采纳推荐':'已保留当前选择'}}</button>
+        <button v-if="recommendations.length" type="button" class="rec-all" :disabled="busy||checking||!openRecommendations.length"
+          @click="pickRecommended">{{openRecommendations.length?'一键采纳推荐':'已保留当前选择'}}</button>
       </div>
       <p class="clarify-status" role="status">{{unanswered.length?'还需确认 '+unanswered.length+' 项':'已全部回答'}} · 提交后直接试算</p>
-      <p v-if="hasUnpickedRecommended" class="rec-hint">一键采纳只补齐带推荐的未答项，保留手动选择。</p>
-      <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" role="group" :aria-label="q.question">
+      <p v-if="unanswered.length" class="rec-hint">
+        <template v-if="openRecommendations.length">可采纳 {{openRecommendations.length}} 项，保留手动回答。</template>
+        <template v-if="manualQuestions.length">第 {{manualQuestions.join('、')}} 题需你判断。</template>
+      </p>
+      <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" :data-unanswered="!answered(answers[q.id])" role="group" :aria-label="q.question">
         <b>{{idx+1}}. {{q.question}}</b> <small v-if="q.multi">（可多选）</small>
+        <small v-if="!canRecommend(q)&&!answered(answers[q.id])" class="manual-choice">依据不足，请按实际业务选择或补充说明。</small>
         <p v-if="q.localEvidence" class="muted">组数来自本地统计，已排除空值。若另一张表没有对应列，请一并说明明细如何分配。</p>
         <div class="options" v-if="q.options?.length">
           <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :class="{recommended:option===q.recommendedOption&&canRecommend(q)}" :disabled="busy||checking"
@@ -766,7 +824,7 @@ watch(()=>props.requestId,id=>{
         <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)" @keydown.enter="onComposerKey">
       </div>
       <div class="review-actions">
-        <button class="primary" :disabled="busy||locked||checking||unanswered.length>0||!!unchangedGroup" @click="submitAnswers()">提交回答</button>
+        <button class="primary" :disabled="busy||locked||checking||unanswered.length>0||!!unchangedReply" @click="submitAnswers()">提交回答</button>
         <button v-if="unanswered.length&&unanswered.every(canRecommend)" :disabled="busy||locked||checking" @click="submitAnswers(true)">用推荐补齐并试算</button>
       </div>
     </div>
@@ -781,8 +839,9 @@ watch(()=>props.requestId,id=>{
       <div v-for="step in trace" :key="step.id" :class="{earlier:step.status==='error'}">{{traceLine(step)}}</div>
     </details>
     <div v-if="!busy&&proposal&&(pending||check?.error)" class="proposal">
-      <small v-if="proposal.generatedBy" class="model-origin">由 {{proposal.generatedBy}} 生成</small>
-      <h3>{{pending?'建议修改 · 尚未应用':groupIssue?'请选择明细分配方式':'请核对试算问题'}}</h3>
+      <small v-if="proposal.localFix" class="model-origin">已在本地重新试算</small>
+      <small v-else-if="proposal.generatedBy" class="model-origin">由 {{proposal.generatedBy}} 生成</small>
+      <h3>{{pending?'建议修改 · 尚未应用':splitIssue?'有些行无法分到文件':groupIssue?'请选择明细分配方式':'请核对试算问题'}}</h3>
       <div class="diff" v-if="review.changed.split">
         <b>按 {{proposal.split.input}} · {{proposal.split.field}} 分别生成 Excel</b>
         <button type="button" class="link jump" @click="locate({type:'pattern'})">定位</button>
@@ -820,9 +879,19 @@ watch(()=>props.requestId,id=>{
       <div v-if="!outdated&&!checking" class="check" :class="{caution:needsReview}">
         <details class="heals" v-if="healHistory.length">
           <summary>{{healSummary(healHistory,!!check?.error)}}</summary>
-          <p v-for="entry in healHistory" :key="entry.attempt">第 {{entry.attempt}} 次 · {{entry.error}}</p>
+          <p v-for="entry in healHistory" :key="entry.attempt">第 {{entry.attempt}} 次 · {{trialMessage(entry.error)}}</p>
         </details>
-        <div v-if="groupIssue" class="group-recovery">
+        <div v-if="splitIssue" class="split-recovery" role="status">
+          <p>{{splitSource?splitIssue.message.replace('（'+splitIssue.table+'）','「'+splitSource+'」'):splitIssue.message}}</p>
+          <template v-if="splitReady">
+            <p class="split-action">{{proposal.splitAction}}<strong v-if="proposal.splitFileCount">预计生成 {{proposal.splitFileCount}} 份文件。</strong>源文件不变。</p>
+            <button class="primary" type="button" :disabled="locked||busy||checking" @click="useSplitSuggestion">按此方案试算</button>
+          </template>
+          <small v-else-if="proposal.splitSuggestion">回答或要求有修改，请提交后重新试算。</small>
+          <small>{{clarification?'已保留你的回答，':''}}草稿未修改。也可以在下方说明这些行该如何处理。</small>
+          <button type="button" class="link" @click="composer?.focus()">补充处理方式</button>
+        </div>
+        <div v-else-if="groupIssue" class="group-recovery">
           <p role="status">{{check.error}}</p>
           <p>选择下方方案会替换原分组回答并重新试算，其他回答保留。</p>
           <button v-for="option in groupIssue.options" :key="option" type="button" :class="{recommended:option===groupIssue.recommendedOption}"
@@ -831,7 +900,7 @@ watch(()=>props.requestId,id=>{
           <small>也可以在下方补充具体的分配规则后发送。</small>
         </div>
         <template v-else-if="check?.error">
-          <p class="bad">试跑未通过 · {{check.error}}。当前方案未变。</p>
+          <p class="bad">试跑未通过 · {{trialMessage(check.error).replace(/[。]+$/,'')}}。草稿未修改。</p>
         </template>
         <template v-else-if="check">
           <b>{{needsReview?'试跑完成 · 有待核对项':check.filled?'试跑通过 · 已验证版式填充':'试跑通过'}}</b>
@@ -850,7 +919,7 @@ watch(()=>props.requestId,id=>{
       </dialog>
       <div class="review-actions">
         <button v-if="check?.workbook&&!outdated" @click="candidate.showModal()">预览建议结果</button>
-        <button v-if="!groupIssue&&proposal.errorCode!=='FORMULA_MISSING_COLUMN'" class="primary" :disabled="busy||locked||checking||outdated||!canApply||!check||!!check.error" @click="accept">应用并试算</button>
+        <button v-if="!groupIssue&&!splitIssue&&proposal.errorCode!=='FORMULA_MISSING_COLUMN'" class="primary" :disabled="busy||locked||checking||outdated||!canApply||!check||!!check.error" @click="accept">应用并试算</button>
         <button v-if="!(verified&&check?.error)" class="link" :disabled="checking" @click="dismiss">忽略</button>
       </div>
     </div>
@@ -880,7 +949,7 @@ watch(()=>props.requestId,id=>{
     <small v-else-if="verified&&!busy&&!checking">可继续修改上次试算通过的方案，应用后才会更新草稿。</small>
     <textarea ref="composer" aria-label="给模板助手的要求" aria-describedby="assistant-requirements" v-model="question" maxlength="2500" rows="3" :placeholder="clarification?.supplement?'输入新的补充说明…':verified?'还想改哪一步、哪个条件或单元格？':'输入处理要求或补充说明…'" @keydown.enter="onComposerKey"></textarea>
     <div class="composer-foot">
-      <button v-if="retry&&!replyFailed&&!groupIssue&&!unavailable&&!busy&&!checking" type="button" class="retry" :disabled="locked||!!unanswered.length" @click="retryLast">{{retry==='answers'?'重试本次回答':'重试上次要求'}}</button>
+      <button v-if="retry&&!replyFailed&&!groupIssue&&!splitIssue&&!unavailable&&!busy&&!checking" type="button" class="retry" :disabled="locked||!!unanswered.length" @click="retryLast">{{retry==='answers'?'重试本次回答':'重试上次要求'}}</button>
       <small v-else>Enter 发送 · Shift+Enter 换行</small>
       <button v-if="busy||checking" type="button" @click="stopRun()">停止</button>
       <button v-else class="primary" :disabled="locked||!question.trim()">发送要求</button>
@@ -976,6 +1045,7 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .interpretation ul{padding-left:18px;margin:6px 0;font-size:13px;line-height:1.6}
 .clarify-question{margin:12px 0;font-size:13px;line-height:1.6}
 .clarify-question small{color:var(--secondary)}
+.clarify-question small.manual-choice{display:block;font-size:12px;margin-top:3px}
 .options{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
 .options button.opt-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
 .options .opt-chip .opt-check{font-weight:700;color:var(--green)}
@@ -997,9 +1067,12 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .check.caution{background:#fff7e5;color:#805000}
 .review-note{margin:5px 0}
 .check:has(.bad),.thread>p.bad{background:#fff3ed}
-.check:has(.group-recovery){background:#fff9ed;color:#664409}
-.group-recovery{display:grid;gap:8px;line-height:1.55}
-.group-recovery p{margin:0}
+.check:has(.group-recovery,.split-recovery){background:#fff9ed;color:#664409}
+.group-recovery,.split-recovery{display:grid;gap:8px;line-height:1.55;overflow-wrap:anywhere}
+.group-recovery p,.split-recovery p{margin:0}
+.split-recovery .split-action{padding-top:8px;border-top:1px solid #e6d9bc}
+.split-recovery small{font-size:12px}
+.split-recovery .link{justify-self:start;height:auto;padding:0}
 .group-recovery button{height:auto;min-height:34px;padding:7px 9px;white-space:normal;text-align:left;line-height:1.5;color:var(--green);background:white;border:1px solid #bad7c8;overflow-wrap:anywhere}
 .group-recovery button:hover{background:var(--soft)}
 .review-actions{flex-wrap:wrap;gap:5px}

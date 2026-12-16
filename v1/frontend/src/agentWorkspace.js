@@ -3,8 +3,17 @@ export function referenceProblem(file){
   const limit=/\.xlsx$/i.test(file.name)?20:/\.zip$/i.test(file.name)?50:0
   return limit&&file.size>0&&file.size<=limit*1024*1024?'':'请选择非空的 .xlsx（≤ 20 MB）或 .zip（≤ 50 MB）'
 }
+// Old servers may still include a model repair instruction in a failed trial.
+export function trialMessage(raw){
+  const text=String(raw||'').trim()
+  if(/SPLIT_EMPTY|不要将其他表的列名加入本表/.test(text))return '有些行的分组列为空。请检查表尾合计行和两表未匹配的记录，再说明这些行应如何处理。'
+  if(/SPLIT_UNMATCHED_GROUP/.test(text))return '有些明细在主表中找不到对应分组，请核对两表用于匹配的列。'
+  if(/SPLIT_KEYS|split\.(?:keys|input)/.test(text))return '请说明每张表分别用哪一列匹配分组。'
+  if(/(?:steps|bindings|outputs)\[\d+\]\.|含格式以外的属性/.test(text))return '助手生成的步骤不完整，请重试或分步补充要求。'
+  return text.replace(/^(?:[A-Z]+_)+[A-Z0-9]+:\s*/,'')
+}
 export function traceLine(step){
-  return ({done:'✓',error:'!',running:'…'}[step.status]||'·')+' '+step.title+(step.summary?' · '+step.summary:'')
+  return ({done:'✓',error:'!',running:'…'}[step.status]||'·')+' '+step.title+(step.summary?' · '+(step.status==='error'?trialMessage(step.summary):step.summary):'')
 }
 export function traceSummary(trace,verified){
   const trials=trace.filter(s=>s.tool==='test_plan')

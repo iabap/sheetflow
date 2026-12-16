@@ -288,7 +288,8 @@ function close(){draft.value={};error.value='';tags.value=[]}
 .storage input{width:80px}
 .storage button{justify-self:start;margin-top:4px}
 @media(max-width:980px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stats div{padding:12px}.stats dd{font-size:17px}}
-.layout{display:grid;grid-template-columns:170px minmax(0,1fr);gap:28px;min-height:430px}
+.settings{display:flex;flex-direction:column}
+.layout{flex:1;display:grid;grid-template-columns:170px minmax(0,1fr);gap:28px}
 aside,.content{min-width:0}
 aside{display:flex;flex-direction:column;gap:5px;border-right:1px solid #e1e9e5;padding-right:18px}
 aside button{border:0;text-align:left;color:var(--secondary)}

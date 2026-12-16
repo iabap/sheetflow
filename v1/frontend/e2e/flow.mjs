@@ -23,6 +23,31 @@ export async function verifyFlow(page,evidence){
   const agentResponse=()=>page.waitForResponse(r=>new URL(r.url()).pathname==='/api/flows/agent'&&r.request().method()==='POST',{timeout:155000})
   const table=page.getByRole('table',{name:'步骤试算结果'})
   const screenshot=name=>page.screenshot({path:path.join(evidence,name+'.png'),animations:'disabled'})
+  async function fresh(key,name){
+    const response=await page.request.get(new URL('/api/flows/example?code=DEMO&key='+key,page.url()).href)
+    assert.ok(response.ok())
+    return {name:name+'.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:await response.body()}
+  }
+  async function splitByCustomer(pattern){
+    await btn('导出设置').click()
+    await btn('每个客户或部门单独生成一份').click()
+    await page.getByLabel('拆分主表').selectOption('计算未收款')
+    await page.getByLabel('拆分字段').selectOption('客户编号')
+    await page.getByLabel('文件名规则').fill(pattern)
+    await btn('预览文件清单').click()
+    await page.getByLabel('预览文件',{exact:true}).waitFor()
+  }
+  async function previewLayout(file,sheet,bindings){
+    await page.getByLabel('选择输出 Excel 模板').setInputFiles(file)
+    for(const [cell,input,field,mode] of bindings){
+      await btn(sheet+' '+cell).click()
+      await page.getByLabel('标注取值表').selectOption(input)
+      await page.getByLabel('标注字段').selectOption(field)
+      await page.getByLabel('填入方式').selectOption(mode)
+      await btn('确认标注').click()
+    }
+    await btn('填充预览').click()
+  }
   async function publish(description){
     await btn('保存模板').click()
     const modal=page.getByRole('dialog')
@@ -33,12 +58,15 @@ export async function verifyFlow(page,evidence){
     await btn('确认发布 v1').click()
     await btn('去使用模板').waitFor()
   }
-  await page.locator('a[href="#studio"]').click()
+  await page.locator('nav a[href="#studio"]').click()
   try{
     await btn('进入工作台').waitFor()
+    const exampleNames=['企业往来询证函','销售与回款核对','库存补货清单']
+    assert.deepEqual(await page.locator('.library button:visible strong').allTextContents(),exampleNames)
+    assert.deepEqual(await page.getByLabel('打开模板').locator('optgroup[label="内置示例"] option').allTextContents(),exampleNames)
     await screenshot('start')
     await verifyGenericDesign(page,evidence)
-    await page.locator('a[href="#run"]').click()
+    await page.locator('nav a[href="#run"]').click()
     await btn('前往 Excel 合成创建模板').waitFor()
     await screenshot('run-empty')
     await btn('前往 Excel 合成创建模板').click()
@@ -319,9 +347,16 @@ export async function verifyFlow(page,evidence){
     assert.equal(await page.locator('.step-tree .change').filter({hasText:'助手已新增'}).count(),9)
     await page.unroute(agentRoute)
     console.log('PASS one-round clarification / confirmed rules / force proposal / trial / preview / apply / mobile')
-    await page.getByLabel('打开模板').selectOption('statement')
     console.log('PASS master.xlsx / final preview / ledger / ZIP / case files')
 
+    await page.getByLabel('打开模板').selectOption('sales')
+    await table.getByText('示例客户甲',{exact:true}).waitFor()
+    await splitByCustomer('{序号}_{分组}_{客户名称}_对账单')
+    await previewLayout(await fresh('statement','客户对账单'),'客户对账单',[
+      ['B2','计算未收款','客户编号','first'],['B3','计算未收款','客户名称','first'],
+      ['A6','订单','商品','rows'],['B6','订单','订单金额','rows'],
+      ['A10','回款','客户编号','rows'],['B10','回款','收款金额','rows']
+    ])
     const demo=page.locator('.layout-editor .paper')
     await demo.getByText('示例客户甲',{exact:true}).waitFor()
     assert.match(await demo.innerText(),/未收款（元）\s+300.00/)
@@ -329,10 +364,7 @@ export async function verifyFlow(page,evidence){
     const [archive]=await Promise.all([page.waitForEvent('download'),btn('导出 ZIP').click()])
     await archive.saveAs(path.join(evidence,'statements.zip'))
     await btn('← 新建任务').click()
-    const files=await Promise.all([['orders1','一月订单'],['orders2','二月订单'],['receipts','回款']].map(async ([key,name])=>({
-      name:name+'.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      buffer:await (await page.request.get(new URL('/api/flows/example?code=DEMO&key='+key,page.url()).href)).body()
-    })))
+    const files=await Promise.all([fresh('orders1','一月订单'),fresh('orders2','二月订单'),fresh('receipts','回款')])
     await page.getByLabel('批量导入数据文件').setInputFiles(files)
     await page.getByText('已选 3 / 3 张表').waitFor()
     assert.ok(await merge.isVisible())
@@ -404,14 +436,8 @@ export async function verifyFlow(page,evidence){
     await btn('查看第 1 行来源').click()
     assert.match(await page.locator('.origin').innerText(),/5 条记录/)
     await screenshot('designer')
-    await btn('导出设置').click()
-    await btn('每个客户或部门单独生成一份').click()
-    await page.getByLabel('拆分主表').selectOption('计算未收款')
-    await page.getByLabel('拆分字段').selectOption('客户编号')
-    await page.getByLabel('文件名规则').fill('{序号}-{分组}-{客户名称}')
-    await btn('预览文件清单').click()
+    await splitByCustomer('{序号}-{分组}-{客户名称}')
     const preview=page.getByLabel('预览文件',{exact:true})
-    await preview.waitFor()
     assert.deepEqual(await preview.locator('option').allTextContents(),['001-C01-示例客户甲.xlsx','002-C02-示例客户乙.xlsx','003-C03-示例客户丙.xlsx'])
     assert.equal(await table.locator('tbody tr').count(),1)
     await preview.selectOption('1')
@@ -421,16 +447,10 @@ export async function verifyFlow(page,evidence){
     await page.setViewportSize({width:390,height:844})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
     await page.setViewportSize({width:1440,height:1080})
-    await page.getByLabel('选择输出 Excel 模板').setInputFiles(path.join(evidence,'..','ui-fixtures','bands.xlsx'))
-    for(const [cell,input,field,mode] of [['B1','订单','客户编号','first'],['A3','订单','商品','rows'],
-      ['B3','订单','订单金额','rows'],['B6','回款','收款金额','rows'],['B8','回款','客户编号','count']]){
-      await btn('对账 '+cell).click()
-      await page.getByLabel('标注取值表').selectOption(input)
-      await page.getByLabel('标注字段').selectOption(field)
-      await page.getByLabel('填入方式').selectOption(mode)
-      await btn('确认标注').click()
-    }
-    await btn('填充预览').click()
+    await previewLayout(path.join(evidence,'..','ui-fixtures','bands.xlsx'),'对账',[
+      ['B1','订单','客户编号','first'],['A3','订单','商品','rows'],['B3','订单','订单金额','rows'],
+      ['B6','回款','收款金额','rows'],['B8','回款','客户编号','count']
+    ])
     const paper=page.locator('.layout-editor .paper')
     await paper.getByText('C01',{exact:true}).waitFor()
     assert.match(await paper.innerText(),/余额\s+300/)
@@ -503,7 +523,7 @@ export async function verifyFlow(page,evidence){
     await page.getByLabel('打开模板').selectOption('0')
     await page.getByLabel('为商品选择文件').waitFor()
     assert.equal(await table.count(),0)
-    await page.getByLabel('为商品选择文件').setInputFiles({name:'库存.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:await (await page.request.get(new URL('/api/flows/example?code=DEMO&key=stock',page.url()).href)).body()})
+    await page.getByLabel('为商品选择文件').setInputFiles(await fresh('stock','库存'))
     await table.getByText('铅笔',{exact:true}).waitFor()
     await page.getByRole('button',{name:/采购建议.*建议补货/}).click()
     assert.equal(await table.locator('tbody tr').count(),2)
@@ -607,11 +627,6 @@ export async function verifyFlow(page,evidence){
     await btn('v1').click()
     assert.equal(await version.locator('option:checked').innerText(),'v1')
     assert.equal(await btn('下载参考版式').count(),0)
-    async function fresh(key,name){
-      const response=await page.request.get(new URL('/api/flows/example?code=DEMO&key='+key,page.url()).href)
-      assert.ok(response.ok())
-      return {name:name+'.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:await response.body()}
-    }
     const run=btn('开始试算并预览')
     // Force offline fallback on this disposable instance, independent of installed models.
     const url=new URL(page.url()).origin

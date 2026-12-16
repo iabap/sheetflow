@@ -61,6 +61,15 @@ export async function verifyGenericDesign(page,evidence){
       ask('部门有 2 个不同值，如何填写？',['按部门分开','合成一份取首行']),
       ...plan('S1',[['B1','部门','first'],['A4','事项'],['B4','费用']],'部门')
     ],
+    splitRecovery:[
+      {version:1,goal:'按部门填写费用明细',scope:'unknown',rules:[],process:'direct',questions:[
+        {question:'文件按什么范围生成？',options:['合成一份','按部门分别生成'],recommendedOption:'按部门分别生成',reason:'有两个非空部门，模板抬头只能填写一个部门。'},
+        {question:'文件名怎样区分部门？',options:['只用部门','序号后加部门'],recommended_option:'只用部门',recommended_reason:'两个部门名称不同，按部门即可区分文件。'},
+        {question:'同一部门的多条事项如何列出？',options:['只列合计','逐行列出'],recommendedOption:'',reason:''},
+        {question:'费用列填什么？',options:['逐行填费用','重复填部门合计'],recommendation:{option:'逐行填费用',reason:'源表每条事项都有费用，模板的事项和费用在同一明细行。'}}
+      ]},
+      ...plan('S1',[['B1','部门','first'],['A4','事项'],['B4','费用']],'部门')
+    ],
     headers:[
       {...ask('如何处理变化的抬头？',['合成一份','按工单号生成 3 份'],'按工单号生成 3 份'),
         message:'模型的附加说明',confidence:0.85},
@@ -332,6 +341,57 @@ export async function verifyGenericDesign(page,evidence){
     assert.match(await reportPane.innerText(),/成品工作表 · 1 张/)
     assert.ok(!dialogs.length)
     console.log('PASS actual ZIP upload / compared against staged names / file and row privacy')
+    await reset()
+    await start('splitRecovery',[['部门开支','部门,事项,费用\n研究,培训,60\n销售,出差,80\n研究,调研,50\n,待归属,17']],'','scope')
+    const questions=card.locator('.clarify-question')
+    assert.equal(await questions.count(),4)
+    for(const i of [0,1,3]){
+      assert.equal(await questions.nth(i).locator('.opt-chip.recommended .rec-tag').count(),1)
+      assert.ok((await questions.nth(i).locator('.reason').innerText()).trim())
+    }
+    assert.equal(await questions.nth(2).locator('.rec-tag').count(),0)
+    assert.match(await card.locator('.rec-hint').innerText(),/可采纳 3 项.*第 3 题需你判断/)
+    assert.match(await questions.nth(2).innerText(),/依据不足/)
+    await questions.nth(1).locator('.opt-chip').filter({hasText:'序号后加部门'}).click()
+    await questions.nth(2).locator('.opt-chip').filter({hasText:'逐行列出'}).click()
+    await card.locator('.rec-all').click()
+    const chosen=['按部门分别生成','序号后加部门','逐行列出','逐行填费用']
+    const selections=card.locator('.opt-chip[aria-pressed=true] span:not(.opt-check)')
+    assert.deepEqual(await selections.allTextContents(),chosen)
+    assert.equal(requests.length,1)
+    await btn('提交回答').click()
+    const splitRecovery=page.locator('.thread .split-recovery')
+    await splitRecovery.waitFor()
+    assert.deepEqual(await selections.allTextContents(),chosen)
+    assert.equal(requests.length,2)
+    assert.deepEqual(requests[1].state.decisions.items.map(item=>item.answer),chosen)
+    assert.deepEqual(JSON.parse(inference[1].messages[1].content)['已确认口径'],requests[1].state.decisions.items)
+    assert.equal(inference.length,3)
+    assert.match(await splitRecovery.innerText(),/部门/)
+    assert.match(await splitRecovery.innerText(),/1\s*行/)
+    assert.doesNotMatch(await page.locator('.thread').innerText(),/SPLIT_EMPTY|DESIGN_INVALID|split\.(?:input|keys)|不要将其他表的列名/)
+    assert.match(await splitRecovery.innerText(),/预计生成 2 份文件/)
+    const tryLocal=splitRecovery.getByRole('button',{name:'按此方案试算',exact:true})
+    await btn('收起').click()
+    await btn('模板助手').click()
+    await tryLocal.waitFor()
+    assert.deepEqual(await selections.allTextContents(),chosen)
+    await questions.nth(0).locator('.opt-chip').first().click()
+    assert.equal(await tryLocal.count(),0)
+    await questions.nth(0).locator('.opt-chip').last().click()
+    await tryLocal.click()
+    await page.locator('.thread .check b').waitFor()
+    await btn('应用并试算').click()
+    await paper.getByText('调研',{exact:true}).waitFor()
+    assert.equal(await preview.locator('option').count(),2)
+    assert.doesNotMatch(await paper.innerText(),/出差|待归属/)
+    await preview.selectOption('1')
+    await paper.getByText('出差',{exact:true}).waitFor()
+    assert.doesNotMatch(await paper.innerText(),/培训|调研|待归属/)
+    assert.equal(requests.length,2)
+    assert.equal(inference.length,3)
+    assert.deepEqual(dialogs,[])
+    console.log('PASS per-question recommendations / manual answers retained / blank split key repaired locally without another model call')
     await reset()
     await start('headers',[['派工','工单号,班组,工序,工时\nO1,甲,清点,1\nO1,甲,装车,2\nO2,乙,卸货,1\nO3,乙,包装,1']])
     assert.equal(await card.locator('.opt-chip').count(),2)

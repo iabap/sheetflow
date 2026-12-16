@@ -48,7 +48,8 @@ final class DesignPlanner {
         """;
     private static final String INTENT_QUESTIONS="""
         不要询问可直接从文件看出的事实。单值抬头存在多个主体，分类金额缺少划分条件，或两张来源关联会增加行数时应优先确认，不可自行决定。
-        用户已经明确给出了处理步骤、输出和取数规则时直接设计，questions 必须是 []。否则只把影响结果且无法从要求和文件确定的问题集中到一轮，最多四项。每题尽量给出可直接执行的 options。逐题结合用户说明、实测匹配率、表头或参考证据，选出有依据的推荐，recommendedOption 逐字复制唯一选项，reason 说明具体依据和取舍。若缺少依据，这两个字段都填空字符串。不要臆造行业口径。
+        用户已经明确给出了处理步骤、输出和取数规则时直接设计，questions 必须是 []。否则只把影响结果且无法从要求和文件确定的问题集中到一轮，最多四项。每题尽量给出可直接执行、含义不同的 options，选项中不加推荐标记。
+        对 questions 中每一题单独检查证据，并在该题内部填写 recommendedOption 和 reason。逐题核对用户原话、列名、非空数与总行数、实测匹配率或参考成品核对结果。如证据支持一个选项，recommendedOption 原样复制完整选项，reason 用一句话说明具体依据和取舍。不要用选项编号或只写 true。没有充分依据的那一题两个字段都填空字符串，继续检查其他题。不能根据惯例替用户决定是否删行、重复或改动金额。
         """;
     private static final String WORK="""
         阶段二，仅编写加工步骤。每步 name 为唯一的简短业务名称，from 和 right 使用 S1 等来源编号或前面步骤的完整 name，不得引用输出表。按先后依赖排列，分支从正确的上游分别开始。逐条落实用户指定的步骤、名称、条件和顺序，不能自行增加转换。
@@ -219,8 +220,10 @@ final class DesignPlanner {
         var card=json.createObjectNode().put("mode","clarify").put("message","请确认会影响结果的取数规则。");
         card.set("questions",intent.get("questions"));
         var result=(ObjectNode)FlowAssistant.validate(json,card.toString());
-        if(intent.at("/questions/0/localEvidence").asBoolean()&&result.at("/questions/0") instanceof ObjectNode first)
-            first.put("localEvidence",true);
+        var questions=intent.path("questions");
+        for(int i=0;i<questions.size();i++)if(questions.get(i).path("localEvidence").asBoolean()
+                &&result.path("questions").path(i) instanceof ObjectNode verified)
+            verified.put("localEvidence",true);
         result.set("design",design(null,null));
         return result;
     }
@@ -408,7 +411,10 @@ final class DesignPlanner {
         String code=trial.path("errorCode").asText("");
         String key=code.startsWith("SPLIT_")?"split":code.startsWith("OUTPUT_")?"outputs":
                 code.startsWith("LAYOUT_")||"INCOMPLETE_PLAN".equals(code)?"fills":"";
-        return new Invalid(key.isEmpty()?"$.trial":"$."+key,trial.path("error").asText("试算未通过"));
+        String raw=trial.path("error").asText("试算未通过");
+        return new Invalid(key.isEmpty()?"$.trial":"$."+key,FlowAssistant.trialIssue(raw)){
+            @Override public String getMessage(){return path+" · "+raw;}
+        };
     }
     private ObjectNode deliver(ObjectNode facts,boolean split)throws IOException,InterruptedException,ExecutionException,Invalid{
         var allowed=projection==null?work.tables().keySet():projection.results().values();
@@ -456,6 +462,16 @@ final class DesignPlanner {
                     throw new Invalid("$.split","分组字段与已选择的「"+selectedKey.path("column").asText()+"」不一致，不能改用其他列");
                 trial=host.trial(patch);
                 if(!trial.path("ok").asBoolean()){
+                    // Changing just the grouping key cannot resolve empty source
+                    // values. Keep the user's split and offer a separately tested option.
+                    if(trial.hasNonNull("splitIssue")&&"SPLIT_EMPTY".equals(trial.path("errorCode").asText())){
+                        String reason=trial.at("/splitIssue/message").asText();
+                        var result=json.createObjectNode().put("message","有些记录暂时无法分到文件，草稿未修改。")
+                                .put("trialError",reason).put("errorCode","SPLIT_EMPTY");
+                        result.set("splitIssue",trial.get("splitIssue"));
+                        result.set("design",design(null,reason));
+                        return result;
+                    }
                     var issue=trialIssue(trial);
                     if(selectedKey!=null&&projection!=null&&"$.split".equals(issue.path)){
                         String column=selectedKey.get("column").asText();

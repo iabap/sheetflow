@@ -32,7 +32,7 @@ export const masterGoal=`请用这两份表按 master.xlsx 生成企业往来询
 const equipment='计算未开票',ledger='逐合同计算余额'
 export const examples={
  master:{
-  title:'企业往来询证函',layout:'master',
+  title:'企业往来询证函',summary:'核对底稿和 SAP 明细账，按客户生成询证函、设备报表和往来明细。',layout:'master',
   files:[[['masterImport','导入底稿']],[['masterFbl5n','FBL5N客户明细账']]],
   plan:{instructions:masterGoal,sources:[{...source('导入底稿'),header:2},source('FBL5N客户明细账')],
     steps:[
@@ -59,7 +59,7 @@ export const examples={
   }
  },
  sales:{
-  title:'销售与回款核对',
+  title:'销售与回款核对',summary:'合并两个月的订单，按客户核对回款',
   files:[[['orders1','一月订单'],['orders2','二月订单']],[['receipts','回款记录']],[['clients','客户名册']]],
   plan:{instructions:'核对客户订单和回款。按客户编号汇总后再关联，重点检查未收款项。',
    sources:['订单','回款','客户名册'].map(source),
@@ -72,36 +72,14 @@ export const examples={
    ],outputs:[output('客户回款表','计算未收款'),output('订单明细','订单')]
   }
  },
- confirmation:{
-  title:'询证函底稿整理',files:[[['contractA','一部底稿'],['contractB','二部底稿']],[['invoice','开票记录']],[['ledger','往来明细']]],
-  plan:{instructions:'按客户与合同号汇总开票记录，和底稿逐一关联。保留函组编号及明细账字段。',
-    sources:['合同底稿','开票记录','往来明细'].map(source),
-    steps:[
-      {name:'按合同汇总开票',op:'group',input:'开票记录',keys:['客户','合同号'],metrics:[{field:'开票金额',fn:'sum',as:'已开票金额'}]},
-      {name:'补充开票金额',op:'join',input:'合同底稿',right:'按合同汇总开票',keys:['SAP代码','合同号'],match:['客户','合同号']}
-    ],outputs:[output('应收底稿','补充开票金额'),output('客户明细账','往来明细')]
-  }
- },
  stock:{
-  title:'库存补货清单',files:[[['stock','商品库存']]],
+  title:'库存补货清单',summary:'筛选低库存商品，计算建议补货量',files:[[['stock','商品库存']]],
   plan:{instructions:'协助采购人员分析库存，只列出低于补货线的商品。',sources:[source('商品')],
    steps:[{name:'库存不足',op:'filter',input:'商品',field:'库存',fn:'lt',arg:'补货线',constant:false},
     {name:'建议补货',op:'calc',input:'库存不足',field:'补货线',fn:'sub',arg:'库存',constant:false,as:'补货数量'}],
    outputs:[output('采购建议','建议补货')]
   }
  }
-}
-
-examples.statement={
-  title:'分客户生成对账单',files:examples.sales.files,layout:'statement',
-  plan:{...clone(examples.sales.plan),
-    split:{input:'计算未收款',field:'客户编号',pattern:'{序号}_{分组}_{客户名称}_对账单',keys:{}},
-    bindings:[
-      ['B2','计算未收款','客户编号','first'],['B3','计算未收款','客户名称','first'],
-      ['A6','订单','商品','rows'],['B6','订单','订单金额','rows'],
-      ['A10','回款','客户编号','rows'],['B10','回款','收款金额','rows']
-    ].map(([cell,input,field,mode])=>({sheet:'客户对账单',cell,input,field,mode}))
-  }
 }
 
 export function newStep(op,name,input,right){

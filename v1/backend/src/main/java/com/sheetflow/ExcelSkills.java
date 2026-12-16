@@ -116,7 +116,11 @@ final class ExcelSkills {
         if(conflict==null||"single".equals(intent.path("scope").asText()))return;
         var questions=intent.withArray("questions");
         var a=conflict.get("countMatch");var b=conflict.get("sharedKey");
-        for(var q:questions)if(q.toString().contains(a.path("column").asText())&&q.toString().contains(b.path("column").asText()))return;
+        // A different question's reason may cite both keys as evidence.
+        for(var q:questions){
+            String prompt=q.path("question").asText()+"\n"+q.path("options");
+            if(prompt.contains(a.path("column").asText())&&prompt.contains(b.path("column").asText()))return;
+        }
         if(questions.size()>=4)return;
         var q=N.objectNode().put("question",question(conflict));
         q.putArray("options").add(option(a)).add(option(b));

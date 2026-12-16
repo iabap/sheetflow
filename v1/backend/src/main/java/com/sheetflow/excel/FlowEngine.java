@@ -786,6 +786,7 @@ public final class FlowEngine {
         return counts;
     }
 
+    static final int MAX_SPLIT_FILES=2_000;
     static Set<String> splitInputs(Plan plan,boolean layout){
         var inputs=new LinkedHashSet<String>();
         inputs.add(plan.split().input());
@@ -832,14 +833,18 @@ public final class FlowEngine {
                         continue;
                     }
                 }
-                if(key.isBlank()||!main&&!groups.containsKey(key)){
+                if(key.isBlank()){
                     var origin=row.origins.get(0);
-                    String reason=key.isBlank()?"的拆分字段「"+field+"」存在空值，请先筛选或补齐":"含主表未列出的分组，请核对拆分字段或先筛选";
-                    throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行 · 「"+input+"」"+reason);
+                    var issue=SplitIssue.empty(this,plan,input,field,t);
+                    throw new SplitIssue.EmptyKey(issue,origin.file+" 第 "+origin.row+" 行 · 「"+input+"」的拆分字段「"+field+"」存在空值，请先筛选或补齐");
+                }
+                if(!main&&!groups.containsKey(key)){
+                    var origin=row.origins.get(0);
+                    throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行 · 「"+input+"」含主表未列出的分组，请核对拆分字段或先筛选");
                 }
                 if(main){
                     groups.computeIfAbsent(key,k->new FlowEngine(cancelled,overrides));
-                    require(groups.size()<=2_000,"一次最多拆分 2000 个文件，请先筛选或分批处理");
+                    require(groups.size()<=MAX_SPLIT_FILES,"一次最多拆分 2000 个文件，请先筛选或分批处理");
                 }
                 buckets.computeIfAbsent(key,k->new ArrayList<>()).add(row);
             }

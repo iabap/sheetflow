@@ -38,8 +38,7 @@ const selected=computed(()=>rows.value.filter(r=>r.enabled))
 const canMerge=computed(()=>hasSameStructure(rows.value))
 const dirty=computed(()=>!!(rows.value.length||goal.value.trim()||layout.value||referenceFile.value||reading.value))
 const locked=computed(()=>!!props.busy||reading.value)
-const titles={master:'导入底稿 + SAP FBL5N 明细账 + master.xlsx · AI 自然语言配置全流程，预览 3 张表',sales:'合并两个月订单，关联回款与客户名册',stock:'筛选低库存商品，计算补货数量',confirmation:'合并部门底稿，按合同汇总开票金额',
-  statement:'分组命名、两段动态明细，打包下载 3 份文件'}
+const {master,...otherExamples}=examples
 watch(dirty,v=>emit('dirty',v))
 function fail(e){
   if(e.status===401)emit('unauthorized',e.message)
@@ -98,8 +97,7 @@ async function stageMaster(){
   if(dirty.value&&!confirm('用案例文件替换本页已选资料和要求？'))return
   reading.value=true
   try{
-    const example=examples.master
-    const files=await Promise.all(example.files.flat().map(([key,label])=>api.flowExample(props.code,key,label)))
+    const files=await Promise.all(master.files.flat().map(([key,label])=>api.flowExample(props.code,key,label)))
     const file=await api.flowExample(props.code,'master','master')
     const inspected=await api.inspectLayout(props.code,file)
     rows.value=[];layout.value={file,...inspected};goal.value='';referenceFile.value=null
@@ -113,8 +111,8 @@ function begin(ai){
   try{
     problem.value=''
     const inputs=rows.value.length?importPlan(rows.value):{plan:blank(),groups:[[]]}
-    if(reuse.value)inputs.plan={...clone(examples.master.plan),sources:inputs.plan.sources}
-    emit('begin',{...inputs,referenceFile:referenceFile.value,layout:layout.value,goal:goal.value.trim(),ai,reference:reuse.value,sampleTitle:sample.value?examples.master.title:''})
+    if(reuse.value)inputs.plan={...clone(master.plan),sources:inputs.plan.sources}
+    emit('begin',{...inputs,referenceFile:referenceFile.value,layout:layout.value,goal:goal.value.trim(),ai,reference:reuse.value,sampleTitle:sample.value?master.title:''})
   }catch(e){fail(e)}
 }
 </script>
@@ -123,7 +121,7 @@ function begin(ai){
 <div class="start" :inert="!!busy">
   <section class="intake">
     <h1>合并、整理和生成 Excel 报表</h1>
-    <p>上传数据和可选的输出模板，描述想要的结果。核对助手建议的规则，再预览和导出。</p>
+    <p>上传数据，描述处理要求。核对助手建议的规则后，即可预览和导出。</p>
     <fieldset :disabled="locked">
       <label class="dropzone" :class="{over,compact:rows.length}" @dragover.prevent="over=true" @dragleave="over=false" @drop.prevent="read([...$event.dataTransfer.files])">
         <input class="sr-file" type="file" multiple accept=".xlsx,.xls,.csv" aria-label="批量导入数据文件" @change="read([...$event.target.files]);$event.target.value=''">
@@ -160,32 +158,34 @@ function begin(ai){
           <small v-else class="fields"><span v-for="(field,j) in r.fields" :key="j">{{field}}</span></small>
         </div>
       </div>
-      <div class="options" :class="{loaded:!!layout}">
-        <div class="layout-info">
-          <span class="layout-tag">输出模板</span>
-          <template v-if="layout">
-            <strong>{{layout.file.name}}</strong>
-            <small>{{layout.book.sheets.length}} 张工作表（{{layout.book.sheets.map(s=>s.name).join('、')}}）</small>
-          </template>
-          <small v-else>可选，默认导出多工作表文件</small>
+      <div class="attachments">
+        <div class="options">
+          <div class="layout-info">
+            <span class="layout-tag">输出模板</span>
+            <template v-if="layout">
+              <strong>{{layout.file.name}}</strong>
+              <small>{{layout.book.sheets.length}} 张工作表（{{layout.book.sheets.map(s=>s.name).join('、')}}）</small>
+            </template>
+            <small v-else>可选，默认导出为多工作表文件</small>
+          </div>
+          <div class="layout-actions">
+            <button v-if="layout" class="link" @click="showPreview(layout)">预览版式</button>
+            <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx" aria-label="添加输出模板" @change="pickLayout($event.target.files[0]);$event.target.value=''">
+              {{layout?'更换模板':'＋ 上传 Excel 模板'}}</label>
+            <button v-if="layout" class="link" @click="layout=null;resetSample()">移除版式</button>
+          </div>
         </div>
-        <div class="layout-actions">
-          <button v-if="layout" class="link" @click="showPreview(layout)">预览版式</button>
-          <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx" aria-label="添加输出模板" @change="pickLayout($event.target.files[0]);$event.target.value=''">
-            {{layout?'更换模板':'＋ 上传 Excel 模板'}}</label>
-          <button v-if="layout" class="link" @click="layout=null;resetSample()">移除版式</button>
-        </div>
-      </div>
-      <div class="options">
-        <div class="layout-info">
-          <span class="layout-tag">历史成品参考（可选）</span>
-          <strong v-if="referenceFile">{{referenceFile.name}} · {{Math.ceil(referenceFile.size/1024)}} KB</strong>
-          <small>在工作区比对，仅向模型发送结构和差异统计。</small>
-        </div>
-        <div class="layout-actions">
-          <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx,.zip" aria-label="添加历史成品" @change="pickReference($event.target.files[0]);$event.target.value=''">
-            {{referenceFile?'更换成品':'＋ 上传 .xlsx 或 .zip'}}</label>
-          <button v-if="referenceFile" class="link" @click="referenceFile=null;problem=''">移除成品</button>
+        <div class="options">
+          <div class="layout-info">
+            <span class="layout-tag">历史成品参考</span>
+            <strong v-if="referenceFile">{{referenceFile.name}} · {{Math.ceil(referenceFile.size/1024)}} KB</strong>
+            <small>可选，仅向模型发送结构和差异统计</small>
+          </div>
+          <div class="layout-actions">
+            <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx,.zip" aria-label="添加历史成品" @change="pickReference($event.target.files[0]);$event.target.value=''">
+              {{referenceFile?'更换成品':'＋ 上传 .xlsx 或 .zip'}}</label>
+            <button v-if="referenceFile" class="link" @click="referenceFile=null;problem=''">移除成品</button>
+          </div>
         </div>
       </div>
       <p v-if="layout?.removed.length" class="bad">版式包含 {{layout.removed.length}} 个不支持的公式，导入后请检查被移除的位置。</p>
@@ -233,35 +233,41 @@ function begin(ai){
     <h2>从示例开始</h2>
     <div class="featured">
       <small>真实版式 · 已配置规则</small>
-      <button :disabled="locked" @click="emit('open','master')"><strong>企业往来询证函</strong><small>{{titles.master}}</small><span>→</span></button>
+      <button :disabled="locked" @click="emit('open','master')"><strong>{{master.title}}</strong><small>{{master.summary}}</small><span aria-hidden="true">→</span></button>
       <button class="link" :disabled="locked" @click="stageMaster">用这组文件重新生成方案</button>
     </div>
-    <button v-for="(ex,key) in examples" v-show="key!=='master'" :key="key" :disabled="locked" @click="emit('open',key)">
-      <strong>{{ex.title}}</strong><small>{{titles[key]}}</small><span>→</span>
+    <button v-for="(ex,key) in otherExamples" :key="key" :disabled="locked" @click="emit('open',key)">
+      <strong>{{ex.title}}</strong><small>{{ex.summary}}</small><span aria-hidden="true">→</span>
     </button>
-    <h2>我的模板</h2>
-    <template v-if="saved.length">
+    <header class="saved-heading">
+      <h2>我的模板</h2>
+      <button class="link" :disabled="locked" @click="emit('open','blank')">＋ 手动创建空白模板</button>
+    </header>
+    <div v-if="saved.length" class="saved-list">
       <div class="saved-item" v-for="(s,i) in saved" :key="s.id">
-        <div><strong>{{s.name}}</strong><small>v{{s.revision}} · {{s.hasLayout?'自定义版式':'数据工作簿'}}</small><small v-if="s.changeNote">{{s.changeNote}}</small><small>{{author(s)}}</small></div>
+        <div>
+          <strong>{{s.name}}</strong> <small>v{{s.revision}} · {{s.hasLayout?'自定义版式':'数据工作簿'}}</small>
+          <small v-if="s.changeNote">{{s.changeNote}}</small>
+          <small>{{author(s)}}</small>
+        </div>
         <button class="primary" :disabled="locked" @click="handoff.toRunner({code,id:s.id})">使用</button>
         <button class="link" :disabled="locked" @click="emit('open',String(i))">编辑</button>
       </div>
-    </template>
+    </div>
     <p v-else>保存后的模板会出现在这里。下次替换数据文件，就能沿用加工步骤和版式。</p>
-    <button class="link" :disabled="locked" @click="emit('open','blank')">＋ 手动创建空白模板</button>
   </aside>
 </div>
 </template>
 <style scoped>
-.start{display:grid;grid-template-columns:minmax(0,1fr) minmax(258px,30%);border-top:var(--edge)}
-.intake{padding:clamp(24px,3.6vw,54px) clamp(24px,6.5vw,102px);min-width:0}
-.intake h1{font-size:clamp(22px,2.15vw,32px);letter-spacing:-.025em;line-height:1.35;font-weight:650}
-.intake>p,.library p{margin:10px 0;color:var(--secondary);line-height:1.8}
-fieldset{padding:0;border:0;margin:24px 0 0;min-width:0}
-.dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;cursor:pointer;min-height:214px;border:1.5px dashed #90b9a6;background:#f6fbf8;border-radius:12px;text-align:center;box-shadow:0 2px 7px rgba(15,107,72,.04);transition:background .16s,border-color .16s,box-shadow .16s}
+.start{--inset:clamp(22px,3.5vh,40px);display:grid;flex:1;grid-template-columns:minmax(0,1fr) minmax(275px,30%)}
+.intake{padding:var(--inset) clamp(24px,5vw,80px);min-width:0}
+.intake h1{font-size:clamp(22px,1.85vw,28px);letter-spacing:-.02em;line-height:1.35;font-weight:650}
+.intake>p,.library p{margin:7px 0 0;color:var(--secondary);line-height:1.7}
+fieldset{padding:0;border:0;margin:18px 0 0;min-width:0}
+.dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;cursor:pointer;min-height:clamp(150px,19vh,208px);border:1.5px dashed #90b9a6;background:#f6fbf8;border-radius:12px;text-align:center;transition:background .16s,border-color .16s,box-shadow .16s}
 .dropzone.compact{min-height:55px}
 .dropzone:hover,.dropzone.over,.dropzone:focus-within{background:#eef9f3;border-color:var(--green);box-shadow:0 4px 14px rgba(15,107,72,.09)}
-.dropzone svg{margin-bottom:7px;transition:transform .18s}
+.dropzone svg{height:clamp(48px,7vh,78px);margin-bottom:3px;transition:transform .18s}
 .dropzone:hover svg,.dropzone.over svg{transform:translateY(-5px)}
 .dropzone b{color:var(--green);font-size:15px}
 .mapping{margin:18px 0 8px;max-height:375px;overflow:auto;padding-right:4px}
@@ -279,11 +285,11 @@ fieldset{padding:0;border:0;margin:24px 0 0;min-width:0}
 .entry label small{display:block;font-weight:400}
 .entry>small{grid-column:1/-1;overflow-wrap:anywhere}
 .panel .entry label input:not([type=checkbox]){width:100%;min-width:0;height:32px;color:var(--ink)}
-.goal{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;font-size:14px;font-weight:600;margin-top:18px;margin-bottom:16px}
+.goal{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;font-size:14px;font-weight:600;margin:16px 0}
 .goal span{display:flex;align-items:baseline;justify-content:space-between}
 .goal small{font-weight:400;color:var(--muted)}
 .goal>small{line-height:1.6;color:var(--secondary)}
-textarea{min-width:0;min-height:156px;max-height:360px;field-sizing:content;font-weight:400;font-family:inherit;font-size:14px;line-height:1.7;resize:vertical;width:100%;border:1px solid var(--border-input);border-radius:8px;padding:12px 14px}
+textarea{min-width:0;min-height:clamp(96px,20vh - 60px,156px);max-height:360px;field-sizing:content;font-weight:400;font-family:inherit;font-size:14px;line-height:1.7;resize:vertical;width:100%;border:1px solid var(--border-input);border-radius:8px;padding:12px 14px}
 dialog{margin:auto;width:100%;max-width:min(980px,94vw);max-height:92vh;padding:clamp(12px,2vw,22px);border:0;border-radius:12px;color:var(--ink);box-shadow:0 18px 60px rgba(16,32,25,.2)}
 dialog::backdrop{background:#10271c66;backdrop-filter:blur(3px)}
 dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
@@ -294,21 +300,22 @@ dialog header button{flex:none}
 .source-preview table :is(th,td){padding:10px 8px}
 .source-preview table th{color:var(--green);background:var(--soft)}
 .source-preview td:first-child{font-size:12px;color:var(--secondary)}
-.options{margin:14px 0 0;padding:11px 14px;border:var(--edge);border-radius:9px;background:#fafcfb;justify-content:space-between;flex-wrap:wrap;gap:8px 12px}
-.options.loaded{background:white;border-color:var(--accent-border);box-shadow:0 1px 3px rgba(15,107,72,.05)}
+.attachments{margin-top:12px;padding:0 14px;border:var(--edge);border-radius:9px}
+.options{padding:9px 0;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+.options+.options{border-top:var(--edge)}
 .layout-info,.layout-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.layout-actions{margin-left:auto}
 .layout-info strong{color:var(--ink);font-size:13px;overflow-wrap:anywhere}
-.layout-tag{font-size:11px;font-weight:600;color:var(--green);background:var(--soft);border-radius:99px;padding:2px 8px;white-space:nowrap}
+.layout-tag{min-width:6em;font-size:13px;font-weight:550;white-space:nowrap}
 .layout-choice,.entry label:has(.sr-file){color:var(--green);cursor:pointer;font-weight:550;font-size:12px;padding:4px 6px;border-radius:6px;overflow-wrap:anywhere}
 .layout-choice:hover{background:var(--soft)}
 .layout-choice:focus-within{outline:2px solid var(--green)}
-.begin{justify-content:flex-end;border-top:var(--edge);padding-top:18px;flex-wrap:wrap}
+.begin{justify-content:flex-end;flex-wrap:wrap}
 .begin button{padding:0 18px;height:39px}
-fieldset>small{display:block;text-align:right;margin-top:12px}
-.library{background:#f9fbfa;padding:clamp(24px,3.6vw,54px) clamp(18px,2.6vw,40px);border-left:var(--edge);overflow-wrap:anywhere;min-width:0;border-radius:0 0 12px}
+fieldset>small{display:block;text-align:right;margin-top:10px}
+.library{background:#f9fbfa;padding:var(--inset) clamp(18px,2.1vw,34px);border-left:var(--edge);overflow-wrap:anywhere;min-width:0;border-radius:0 0 12px}
 .sample{margin-top:12px;padding:12px;background:var(--soft);font-size:13px;line-height:1.7;border-radius:8px}
-.library h2{font-size:15px;margin-bottom:12px}
-.library h2:not(:first-child){margin-top:32px}
+.library>h2{margin-bottom:12px}
 .library button:not(.link,.primary){
   display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;width:100%;height:auto;
   text-align:left;white-space:normal;overflow-wrap:anywhere;background:transparent;border-radius:8px;
@@ -318,10 +325,11 @@ fieldset>small{display:block;text-align:right;margin-top:12px}
 .library button:hover strong,.library button:hover span{color:var(--green)}
 .library button span{grid-area:1/2/3/3;align-self:center;color:#6c8177;font-size:18px;transition:transform .18s}
 .library button:hover span{transform:translateX(3px)}
-.library>.link{margin-top:12px}
-.saved-item{display:flex;align-items:center;gap:6px;border-top:var(--edge);padding:11px 0}
+.saved-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:20px 0 8px}
+.saved-item{display:flex;align-items:center;gap:6px;border-top:var(--edge);padding:10px 0}
 .saved-item div{flex:1;min-width:0}
-.saved-item small{display:block;overflow-wrap:anywhere}
+.saved-item strong+small{white-space:nowrap}
+.saved-item small+small{display:block;overflow-wrap:anywhere}
 .saved-item button{height:30px;white-space:nowrap}
 .featured{padding:15px;margin-bottom:8px;background:white;border:1px solid var(--accent-border);border-radius:10px;box-shadow:0 3px 12px rgba(15,107,72,.05)}
 .featured>small{display:inline-block;background:var(--soft);padding:3px 9px;color:var(--green);font-size:11px;font-weight:600;border-radius:99px}
@@ -332,16 +340,36 @@ fieldset>small{display:block;text-align:right;margin-top:12px}
 .featured button.link{width:100%;height:auto;min-height:32px;margin:0;background:#f6faf8;border:1px solid #daebe1;font-size:12px}
 .featured button.link:hover{background:var(--soft);border-color:var(--accent-border)}
 .bad{color:#a33918;overflow-wrap:anywhere}
+@media(min-width:761px){
+  .library{display:flex;flex-direction:column}
+  .saved-list{flex:1 1 0px;min-height:150px;overflow:auto;scrollbar-width:thin}
+}
 @media(max-width:1030px){
   .entry{grid-template-columns:minmax(0,1fr) 124px}
   .entry label:nth-child(3){grid-column:1}
-  .intake{padding:24px}
+  .intake{padding-inline:24px}
+}
+@media(max-width:900px){
+  .layout-info{display:grid;gap:3px}
+}
+@media(max-height:800px) and (min-width:761px){
+  .start{--inset:18px}
+  fieldset{margin-top:12px}
+  .dropzone:not(.compact){min-height:132px}
+  .options{padding-block:6px}
+  .goal{margin:12px 0}
+  .library button:not(.link,.primary){padding-block:8px}
+  .saved-heading{margin-top:12px}
 }
 @media(max-width:760px){
   .start{grid-template-columns:minmax(0,1fr)}
-  .library{border:0;border-top:var(--edge)}
+  .library{border:0;border-top:var(--edge);border-radius:0 0 12px 12px}
   .intake{padding:22px 16px}
-  .dropzone{min-height:172px;padding:10px}
+  .intake h1{font-size:clamp(20px,6vw,22px)}
+  .dropzone{padding:10px}
+  .options:not(:has(button)){flex-wrap:nowrap}
+  .options:not(:has(button)) .layout-actions{flex:none}
+  fieldset>small{text-align:left}
   .entry{grid-template-columns:minmax(0,1fr) 105px;gap:8px}
   .begin button{padding:0 9px}
 }

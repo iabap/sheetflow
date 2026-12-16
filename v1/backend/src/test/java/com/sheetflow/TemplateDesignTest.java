@@ -715,6 +715,28 @@ class TemplateDesignTest {
             assertFalse(item.has("recommendedOption"));
         }
     }
+    @Test void recommendationCompatibilityNeverInventsChoicesOrStripsConditions()throws Exception{
+        var card=FlowAssistant.validate(json,"""
+            {"mode":"clarify","questions":[
+              {"question":"范围","options":["保留（仅有效记录）","忽略"],"recommendedOption":"保留","reason":"用户要求保留"},
+              {"question":"拆分","options":["按组（3 组）","按组（4 组）"],"recommended_option":"按组","reason":"两列均有分组"},
+              {"question":"编号","options":["01","02"],"recommendedOption":"1","reason":"字段包含01"},
+              {"question":"来源","options":["甲","乙"],"recommendedOption":"甲","recommended":"乙","reason":"都包含来源列"}]}
+            """);
+        for(var q:card.path("questions")){
+            assertFalse(q.path("recommended").asBoolean(true));
+            assertFalse(q.has("recommendedOption")||q.has("reason"));
+        }
+        var extra=FlowAssistant.validate(json,"""
+            {"mode":"clarify","questions":[
+              {"question":"匹配","options":["按编码（匹配率 100%）","按名称"],"recommendation":"按编码","reason":"编码列全部匹配"},
+              {"question":"范围","options":["全部","部分"],"recommendedOptions":["全部","部分"],"reason":"有来源"},
+              {"question":"选择","options":["甲","乙"],"recommended_option":"乙","reason":"按惯例"},
+              {"question":"来源","options":["甲","乙"],"recommended":false,"recommendation":{"option":"乙","reason":"乙有同名列"}}]}
+            """);
+        assertEquals("按编码（匹配率 100%）",extra.at("/questions/0/recommendedOption").asText());
+        for(int i=1;i<4;i++)assertFalse(extra.path("questions").get(i).path("recommended").asBoolean(true));
+    }
     @Test void onlyUnambiguousReferencesAndUserSuppliedFilterLiteralsAreRepaired()throws Exception{
         var ws=workspace(b->line(b.createSheet("日报"),1,"货号","数量"),"货号,数 量,代码\nA,2,OK\nB,1,NO");
         var req="""
