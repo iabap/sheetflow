@@ -92,6 +92,7 @@ final class DesignPlanner {
     private boolean shareDetails(){return selectedKey!=null&&selectedKey.has("repeat");}
     private final List<String> corrections=new ArrayList<>();
     private boolean retriedIntent;
+    private final Set<String> manualOnly=new HashSet<>();
     DesignPlanner(ObjectMapper json,DesignCompiler compiler,Host host,ObjectNode context,boolean answered,boolean singleHeader,GroupingDecision grouping){
         this.json=json;this.compiler=compiler;this.host=host;this.context=context;this.answered=answered;
         this.singleHeader=singleHeader;
@@ -114,6 +115,9 @@ final class DesignPlanner {
             ObjectNode result=null;
             try{
                 result=ask(phase,instruction,provider,facts);
+                manualOnly.clear();
+                for(var q:result.path("questions"))if(QuestionRecommendation.manualOnly(q))
+                    manualOnly.add(q.path("question").asText().strip());
                 DesignProtocol.normalizeIntent(result,closed);
                 DesignProtocol.check(result,schema,"$");
                 return result;
@@ -224,6 +228,8 @@ final class DesignPlanner {
         for(int i=0;i<questions.size();i++)if(questions.get(i).path("localEvidence").asBoolean()
                 &&result.path("questions").path(i) instanceof ObjectNode verified)
             verified.put("localEvidence",true);
+        for(var q:result.path("questions"))if(manualOnly.contains(q.path("question").asText()))
+            ((ObjectNode)q).put("manualOnly",true);
         result.set("design",design(null,null));
         return result;
     }

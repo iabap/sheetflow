@@ -122,6 +122,30 @@ public final class ReferenceEvidence {
         }
         return slots;
     }
+    // A numbered header may occupy a styled blank with no adjacent label. Use
+    // only physical blank cells above the detail band, on sheets with targets.
+    // These positions never enter the writable cells, output mappings or report.
+    private static Map<String,Slot> blankHeaders(Workbook blank,List<Slot> slots,Map<String,Boolean> targets){
+        var headers=new LinkedHashMap<String,Slot>();
+        var ends=new LinkedHashMap<String,Integer>();
+        for(var slot:slots)ends.merge(slot.sheet,slot.band<0?10:Math.min(10,slot.band),Math::min);
+        for(var entry:ends.entrySet()){
+            var sheet=blank.getSheet(entry.getKey());
+            String prefix="P"+(blank.getSheetIndex(sheet)+1)+"!";
+            for(int i=0;i<entry.getValue();i++){
+                var row=sheet.getRow(i);
+                if(row==null)continue;
+                for(var cell:row){
+                    if(cell.getColumnIndex()>=64||cell.getCellType()!=CellType.BLANK)continue;
+                    var at=prefix+cell.getAddress().formatAsString();
+                    if(targets.containsKey(at))continue;
+                    if(headers.size()>=128)return Map.of();
+                    headers.put(at,new Slot(at,entry.getKey(),cell.getAddress(),false,-1,-1));
+                }
+            }
+        }
+        return headers;
+    }
     private static void cancelled()throws InterruptedIOException{
         if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
     }
@@ -155,10 +179,14 @@ public final class ReferenceEvidence {
         var sheetFiles=new HashMap<String,Integer>();
         var filenames=new ArrayList<String>();
         List<Slot> slots;
+        Map<String,Slot> headers;
         try(var blank=ExcelWorkbook.openData(layout)){
             for(var s:blank)names.add(s.getSheetName());
             slots=slots(blank,targets,result);
+            headers=books.size()>1?blankHeaders(blank,slots,targets):Map.of();
         }
+        var identifiers=new LinkedHashMap<String,List<List<String>>>();
+        headers.keySet().forEach(at->identifiers.put(at,new ArrayList<>()));
         var samples=new LinkedHashMap<String,List<List<String>>>();
         slots.forEach(t->samples.put(t.at,new ArrayList<>()));
         int matches=0,budget=250_000;
@@ -170,6 +198,18 @@ public final class ReferenceEvidence {
                 matches++;
                 filenames.add(file.filename());
                 for(String name:names)if(book.getSheet(name)!=null)sheetFiles.merge(name,1,Integer::sum);
+                for(var it=identifiers.entrySet().iterator();it.hasNext();){
+                    var entry=it.next();
+                    var header=headers.get(entry.getKey());
+                    var sheet=book.getSheet(header.sheet);
+                    var row=sheet==null?null:sheet.getRow(header.cell.getRow());
+                    var cell=row==null?null:row.getCell(header.cell.getColumn());
+                    // Never use formulas or an arbitrary numeric measure as a hidden identifier.
+                    String text=cell!=null&&cell.getCellType()==CellType.STRING?cell.getStringCellValue().strip():"";
+                    var m=NUMBERED.matcher(text);
+                    if(text.length()>100||!m.matches()||m.group(1)==null){it.remove();continue;}
+                    entry.getValue().add(List.of(text));
+                }
                 for(var t:slots){
                     if(!samples.containsKey(t.at))continue;
                     var sheet=book.getSheet(t.sheet);
@@ -216,6 +256,7 @@ public final class ReferenceEvidence {
             }
         }
         var naming=new ReferenceNames(filenames);
+        identifiers.putAll(samples);
         var process=new ReferenceProcesses(samples,targets);
         var index=new HashMap<Signature,List<String>>();
         for(var entry:samples.entrySet()){
@@ -278,7 +319,7 @@ public final class ReferenceEvidence {
                         break;
                     }
                 }
-                var anchor=order==null&&key!=null?numbered(groups.keySet(),samples,targets):null;
+                var anchor=order==null&&key!=null?numbered(groups.keySet(),identifiers,targets):null;
                 if(anchor!=null)order=anchor.order;
                 naming.check(id,key,columns,buckets,order);
                 for(var hit:hits){
@@ -296,7 +337,7 @@ public final class ReferenceEvidence {
                 if(key!=null){
                     var candidate=groupOut.addObject().put("from",id).put("by",key).put("groups",matches)
                             .put("blankRows",blank).put("verifiedCells",checked.size());
-                    if(anchor!=null)candidate.putObject("alignment").put("at",anchor.at).put("width",anchor.width)
+                    if(anchor!=null&&targets.containsKey(anchor.at))candidate.putObject("alignment").put("at",anchor.at).put("width",anchor.width)
                             .put("hasPrefix",anchor.prefixed).put("checkedFiles",matches);
                 }
                 if(key!=null&&order!=null&&!checked.isEmpty()){

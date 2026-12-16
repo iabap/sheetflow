@@ -1,11 +1,15 @@
 <script setup>
-import {requirementHint,excelSkillReport,retryAction,answerSupplement,composerEnter,genericDesignGoal,remainingQuestions,answered,answerRules,decisionTurn,canRecommend,combineRules,instructionText,explicitCells,explicitOutputs,namedCells} from './designConversation.js'
+import MaskingRules from './MaskingRules.vue'
+import DecisionHistory from './DecisionHistory.vue'
+import {captureDecision,displayThread,retainedDecisions} from './decisionHistory.js'
+import {requirementHint,excelSkillReport,retryAction,answerSupplement,composerEnter,genericDesignGoal,remainingQuestions,answered,answerRules,decisionTurn,canRecommend,pendingReview,applyReview,combineRules,instructionText,explicitCells,explicitOutputs,namedCells} from './designConversation.js'
 import {assistantError,referenceProblem,requestHistory,traceLine,traceSummary,trialMessage} from './agentWorkspace.js'
 import {inject,computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
 import {useAgent} from '@copilotkit/vue/v2'
 import FlowIcon from './FlowIcon.vue'
 import AssistantRules from './AssistantRules.vue'
 import TrialReport from './TrialReport.vue'
+import {needsTrialReview} from './trialReport.js'
 import ProposalImpact from './ProposalImpact.vue'
 import {calculationPlan,executionKey,effectiveRules,changeSet,targetOf,titleFor,sameTarget,protectedConflict,reviewRoute,impact} from './assistantReview.js'
 import WorkbookPreview from './WorkbookPreview.vue'
@@ -67,6 +71,8 @@ const tab=ref('chat'),mode=ref('auto'),advanced=ref(null),route=ref(null),onlyEd
 const settings=computed(()=>props.plan.assistantRules||{})
 const savedNotes=computed(()=>Array.isArray(settings.value.notes)?settings.value.notes.filter(n=>typeof n==='string').slice(-20):[])
 const understood=ref([...savedNotes.value]),clarification=ref(null),answers=ref({})
+const decisionTurns=ref([])
+const transcript=computed(()=>displayThread(messages.value,decisionTurns.value,clarification.value))
 const failedAttempt=ref(null),composer=ref(null),editingSupplement=ref(false)
 const replyFailed=computed(()=>failedAttempt.value?.modelReply&&!failure.value)
 const retry=computed(()=>editingSupplement.value?'':retryAction(failedAttempt.value,question.value,clarification.value))
@@ -104,6 +110,7 @@ let closed=false,activeRun
 const restored=readChat(props.context.chatKey)
 if(restored){
   committed.value=messages.value=restored.messages
+  decisionTurns.value=restored.decisions||[]
   understood.value=combineRules(savedNotes.value,restored.understood)
   clarification.value=restored.clarification
   answers.value=restored.answers
@@ -114,7 +121,11 @@ if(restored){
     // committed model history. It can still be edited or retried on reopen.
     failedAttempt.value={automatic:false,typed:supplement}
     const previous=clarification.value.submittedReply||supplement
-    if(previous)messages.value=[...committed.value,{role:'user',content:previous,id:crypto.randomUUID()}]
+    if(previous){
+      const id=clarification.value.submittedId||crypto.randomUUID()
+      clarification.value.submittedId=id
+      messages.value=[...committed.value,{role:'user',content:previous,id}]
+    }
   }
   onMounted(()=>showLatest())
 }
@@ -122,12 +133,13 @@ watch([messages,committed,understood,clarification,answers,modelId],()=>{
   if(closed||!messages.value.length&&!understood.value.length&&!clarification.value)return
   // Remember the selected model even if the very first turn failed.
   saveChat(props.context.chatKey,{messages:committed.value,understood:understood.value,clarification:clarification.value,
-    answers:answers.value,modelId:modelId.value})
+    answers:answers.value,modelId:modelId.value,decisions:decisionTurns.value})
 },{deep:true})
 function clearChat(){
   agent.value.setMessages([])
   agent.value.setState({})
   automaticIds.clear()
+  decisionTurns.value=[]
   verified.value=null
   failedAttempt.value=null
   editingSupplement.value=false
@@ -169,6 +181,10 @@ function useGroup(option){
   clarification.value.groupChoice=option
   submitAnswers()
 }
+const reviewNotice=ref('')
+const canReviewQuestions=computed(()=>!!clarification.value&&props.context.imported&&!props.plan.split&&
+  !props.plan.steps?.length&&!props.plan.bindings?.length&&!!props.context.ensureWorkspace&&
+  pendingReview(clarification.value.questions,answers.value).some(Boolean))
 const recommendations=computed(()=>(clarification.value?.questions||[]).filter(canRecommend))
 const openRecommendations=computed(()=>unanswered.value.filter(canRecommend))
 const manualQuestions=computed(()=>(clarification.value?.questions||[]).flatMap((q,i)=>
@@ -275,7 +291,7 @@ const mappingSummary=computed(()=>{
 const currentReply=computed(()=>proposal.value||clarification.value)
 const design=computed(()=>currentReply.value?.design)
 const excel=computed(()=>excelSkillReport(design.value?.skills))
-const needsReview=computed(()=>check.value?.trial?.report?.status==='REVIEW'||proposal.value?.referenceReview?.match===false||!!proposal.value?.ruleReview?.issues?.length||proposal.value?.ruleReview?.incomplete||!!proposal.value?.reviewNotes?.length||!!excel.value&&excel.value.status!=='done')
+const needsReview=computed(()=>needsTrialReview(check.value?.trial?.report,proposal.value?.referenceReview,proposal.value?.ruleReview)||!!proposal.value?.reviewNotes?.length||!!excel.value&&excel.value.status!=='done')
 const omittedCells=computed(()=>(design.value?.unfilled||[]).map(({at,reason})=>{
   const [page,cell]=at.split('!')
   const name=props.book?.sheets?.[Number(page.slice(1))-1]?.name
@@ -290,14 +306,22 @@ const review=computed(()=>reviewChanges(props.plan,patch.value))
 const visibleMarks=computed(()=>[...review.value.changed.bindings,...marks.value.filter(b=>problem(b))])
 const canApply=computed(()=>hasEdits(patch.value))
 const visiblePlan=computed(()=>verified.value?.plan||props.plan)
+const sourceNames=computed(()=>visiblePlan.value.sources.map(s=>s.name))
+const sheetNames=computed(()=>props.book?.sheets?.map(s=>s.name)||[])
 const ruleItems=computed(()=>effectiveRules(visiblePlan.value))
 const locks=computed(()=>{
   const selected=verified.value?.locks??settings.value.locks
   return Array.isArray(selected)?selected.filter(k=>k&&ruleItems.value.some(r=>sameTarget(r,k))):[]
 })
 const pinned=computed(()=>Array.isArray(settings.value.pinned)?settings.value.pinned.filter(n=>understood.value.includes(n)):[])
-const reviewTrial=computed(()=>verified.value?.check?.trial||props.context.current)
-const latestReview=computed(()=>verified.value?.proposal||(!outdated.value&&currentReply.value)||props.context.appliedReview)
+// Always pair a trial with the proposal it actually checked, even if the
+// next turn asked a new question or failed before it produced a workbook.
+const reviewTrial=computed(()=>verified.value?verified.value.check.trial:props.context.current)
+const latestReview=computed(()=>verified.value?.proposal||props.context.appliedReview||
+  (!reviewTrial.value&&!outdated.value&&!check.value?.error?currentReply.value:null))
+const trialFailed=computed(()=>!outdated.value&&!!check.value?.error)
+const report=computed(()=>reviewTrial.value?.report||(!verified.value&&props.context.trialError?{status:'ERROR'}:null))
+const flagTrial=computed(()=>trialFailed.value||needsTrialReview(report.value,latestReview.value?.referenceReview,latestReview.value?.ruleReview))
 const changes=computed(()=>verified.value&&!check.value?.error&&!outdated.value&&!checking.value?
   impact(verified.value.before,verified.value.plan,verified.value.previousTrial,verified.value.check.trial):null)
 const changedTitle=computed(()=>verified.value&&changes.value?.naming?'本轮只改文件名':'本轮修改影响')
@@ -348,12 +372,15 @@ function locate(target){
   const pending=!!verified.value&&changeSet(props.plan,verified.value.plan).some(c=>sameTarget(c,rule))
   props.context.locate({...rule,pending,stage:stageCounts.value.get(rule.name)})
 }
-async function requestEdit(rule,remove){
+function requestEdit(rule,remove){
   const label=titleFor(rule)
-  onlyEdit.value=remove?null:targetOf(rule)
+  prepareRequest(remove?'请移除'+label+'，调整必要的引用，保留其他配置。':'只修改'+label+'，',remove?null:targetOf(rule))
+}
+async function prepareRequest(prompt,only=null){
+  onlyEdit.value=only
   failedAttempt.value=null;editingSupplement.value=false
   const draft=question.value.trim()
-  question.value=(remove?'请移除'+label+'，调整必要的引用，保留其他配置。':'只修改'+label+'，')+draft
+  question.value=prompt+draft
   tab.value='chat'
   await nextTick()
   composer.value?.focus()
@@ -383,8 +410,10 @@ function stopRun(timedOut=false){
   if(!run)return
   if(!loaded)loading=null
   run.controller.abort()
-  if(busy.value)proposal.value=null
-  keepTrialError(run)
+  if(!run.reviewOnly){
+    if(busy.value)proposal.value=null
+    keepTrialError(run)
+  }
   failure.value=timedOut?'连续 3 分钟没有新进度，已停止等待。草稿未修改。':'已停止本次请求，草稿未修改。'
   finish(run)
 }
@@ -446,6 +475,7 @@ watch(()=>busy.value||checking.value,active=>{
 })
 onBeforeUnmount(()=>{closed=true;clearInterval(timer);activeRun?.controller.abort()})
 function showQuestions(card){
+  reviewNotice.value=''
   clarification.value=card
   answers.value=Object.fromEntries(card.questions.map(q=>[q.id,{selected:[],custom:''}]))
 }
@@ -489,6 +519,43 @@ async function useSplitSuggestion(){
     onlyEdit.value=null
   }catch(e){
     if(current(run)){failure.value=assistantError(e);keepTrialError(run)}
+  }finally{finish(run)}
+}
+async function reviewMissing(){
+  if(!canReviewQuestions.value||busy.value||checking.value||props.locked||unavailable.value)return
+  const card=clarification.value,key=previewKey.value
+  const pending=pendingReview(card.questions,answers.value)
+  const run=startRun()
+  run.reviewOnly=true
+  busy.value=true
+  failure.value=reviewNotice.value=''
+  phase.value='正在核对未推荐的选项'
+  try{
+    if(!await loadModels()||!current(run)||unavailable.value)return
+    const a=agent.value.clone()
+    const token=await api.csrf()
+    if(!current(run))return
+    a.headers={[token.headerName]:token.token}
+    const workspaceId=await props.context.ensureWorkspace(run.controller.signal)
+    if(!current(run))return
+    if(!workspaceId||key!==previewKey.value){failure.value='文件已变更，请重新提问。';return}
+    const layout=layoutHints(props.book).map(h=>card.directives?.[h.sheet]?{...h,directives:card.directives[h.sheet]}:h)
+    a.setMessages(clone(a.messages.filter(m=>m.role==='user')))
+    a.setState(clone({workspaceId,designVersion:1,imported:true,fullLayout:card.fullLayout,modelId:modelId.value,
+      layout,plan:calculationPlan(props.plan),reviewQuestions:pending,confirmed:understood.value,lockedNotes:pinned.value}))
+    await a.runAgent({abortController:run.controller},{onStateChanged:({state})=>{
+      if(current(run)&&state?.progress?.phase)phase.value=state.progress.phase
+    }})
+    if(!current(run)||card!==clarification.value||key!==previewKey.value)return
+    const response=a.state?.proposal
+    if(response?.mode!=='clarify'){failure.value=response?.message||'这次没能核对选项，原回答已保留。';return}
+    const added=applyReview(card.questions,answers.value,response.questions,response.generatedBy)
+    reviewNotice.value=added?'已补齐 '+added+' 项推荐，原回答已保留。':'暂时无法区分剩余选项，原回答已保留。'
+  }catch(e){
+    if(!current(run))return
+    if(e.status===401)emit('unauthorized',e.message)
+    if(e.status===403)props.context.forgetWorkspace?.()
+    failure.value=assistantError(e)
   }finally{finish(run)}
 }
 async function ask(automatic=false,{manualRetry}={}){
@@ -545,6 +612,10 @@ async function ask(automatic=false,{manualRetry}={}){
     a.setMessages(history)
     const id=crypto.randomUUID()
     if(automatic===true)automaticIds.add(id)
+    if(card?.questions.length){
+      card.submittedId=id
+      decisionTurns.value=[...retainedDecisions(decisionTurns.value,history),captureDecision(id,card,answers.value,typed)]
+    }
     a.addMessage({role:'user',id,content})
     displayMessages(a.messages)
     showLatest()
@@ -596,7 +667,7 @@ async function ask(automatic=false,{manualRetry}={}){
       // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
       a.setState(clone({workspaceId:repair?undefined:workspaceId,fullLayout,imported,
         designVersion:newDesign&&!repair?1:undefined,
-        decisions,
+        reviewMissing:(newDesign&&!repair&&!forcePropose)||undefined,decisions,
         plan,fields,fieldEnums:props.context.fieldEnums,modelId:route.value.modelId,layout,onlyOutputs,
         locks:locks.value,lockedNotes:pinned.value,onlyEdit:run.onlyEdit||undefined,
         deepReview:route.value.deep,modelReview:route.value.modelReview,
@@ -724,19 +795,31 @@ watch(()=>props.requestId,id=>{
 },{immediate:true})
 </script>
 <template>
-<aside class="assistant">
+<aside class="assistant" :class="{'show-panel':tab!=='chat'}">
   <div class="row"><h2><FlowIcon name="sparkle"/>模板助手</h2><button class="link clear" :disabled="busy||checking" @click="clearChat">清空对话</button><button class="link" @click="emit('close')">收起</button></div>
   <nav aria-label="助手功能" class="tabs">
-    <button v-for="[id,name] in [['chat','对话'],['rules','业务规则'],['audit','业务验收']]" :key="id" type="button" :aria-pressed="tab===id" @click="tab=id">
-      {{name}}<span v-if="id==='rules'&&ruleItems.length"> {{ruleItems.length}}</span><i v-if="id==='audit'&&(reviewTrial?.report?.status==='REVIEW'||latestReview?.ruleReview?.issues?.length||latestReview?.referenceReview?.match===false)" aria-label="待核对"></i>
+    <button v-for="[id,name] in [['chat','对话'],['rules','处理规则'],['audit','试算核对']]" :key="id" type="button" :aria-pressed="tab===id" @click="tab=id">
+      {{name}}<i v-if="id==='audit'&&flagTrial" title="有需要查看的试算结果" aria-label="待核对"></i>
     </button>
   </nav>
   <AssistantRules v-if="tab==='rules'" :draft="plan" :plan="visiblePlan" :notes="understood" :locks="locks" :locked-notes="pinned"
+    :sheets="sheetNames" :suggested="!!verified" @adjust="prepareRequest('请按以下已确认的要求调整模板，其他设置保持不变。\n'+$event+'\n')"
     :disabled="busy||checking||locked" :ideas="!outdated?(design?.rules||interpretation):[]" @locate="locate" @request="requestEdit" @lock="toggleLock" @note="editNote" @pin="togglePin"/>
   <div v-if="tab==='audit'" class="audit-scroll">
-    <small>{{verified?'待应用方案 · 上次试算通过的结果':'当前草稿'}}</small>
-    <ProposalImpact v-if="changes" :value="changes" :title="changedTitle"/>
-    <TrialReport :report="reviewTrial?.report" :reference="latestReview?.referenceReview" :review="latestReview?.ruleReview"/>
+    <p class="trial-source">{{verified?'助手建议 · 尚未应用':'当前模板'}} <span>自动核对，无需审批</span></p>
+    <p class="trial-alert" v-if="trialFailed">本次调整未通过试算。{{report?'下方保留上一次的结果。':''}} <button class="link" @click="tab='chat'">查看原因</button></p>
+    <TrialReport :report="report" :reference="latestReview?.referenceReview" :review="latestReview?.ruleReview" :sources="sourceNames" :sheets="sheetNames" :plan="visiblePlan"/>
+    <div class="trial-actions">
+      <button v-if="verified?.check.workbook" :disabled="busy||checking" @click="candidate.showModal()">查看建议预览</button>
+      <button v-else-if="!verified&&context.hasPreview" :disabled="locked" @click="context.finalPreview()">查看文件预览</button>
+      <button v-else-if="!verified&&context.canTrial&&!report?.fileCount" :disabled="busy||checking||locked" @click="context.trial()">试算当前模板</button>
+      <button class="link" @click="tab='rules'">查看处理规则</button>
+      <button v-if="verified" class="link" @click="tab='chat'">返回对话</button>
+    </div>
+    <details v-if="changes" class="impact-details">
+      <summary>{{changedTitle}}</summary>
+      <ProposalImpact :value="changes"/>
+    </details>
   </div>
   <div class="row model" v-show="tab==='chat'">
     <select v-if="models.length>1||unavailable" aria-label="当前模型" v-model="modelId" :disabled="busy" @change="failure=''">
@@ -756,7 +839,7 @@ watch(()=>props.requestId,id=>{
     <span v-if="context.referenceFile" :title="context.referenceFile.name">{{context.referenceFile.name}}</span>
     <button v-if="context.referenceFile" class="link" :disabled="busy||checking" aria-label="清除参考成品" @click="context.setReferenceFile(null)">×</button>
   </div>
-  <small v-show="tab==='chat'">模型可见配置、表头、短标签、结构统计、部分代码值和对话，不发送源表数据行</small>
+  <small v-show="tab==='chat'">模型可见配置、表头、短标签、统计、部分代码值及对话，不发送源表数据行。 <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/></small>
   <details v-show="tab==='chat'"><summary>长期规则与核对设置</summary>
     <label v-if="models.length>1||advanced">复杂任务模型
       <select aria-label="复杂任务模型" v-model="advanced" :disabled="busy||checking">
@@ -768,7 +851,10 @@ watch(()=>props.requestId,id=>{
     <textarea v-model="plan.instructions" :disabled="locked||busy||checking" rows="3" placeholder="描述角色、目标和业务约束，随模板保存" maxlength="2000"></textarea>
   </label></details>
   <div v-show="tab==='chat'" ref="thread" class="thread" aria-live="polite">
-    <p v-for="m in messages.slice(-16)" :key="m.id" :class="{user:m.role==='user'}">{{m.content}}</p>
+    <template v-for="m in transcript" :key="m.id">
+      <DecisionHistory v-if="m.items" :items="m.items"/>
+      <p v-else :class="{user:m.role==='user'}">{{m.content}}</p>
+    </template>
 
     <details v-if="!busy&&design?.goal" class="interpretation design-summary">
       <summary>助手理解 · {{design.scope==='split'?'按组分文件':design.scope==='single'?'单个工作簿':'文件范围待确认'}}</summary>
@@ -781,15 +867,7 @@ watch(()=>props.requestId,id=>{
       <summary>助手理解 · 待核对</summary>
       <ul><li v-for="(rule,i) in interpretation" :key="i">{{rule}}</li></ul>
     </details>
-    <details v-if="understood.length" class="confirmed" open>
-      <summary>已确认口径（{{understood.length}} 项）</summary>
-      <ul>
-        <li v-for="(rule,i) in understood" :key="i">
-          <span>{{rule}}</span>
-          <button class="link" aria-label="移除此口径" :disabled="busy||checking||pinned.includes(rule)" @click="editNote(i,'')">×</button>
-        </li>
-      </ul>
-    </details>
+    <button type="button" v-if="understood.length" class="link confirmed" @click="tab='rules'">已确认 {{understood.length}} 条要求 · 查看或调整 →</button>
     <details v-if="!busy&&!replyFailed&&excel" class="excel-check" :class="excel.status">
       <summary>Excel 核对 · {{excel.summary}}</summary>
       <section v-for="(item,index) in excel.items" :key="index">
@@ -807,20 +885,32 @@ watch(()=>props.requestId,id=>{
         <button v-if="recommendations.length" type="button" class="rec-all" :disabled="busy||checking||!openRecommendations.length"
           @click="pickRecommended">{{openRecommendations.length?'一键采纳推荐':'已保留当前选择'}}</button>
       </div>
+      <p v-if="clarification.message&&clarification.message!=='请确认会影响结果的取数规则。'" class="clarify-intro">{{clarification.message}}</p>
       <p class="clarify-status" role="status">{{unanswered.length?'还需确认 '+unanswered.length+' 项':'已全部回答'}} · 提交后直接试算</p>
       <p v-if="unanswered.length" class="rec-hint">
         <template v-if="openRecommendations.length">可采纳 {{openRecommendations.length}} 项，保留手动回答。</template>
         <template v-if="manualQuestions.length">第 {{manualQuestions.join('、')}} 题需你判断。</template>
+        <button v-if="canReviewQuestions" type="button" class="link supplement-recs" :disabled="busy||checking||locked||unavailable" @click="reviewMissing">补齐推荐</button>
       </p>
+      <small v-if="reviewNotice" class="reason" role="status">{{reviewNotice}}</small>
       <div class="clarify-question" v-for="(q,idx) in clarification.questions" :key="q.id" :data-unanswered="!answered(answers[q.id])" role="group" :aria-label="q.question">
-        <b>{{idx+1}}. {{q.question}}</b> <small v-if="q.multi">（可多选）</small>
-        <small v-if="!canRecommend(q)&&!answered(answers[q.id])" class="manual-choice">依据不足，请按实际业务选择或补充说明。</small>
-        <p v-if="q.localEvidence" class="muted">组数来自本地统计，已排除空值。若另一张表没有对应列，请一并说明明细如何分配。</p>
-        <div class="options" v-if="q.options?.length">
-          <button v-for="(option,i) in q.options" :key="i" class="opt-chip" :class="{recommended:option===q.recommendedOption&&canRecommend(q)}" :disabled="busy||checking"
-            :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)"><span v-if="answers[q.id].selected.includes(option)" class="opt-check" aria-hidden="true">✓</span><span>{{option}}</span><em v-if="option===q.recommendedOption&&canRecommend(q)" class="rec-tag" aria-hidden="true">推荐</em></button>
+        <div class="question-heading">
+          <span class="question-index">{{idx+1}}</span><b>{{q.question}}</b>
+          <small v-if="q.options?.length">{{q.multi?'多选':'单选'}}</small>
         </div>
-        <small v-if="q.reason" class="reason" :class="{evidence:canRecommend(q)}">{{q.reason}}</small>
+        <small v-if="!canRecommend(q)&&!answered(answers[q.id])" class="manual-choice">{{q.reviewNote||'依据不足，请按实际业务选择或补充说明。'}}</small>
+        <p v-if="q.localEvidence" class="muted">组数来自本地统计，已排除空值。若另一张表没有对应列，请一并说明明细如何分配。</p>
+        <ul class="options" v-if="q.options?.length">
+          <li v-for="(option,i) in q.options" :key="i">
+            <button type="button" class="opt-chip" :class="{multi:q.multi,recommended:option===q.recommendedOption&&canRecommend(q)}" :disabled="busy||checking"
+              :aria-pressed="answers[q.id].selected.includes(option)" @click="toggleOption(q,option)">
+              <span class="opt-check" aria-hidden="true"></span>
+              <span>{{option}}</span>
+              <em v-if="option===q.recommendedOption&&canRecommend(q)" class="rec-tag" aria-hidden="true">{{q.recommendationSource==='comparison'?'推荐 · 待确认':q.recommendationSource==='reference'?'推荐 · 成品核对':'推荐'}}</em>
+            </button>
+          </li>
+        </ul>
+        <small v-if="q.reason" class="reason" :class="{evidence:canRecommend(q)}"><span v-if="q.recommendationSource==='comparison'">{{q.reviewedBy&&q.reviewedBy!==clarification.generatedBy?q.reviewedBy:'助手'}}判断 · </span>{{q.reason}}</small>
         <input v-model="answers[q.id].custom" maxlength="2500" :disabled="busy||checking" placeholder="或补充其他说明…" :aria-label="'补充说明 '+(idx+1)" @keydown.enter="onComposerKey">
       </div>
       <div class="review-actions">
@@ -904,7 +994,7 @@ watch(()=>props.requestId,id=>{
         </template>
         <template v-else-if="check">
           <b>{{needsReview?'试跑完成 · 有待核对项':check.filled?'试跑通过 · 已验证版式填充':'试跑通过'}}</b>
-          <button class="link audit-open" @click="tab='audit'">查看业务验收<span v-if="check.trial?.report?.detailRows!=null"> · {{check.trial.report.detailRows}} 行明细</span> →</button>
+          <button class="link audit-open" @click="tab='audit'">查看试算核对<span v-if="check.trial?.report?.detailRows!=null"> · {{check.trial.report.detailRows}} 行明细</span> →</button>
           <p v-for="issue in proposal.ruleReview?.issues" :key="issue" class="review-note">{{issue}}</p>
           <p v-for="note in proposal.reviewNotes" :key="note" class="review-note">{{note}}</p>
           <div v-if="check.files">共 {{check.files}} 份文件 · 已预览第一份</div>
@@ -913,10 +1003,6 @@ watch(()=>props.requestId,id=>{
           </template>
         </template>
       </div>
-      <dialog ref="candidate" class="candidate">
-        <div class="row"><h2>建议结果 · 尚未应用</h2><button @click="candidate.close()">返回核对</button></div>
-        <WorkbookPreview v-if="check?.workbook&&!outdated" :result="check.workbook"/>
-      </dialog>
       <div class="review-actions">
         <button v-if="check?.workbook&&!outdated" @click="candidate.showModal()">预览建议结果</button>
         <button v-if="!groupIssue&&!splitIssue&&proposal.errorCode!=='FORMULA_MISSING_COLUMN'" class="primary" :disabled="busy||locked||checking||outdated||!canApply||!check||!!check.error" @click="accept">应用并试算</button>
@@ -940,6 +1026,10 @@ watch(()=>props.requestId,id=>{
     </div>
   </div>
   <button v-if="!messages.length&&tab==='chat'" class="prompt" @click="question=suggestion">{{suggestion}}</button>
+  <dialog ref="candidate" class="candidate">
+    <div class="row"><h2>建议结果 · 尚未应用</h2><button @click="candidate.close()">返回核对</button></div>
+    <WorkbookPreview v-if="verified?.check.workbook||check?.workbook&&!outdated" :result="verified?.check.workbook||check.workbook"/>
+  </dialog>
   <form v-show="tab==='chat'" @submit.prevent="!locked&&ask()">
     <small v-if="onlyEdit">限改{{titleFor(onlyEdit)}} <button type="button" class="link" @click="onlyEdit=null">取消限制</button></small>
     <small id="assistant-requirements" class="requirement-hint">{{requirementHint}}</small>
@@ -958,13 +1048,18 @@ watch(()=>props.requestId,id=>{
 </aside>
 </template>
 <style scoped>
-.tabs{display:grid;grid-template-columns:.8fr 1.3fr 1fr;border-bottom:var(--edge);gap:4px}
+.tabs{display:grid;grid-template-columns:.8fr 1fr 1fr;border-bottom:var(--edge);gap:4px}
 .tabs button{position:relative;box-shadow:none;background:transparent;color:var(--secondary);border:0;border-radius:0;height:33px;padding:0 2px;font-size:13px}
 .tabs button[aria-pressed=true]{color:var(--green);font-weight:600;box-shadow:inset 0 -2px var(--green)}
-.tabs button span{margin-left:4px;font-size:11px;font-variant-numeric:tabular-nums}
 .tabs i{display:inline-block;margin:0 0 6px 4px;width:6px;height:6px;border-radius:50%;background:#bc710b}
-.audit-scroll{overflow:auto;min-height:0;padding:0 3px 10px}
-.audit-scroll>small{display:block;margin:0 4px 10px}
+.audit-scroll{overflow:auto;overscroll-behavior:contain;min-height:0;padding:0 3px 10px}
+.trial-source{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;margin:4px 4px 10px;font-size:12px;color:var(--secondary)}
+.trial-alert{font-size:13px;color:#915300;margin:0 4px 10px}
+.trial-actions{display:flex;gap:5px 12px;flex-wrap:wrap;margin:0 4px}
+.trial-actions button,.trial-alert button{height:28px;font-size:12px}
+.trial-actions button.link,.trial-alert button.link{padding:0}
+.audit-scroll .impact-details{margin:14px 4px 0}
+.impact-details summary{cursor:pointer;color:var(--green)}
 .phase-history{line-height:1.8}
 .phase-history time{display:inline-block;font-variant-numeric:tabular-nums;min-width:34px}
 .route{font-size:12px;color:var(--secondary);margin:8px 0}
@@ -1025,38 +1120,46 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .reply-failed{margin:10px 0 0;padding:12px;background:#f2f5f4;border-radius:12px 12px 12px 3px;line-height:1.6}
 .reply-failed p{margin:3px 0 0;color:var(--secondary)}
 .reply-failed button{margin-top:10px;min-height:34px;padding:0 14px}
-.thread .confirmed{background:#f2faf5;border:1px solid #cde4d7;border-radius:9px;margin:0 0 10px;padding:9px 11px}
-.confirmed summary{color:var(--green)}
-.confirmed ul{margin:6px 0 0;padding:0}
-.confirmed li{display:flex;gap:6px;align-items:baseline;line-height:1.6}
-.confirmed li+li{margin-top:4px}
-.confirmed li button.link{margin-left:auto;padding:0;width:24px;height:24px;flex:none;font-size:16px}
-.clarify-card{background:white;border:1px solid #d5e5dc;border-radius:10px;padding:13px;box-shadow:0 4px 12px rgba(15,107,72,.06)}
+.thread .confirmed{display:block;font-size:12px;color:var(--green);margin:0 0 8px;padding:0 1px;height:28px}
+.clarify-card{min-width:0;margin:8px 0 12px}
 .clarify-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.clarify-intro{font-size:12px;color:var(--secondary);margin:4px 0 0}
 .clarify-status{margin:6px 0 0;color:var(--secondary);font-size:12px}
-.clarify-title{display:inline-block;padding:3px 8px;background:var(--soft);color:var(--green);font-size:12px;border-radius:99px}
+.clarify-title{font-size:13px;color:var(--ink)}
 .clarify-head .rec-all{min-height:30px;padding:4px 10px;font-size:12px;font-weight:600;color:white;background:var(--green);border-color:var(--green)}
 .clarify-head .rec-all:disabled{color:var(--secondary);background:var(--soft);border-color:transparent;opacity:1}
+.clarify-card button.supplement-recs{height:auto;font-size:12px;text-decoration:underline;padding:0 4px}
 .clarify-card .rec-hint{margin:5px 0;color:var(--green);font-size:12px}
 .model-origin,.reason{display:block;font-size:12px;overflow-wrap:anywhere;line-height:1.55;color:var(--secondary)}
 .model-origin{margin-bottom:6px}
 .reason{margin-top:5px}
 .interpretation{margin:8px 0;overflow-wrap:anywhere}
 .interpretation ul{padding-left:18px;margin:6px 0;font-size:13px;line-height:1.6}
-.clarify-question{margin:12px 0;font-size:13px;line-height:1.6}
+.clarify-question{margin:10px 0;min-width:0;border:1px solid #d8e4dd;border-radius:11px;background:white;padding:12px;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.question-heading{display:flex;align-items:flex-start;gap:8px}
+.question-heading b{flex:1;min-width:0;font-weight:600;white-space:pre-wrap}
+.question-heading small{flex:none;line-height:21px;font-size:11px}
+.question-index{flex:none;display:grid;place-items:center;border-radius:6px;background:var(--soft);color:var(--green);width:21px;height:21px;font-size:12px;font-weight:600}
 .clarify-question small{color:var(--secondary)}
 .clarify-question small.manual-choice{display:block;font-size:12px;margin-top:3px}
-.options{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
-.options button.opt-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;height:auto;min-height:32px;padding:5px 9px;font-size:12px;text-align:left;white-space:normal;overflow-wrap:anywhere}
-.options .opt-chip .opt-check{font-weight:700;color:var(--green)}
+.options{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;list-style:none;margin:10px 0 0;padding:0}
+.options li{min-width:0}
+.options button.opt-chip{display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;height:auto;min-height:38px;padding:8px 9px;border-radius:7px;font-size:13px;line-height:1.55;text-align:left;white-space:normal;overflow-wrap:anywhere;box-shadow:none}
+.options .opt-chip span:nth-child(2){flex:1;min-width:0;white-space:pre-wrap}
+.options .opt-chip .opt-check{width:15px;height:15px;flex:none;display:grid;place-items:center;border:1.25px solid #99ada3;background:white;border-radius:50%;margin:2px 0 0}
+.options .opt-chip.multi .opt-check{border-radius:4px}
+.options .opt-chip[aria-pressed=true] .opt-check{border-color:var(--green);background:var(--green)}
+.options .opt-chip[aria-pressed=true] .opt-check:after{content:'';width:5px;height:5px;background:white;border-radius:50%}
+.options .opt-chip.multi[aria-pressed=true] .opt-check:after{width:4px;height:8px;border:solid white;border-width:0 2px 2px 0;border-radius:0;transform:rotate(45deg);margin-top:-2px;background:none}
+.options .opt-chip:focus-visible{outline:2px solid var(--green);outline-offset:1px}
 @media(prefers-reduced-motion:no-preference){.options button.opt-chip{transition:background-color .14s,border-color .14s}}
-.options .opt-chip .rec-tag{display:inline-block;padding:1px 6px;border-radius:99px;background:var(--green);color:white;font-style:normal;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}
-.options button.opt-chip.recommended[aria-pressed=false],.thread .group-recovery button.recommended{background:#e9f8ef;border-color:#75b698;color:#105b3b}
+.options .opt-chip .rec-tag{flex:none;padding:1px 5px;border-radius:5px;background:var(--green);color:white;font-style:normal;font-size:11px;font-weight:600;line-height:1.5;white-space:nowrap}
+.options button.opt-chip.recommended[aria-pressed=false],.thread .group-recovery button.recommended{background:#f4fcf7;border-color:#90cbaa;color:#105b3b}
 .clarify-question small.evidence,.group-recovery small.evidence{color:#176343}
-.options .opt-chip[aria-pressed=true]{background:var(--soft);border-color:var(--green);color:var(--green);font-weight:600}
+.options .opt-chip[aria-pressed=true]{background:var(--soft);border-color:var(--green);color:var(--green);font-weight:550}
 .options .opt-chip[aria-pressed=true] .rec-tag{background:var(--green);color:white}
 .clarify-question input{display:block;margin-top:7px;width:100%;min-width:0;height:32px;border:1px solid var(--border-input);padding:0 9px;border-radius:6px;font-size:12px}
-.clarify-card .review-actions{border-top:var(--edge);padding-top:12px}
+.clarify-card .review-actions{padding:2px 0 0}
 .clarify-card .review-actions button{height:34px;flex:auto}
 .proposal{background:white;border:1px solid var(--accent-border);border-radius:10px;padding:13px;box-shadow:0 4px 12px rgba(15,107,72,.06);font-size:12px}
 .proposal h3{margin:0 0 10px;color:var(--green)}
@@ -1094,5 +1197,8 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .candidate::backdrop{background:#10271c66;backdrop-filter:blur(3px)}
 @media(min-width:1051px){
   .assistant{position:sticky;top:46px;max-height:calc(100vh - 60px);overflow-y:auto}
+}
+@media(max-width:1050px){
+  .assistant.show-panel{max-height:min(78dvh,860px);scroll-margin-top:90px}
 }
 </style>

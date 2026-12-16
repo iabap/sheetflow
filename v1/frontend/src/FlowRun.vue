@@ -1,4 +1,5 @@
 <script setup>
+import MaskingRules from './MaskingRules.vue'
 import {emptyOverrides,excludeGroups,mergeFixes,runtimeRules,evidenceSummary} from './flow.js'
 import TemplateDiff from './TemplateDiff.vue'
 import FlowJob from './FlowJob.vue'
@@ -423,7 +424,7 @@ function changePreview(event){
         <button class="link" :disabled="!!busy" @click="invalidate">清除清洗规则</button>
       </div>
       <div class="line upload-footer">
-        <small>{{files.length?'已选 '+files.length+' 份文件':'同一数据源可追加多份表头相同的文件'}}</small>
+        <small>{{files.length?'已选 '+files.length+' 份文件':'同一数据源可追加多份表头相同的文件'}} · <MaskingRules :disabled="!!busy" @unauthorized="emit('unauthorized',$event)"/></small>
         <div class="cluster">
           <button v-if="files.length" class="link" :disabled="!!busy" @click="select(selected)">清空文件</button>
           <button title="AI 数据体检" class="diagnose" :disabled="!!busy||!ready" @click="diagnose()"><FlowIcon name="sparkle"/>{{busy==='diagnose'?'检查中…':'AI 检查数据'}}</button>

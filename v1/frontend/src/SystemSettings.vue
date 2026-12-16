@@ -1,4 +1,5 @@
 <script setup>
+import MaskingRules from './MaskingRules.vue'
 import {computed,inject,ref,watch,reactive} from 'vue'
 import {api} from './api.js'
 import {roles,cycles,timestamp,preview,formatBytes,auditActions,settingsTabs,pageInfo} from './platform.js'
@@ -204,6 +205,7 @@ function close(){draft.value={};error.value='';tags.value=[]}
       </section>
       <div v-if="tab==='account'">
         <article><div class="tools"><b>{{grants.user.displayName}}</b>账号 {{grants.user.username}} <span class="tag green">{{roles[grants.user.role]}}</span></div></article>
+        <article><div><h3>AI 数据保护</h3><small>查看模型可见内容，管理个人脱敏词。</small></div><MaskingRules :disabled="!!busy" @unauthorized="emit('unauthorized',$event)"/></article>
         <form v-if="grants.local" class="password" @submit.prevent="change">
           <h3>修改密码</h3>
           <label>当前密码<input type="password" v-model="password.currentPassword" autocomplete="current-password" required></label>

@@ -82,7 +82,7 @@ export function protectedConflict(before,after,locks=[],only){
     const range=destination&&(!equal(scope(before),scope(after))||affected(before.split?.input)||!serial&&affected(input))
     const upstream=lock.type==='step'&&affected(lock.name)||lock.type==='split'&&
       (affected(before.split?.input)||Object.keys(before.split?.keys||{}).some(affected))
-    if(changes.some(c=>sameTarget(c,lock))||range||upstream)return titleFor(lock)+'已锁定，本次会改变它或它的取数范围。请先在业务规则中解锁。'
+    if(changes.some(c=>sameTarget(c,lock))||range||upstream)return titleFor(lock)+'已锁定，本次会改变它或它的取数范围。请先在「处理规则」中解锁。'
   }
   const extra=only&&changes.find(c=>!sameTarget(c,only)||c.action==='调序')
   return extra?'本次只修改'+titleFor(only)+'，建议还改动了'+titleFor(extra)+'。请重新说明，或取消单项限制。':''

@@ -890,6 +890,60 @@ class DesignProtocolTest {
         assertEquals("S2",card.at("/questions/3/recommendedOption").asText());
         assertFalse(card.at("/questions/3/localEvidence").asBoolean());
     }
+    @Test void reviewUsesParentHeadingAndUniqueFieldRatherThanTheOptionPosition()throws Exception{
+        var ws=workspace(true,"档案号,编号,物料,工时,计划工时,剩余工时,状态\nQ1,A,K1,3,10,7,一\nQ2,A,K2,4,12,8,一\nQ3,B,K3,2,10,8,二\n","代号,备注\nA,x\nB,y\n");
+        var request=request(ws);
+        request.withObject("/state").put("reviewMissing",true);
+        request.withObject("/state/layout/0/valueTargets").put("B3","阶段甲 / 工序 / 待完成工作");
+        ((ObjectNode)request.at("/messages/0")).put("content","按组生成 3 份文件");
+        for(boolean reverse:List.of(false,true)){
+            var goal=read(DIRECT).put("scope","split");
+            var q=goal.withArray("questions").addObject().put("question","阶段甲取什么列？");
+            var correct="按状态分类，汇总剩余工时";
+            var other="按状态分类，汇总计划工时";
+            q.putArray("options").add(reverse?correct:other).add(reverse?other:correct);
+            q.put("reason","").put("recommendedOption","");
+            goal.withArray("questions").addObject().put("question","单价如何计算？").put("recommended",false)
+                    .putArray("options").add("单价").add("总价");
+            var response=run(ws,request,goal.toString(),"""
+                    {"version":1,"Q2":{"reason":"待完成工作指的是剩余工时。","choice":"剩余工时"}}
+                    """);
+            assertTrue(response.at("/questions/0/localEvidence").asBoolean());
+            assertTrue(response.at("/questions/0/recommended").asBoolean());
+            assertEquals(correct,response.at("/questions/1/recommendedOption").asText(),response::toString);
+            assertEquals("comparison",response.at("/questions/1/recommendationSource").asText());
+            assertTrue(response.at("/questions/2/manualOnly").asBoolean());
+            assertEquals(1,contexts.get(1).path("questions").size());
+            assertEquals("待完成工作",contexts.get(1).at("/questions/Q2/相关标题/0/上级指标").asText());
+            assertFalse(contexts.get(1).toString().contains("K1"));
+            assertEquals(3,formats.get(1).at("/properties/Q2/properties/choice/enum").size());
+        }
+    }
+    @Test void optionalReviewDoesNotEraseValidAnswersOrAcceptInvalidReviewItems()throws Exception{
+        var ws=workspace(true,FIRST);
+        var req=request(ws);
+        req.withObject("/state").put("reviewMissing",true);
+        var goal=read(DIRECT);
+        goal.set("questions",json.readTree("""
+            [{"question":"如何区分？","options":["按组","按目标"],"recommendedOption":"按组","reason":"组有两个不同值"},
+             {"question":"工时怎么展示？","options":["逐行","合计"]},
+             {"question":"备注如何取？","options":["取第一行","留空"]}]
+            """));
+        var card=run(ws,req,goal.toString(),"""
+            {"version":1,"Q2":{"choice":"A","reason":"模板每一行都有物料和工时"},"Q3":{"choice":"C","reason":"不在备选之中"}}
+            """);
+        assertEquals("按组",card.at("/questions/0/recommendedOption").asText());
+        assertEquals("逐行",card.at("/questions/1/recommendedOption").asText());
+        assertFalse(card.at("/questions/2/recommended").asBoolean());
+        assertFalse(contexts.get(1).path("questions").has("Q1"));
+        assertEquals(2,contexts.get(1).path("questions").size());
+        var bad=run(ws,req,goal.toString(),"provider unavailable");
+        assertEquals("clarify",bad.path("mode").asText());
+        assertEquals("按组",bad.at("/questions/0/recommendedOption").asText());
+        assertFalse(bad.at("/questions/1/recommended").asBoolean());
+        assertFalse(bad.has("trialError"));
+        assertFalse(bad.toString().contains("provider unavailable"));
+    }
     @Test void incompatibleRepliesAreBoundedAndDoNotMasqueradeAsSpreadsheetErrors()throws Exception{
         var ws=workspace(true,FIRST);
         var invalid=read(DIRECT).put("unknownMapping","不能传回的内容").toString();

@@ -232,7 +232,7 @@ export async function verifyFlow(page,evidence){
     const empty={mode:'clarify',sources:[],steps:[],outputs:[],bindings:[]}
     const replies=[
       {...empty,message:'请先确认客户对应关系和明细范围。',understood:initial,questions:[
-        {id:'key',question:'两张表如何匹配客户？',options:['SAP代码 对应 客户','客户名称匹配'],multi:false},
+        {id:'key',question:'两张表如何匹配客户？',options:['SAP代码 对应 客户','客户名称匹配','按合同号匹配'],multi:false},
         {id:'scope',question:'往来明细保留哪些科目？',options:['应收','预收','票据'],multi:true}
       ]},
       {mode:'propose',message:'建议按客户拆分，保留模板公式。',understood:rules,questions:[],sources:[],steps,outputs,bindings,split}
@@ -245,6 +245,56 @@ export async function verifyFlow(page,evidence){
     await requirement.fill(vague)
     await btn('让助手生成方案').click()
     const card=page.locator('.clarify-card'),confirmed=page.locator('.confirmed')
+    const history=page.locator('.thread .decision-history')
+    const decisions=history.locator('.decision-card')
+    // Width and stacking are checked in the unmodified viewport. For the
+    // component shots only, let a tall question list extend past the scroller.
+    const cardShot=(target,name)=>target.screenshot({path:path.join(evidence,name+'.png'),animations:'disabled',
+      style:'.assistant,.assistant .thread{max-height:none!important;overflow:visible!important}.assistant .thread{flex:none!important}.topbar,.assistant{position:static!important}'})
+    async function checkList(items,expected){
+      const boxes=await items.evaluateAll(nodes=>nodes.map(node=>{
+        const {left,top,bottom,width,height}=node.getBoundingClientRect()
+        return {left,top,bottom,width,height}
+      }))
+      assert.equal(boxes.length,expected)
+      for(const [i,box] of boxes.entries()){
+        assert.ok(box.width>0&&box.height>0)
+        assert.ok(Math.abs(box.left-boxes[0].left)<1)
+        if(i)assert.ok(box.top>=boxes[i-1].bottom)
+      }
+    }
+    async function checkQuestionCards(size){
+      assert.equal(await history.count(),0)
+      const items=card.locator('.clarify-question')
+      assert.equal(await items.count(),2)
+      for(const [i,q] of replies[0].questions.entries())
+        await checkList(items.nth(i).locator('.options .opt-chip'),q.options.length)
+      assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth))
+      await cardShot(card,'clarify-questions'+size)
+    }
+    async function checkDecisionCards(){
+      await history.waitFor()
+      assert.equal(await decisions.count(),2)
+      assert.equal(await card.count(),0)
+      for(const [i,q] of replies[0].questions.entries())
+        assert.ok((await decisions.nth(i).locator('.decision-question').innerText()).includes(q.question))
+      assert.match(await decisions.first().locator('.decision-answer').innerText(),/SAP代码 对应 客户/)
+      assert.match(await decisions.last().locator('.decision-answer').innerText(),/应收[\s\S]*预收[\s\S]*排除 SA 凭证/)
+      const bubbles=await page.locator('.thread>p').allTextContents()
+      assert.doesNotMatch(bubbles.join('\n'),/两张表如何匹配客户|往来明细保留哪些科目|SAP代码 对应 客户|排除 SA 凭证/)
+    }
+    async function checkDecisionList(size){
+      const other=decisions.first().locator('.other-options')
+      const rows=other.locator('li')
+      assert.ok(await rows.first().isHidden())
+      await other.locator('summary').click()
+      await checkList(rows,2)
+      assert.deepEqual(await rows.allInnerTexts(),['客户名称匹配','按合同号匹配'])
+      assert.ok(await history.evaluate(el=>el.scrollWidth<=el.clientWidth))
+      await cardShot(history,'decision-history'+size)
+      await other.locator('summary').click()
+      assert.ok(await rows.first().isHidden())
+    }
     await card.getByText('请确认关键口径 · 2 项').waitFor()
     const automaticPrompt=requests[0].messages.at(-1).content
     assert.equal(automaticPrompt,'请结合当前数据源与 Excel 模板，自动建议单元格标注与加工配置。')
@@ -306,6 +356,7 @@ export async function verifyFlow(page,evidence){
     console.log('PASS assistant drag / double-click split / keyboard / mobile stacking / draft preserved')
     await page.evaluate(()=>window.scrollTo(0,0))
     await screenshot('clarify-card')
+    await checkQuestionCards('')
     await page.setViewportSize({width:390,height:844})
     await card.evaluate(async el=>{
       el.scrollIntoView({block:'center'})
@@ -314,6 +365,7 @@ export async function verifyFlow(page,evidence){
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
     assert.ok(await card.evaluate(el=>el.scrollWidth===el.clientWidth))
     await screenshot('clarify-mobile')
+    await checkQuestionCards('-mobile')
     await page.setViewportSize({width:1440,height:1080})
     await btn('提交回答').click()
     await page.locator('.check b, .check .bad').first().waitFor()
@@ -326,7 +378,53 @@ export async function verifyFlow(page,evidence){
     assert.equal(requests[1].state.designExample,undefined)
     assert.equal(requests[1].state.confirmedPatch,undefined)
     assert.deepEqual(requests[1].state.confirmed,submitted)
-    assert.deepEqual(await confirmed.locator('li span').allTextContents(),submitted)
+    await checkDecisionCards()
+    await checkDecisionList('')
+    await page.setViewportSize({width:390,height:844})
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390)
+    await checkDecisionList('-mobile')
+    await page.setViewportSize({width:1440,height:1080})
+    await btn('收起').click()
+    await btn('模板助手').click()
+    await checkDecisionCards()
+    assert.equal(requests.length,2)
+    console.log('PASS vertical question choices / submitted decision cards and optional alternatives / desktop and mobile / reopen')
+    assert.match(await confirmed.innerText(),/已确认 2 条要求/)
+    await confirmed.click()
+    const rulesPane=page.locator('.rules-pane')
+    assert.deepEqual(await rulesPane.locator('.note .answer').allTextContents(),['SAP代码 对应 客户','应收、预收、排除 SA 凭证'])
+    assert.equal(await rulesPane.locator('[data-group^="bind:"]').count(),3)
+    const panelShot=name=>page.locator('.assistant').screenshot({path:path.join(evidence,name+'.png')})
+    const examplesOfAnswers=[
+      '询证函页「已发货」「未发货」两行，用什么列、按什么条件区分并取值？ 按 S1「车间发货日期」区分，有日期为已发货，无日期为未发货。',
+      '往来明细页「合计」行的「备注」填什么？ 留空'
+    ]
+    for(const item of examplesOfAnswers){
+      await btn('＋ 添加要求').click()
+      await page.getByLabel('要求内容',{exact:true}).fill(item)
+      await btn('保存要求').click()
+    }
+    assert.match(await rulesPane.locator('.note .answer').nth(2).innerText(),/导入底稿.*车间发货日期/)
+    assert.equal(await rulesPane.locator('.note .topic').last().innerText(),'往来明细 · 合计 · 备注')
+    assert.equal(await rulesPane.locator('.note .answer').last().innerText(),'留空')
+    await panelShot('rules-overview')
+    for(const item of examplesOfAnswers){
+      const row=rulesPane.locator('.note').filter({hasText:item.split('？')[0]})
+      await row.locator('summary').click()
+      await row.getByRole('button',{name:'移除',exact:true}).click()
+    }
+    assert.equal(await rulesPane.locator('.note').count(),2)
+    await page.getByLabel('查找规则').fill('合同号')
+    assert.ok(await rulesPane.locator('.rule-group[open]').count()>0)
+    await page.getByLabel('查找规则').fill('')
+    await rulesPane.locator('[data-group="steps"]>summary').click()
+    await rulesPane.locator('[data-group="steps"] .setting>summary').first().click()
+    await panelShot('rules-expanded')
+    await page.setViewportSize({width:390,height:820})
+    assert.ok(await rulesPane.evaluate(el=>el.scrollWidth<=el.clientWidth))
+    await panelShot('rules-narrow')
+    await page.setViewportSize({width:1440,height:1080})
+    await btn('对话').click()
     assert.equal(await card.count(),0)
     assert.match(await page.locator('.check').innerText(),/试跑通过.*已验证版式填充/)
     const pendingSteps=page.locator('.outline .proposal-steps')
@@ -464,13 +562,15 @@ export async function verifyFlow(page,evidence){
     await packed.saveAs(path.join(evidence,'split-sample.zip'))
     async function rulePanel(){
       if(!await page.locator('.assistant').isVisible())await btn('模板助手').click()
-      await page.locator('.assistant .tabs').getByRole('button',{name:/业务规则/}).click()
+      await page.locator('.assistant .tabs').getByRole('button',{name:/处理规则/}).click()
+      await page.locator('.rules-pane [data-group="files"]>summary').click()
+      await page.locator('.rules-pane [data-group="files"] .setting>summary').filter({hasText:'文件名'}).click()
     }
     await rulePanel()
     await btn('锁定文件名').click()
-    await btn('＋ 补充口径').click()
-    await page.getByLabel('业务口径',{exact:true}).fill('保留客户名称')
-    await btn('保存口径').click()
+    await btn('＋ 添加要求').click()
+    await page.getByLabel('要求内容',{exact:true}).fill('保留客户名称')
+    await btn('保存要求').click()
     await btn('收起').click()
     await publish('汇总订单与收款，按客户批量生成对账单')
     await page.getByText(/已保存 v1/).waitFor()

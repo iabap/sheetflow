@@ -150,7 +150,7 @@ class FlowController {
                     @RequestParam(required=false) Long modelId,
                     @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
         var flow=saved(actor,code,id,files);
-        return assistant.diagnose(inspectRun(flow,files,overrides,false),modelId);
+        return assistant.diagnose(inspectRun(flow,files,overrides,false),modelId,access.actorId(actor));
     }
     private FlowDataInspector.Inspection inspectRun(SavedFlow flow,MultiValueMap<String,MultipartFile> files,
                                                     String overrides,boolean full)throws IOException{
@@ -666,7 +666,7 @@ class FlowController {
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
         response.setHeader("X-Accel-Buffering","no");
         var output=response.getOutputStream();
-        assistant.stream(request,workspace,chunk->{
+        assistant.stream(request,workspace,access.actorId(actor),chunk->{
             output.write(chunk.getBytes(StandardCharsets.UTF_8));
             output.flush();
         });

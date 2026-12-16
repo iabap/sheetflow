@@ -110,6 +110,14 @@ final class DesignProtocol {
                 choice("direct","subset","rows","reshape"));
         return schema;
     }
+    static ObjectNode recommendations(Map<String,List<String>> choices){
+        var schema=object("version",version());
+        choices.forEach((id,options)->{
+            ((ObjectNode)schema.get("properties")).set(id,object("reason",text(180),"choice",choice(options)));
+            schema.withArray("required").add(id);
+        });
+        return schema;
+    }
     static ObjectNode headerIntent(){
         var schema=intent(true);
         var fields=(ObjectNode)schema.get("properties");

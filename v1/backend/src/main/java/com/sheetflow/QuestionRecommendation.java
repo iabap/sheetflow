@@ -73,7 +73,19 @@ record QuestionRecommendation(String option,String reason) {
         return new QuestionRecommendation(selected,why.substring(0,Math.min(180,why.length())));
     }
 
-    private static String key(String text){
+    // An empty field can be reconsidered. An explicit opt-out or a conflicting
+    // selection must not turn into a recommendation in the independent review.
+    static boolean manualOnly(JsonNode question){
+        var flag=question.path("recommended");
+        if(flag.isBoolean()&&!flag.asBoolean()||flag.isTextual()&&flag.asText().matches("(?i)false|0"))return true;
+        for(String name:CHOICES){
+            var value=question.path(name);
+            if(value.isObject()&&value.has("recommended")&&!value.path("recommended").asBoolean())return true;
+            if(value.isArray()&&value.size()>1)return true;
+        }
+        return false;
+    }
+    static String key(String text){
         var folded=new StringBuilder();
         text.codePoints().forEach(c->folded.appendCodePoint(c>=0xff01&&c<=0xff5e?c-0xfee0:c));
         return folded.toString().replaceAll("(?U)\\s+"," ").strip()

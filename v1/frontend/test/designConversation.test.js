@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {reactive} from 'vue'
-import {excelSkillReport,retryAction,answerSupplement,composerEnter,answered,answerRules,decisionTurn,combineRules,genericDesignGoal,canRecommend,remainingQuestions,instructionText,explicitOutputs,explicitCells,namedCells} from '../src/designConversation.js'
+import {pendingReview,applyReview,excelSkillReport,retryAction,answerSupplement,composerEnter,answered,answerRules,decisionTurn,combineRules,genericDesignGoal,canRecommend,remainingQuestions,instructionText,explicitOutputs,explicitCells,namedCells} from '../src/designConversation.js'
 import {bindingProblem} from '../src/flow.js'
 
 const questions=[
@@ -171,4 +171,26 @@ test('the Excel check also hides old diagnostic instructions',()=>{
   const report=excelSkillReport([{name:'交付校验',status:'error',summary:'分文件 · SPLIT_EMPTY: 拆分字段存在空值',details:['请核对 split.input']}])
   assert.match(report.items[0].summary,/分组列为空/)
   assert.doesNotMatch(JSON.stringify(report),/SPLIT_|split\./)
+})
+
+test('missing recommendation refresh keeps stable indexes and never replaces a user answer or a different card',()=>{
+  const questions=['甲','乙','丙','丁','戊'].map((question,i)=>({id:'q'+i,question,options:['统计','逐行'],multi:false}))
+  Object.assign(questions[0],{recommended:true,recommendedOption:'统计',reason:'目标是总数'})
+  questions[1].localEvidence=true
+  questions[2].manualOnly=true
+  const answers=Object.fromEntries(questions.map(q=>[q.id,{selected:[],custom:''}]))
+  const pending=pendingReview(questions,answers)
+  assert.deepEqual(pending.map(q=>q?.id??null),[null,null,null,'q3','q4'])
+  const response=pending.map(q=>q&&({...q,recommended:true,recommendedOption:'逐行',reason:'目标包含明细',recommendationSource:'comparison'}))
+  answers.q3.custom='我正在填写'
+  response[4].question='已换模板'
+  assert.equal(applyReview(questions,answers,response),0)
+  response[4].question='戊'
+  response[4].options=['统计','其他','逐行']
+  assert.equal(applyReview(questions,answers,response),0)
+  response[4].options=['统计','逐行']
+  assert.equal(applyReview(questions,answers,response,'本机模型'),1)
+  assert.equal(questions[4].reviewedBy,'本机模型')
+  assert.equal(questions[3].recommended,undefined)
+  assert.equal(questions[0].recommendedOption,'统计')
 })

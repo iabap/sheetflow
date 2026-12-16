@@ -80,9 +80,12 @@ class FlowAssistant {
     private final Semaphore slot=new Semaphore(1);
     FlowAssistant(ObjectMapper mapper,String model){this(mapper,new ModelClient(mapper),model);}
     private final AgentTools tools;
+    private final MaskingSettings masking;
     FlowAssistant(ObjectMapper mapper,ModelClient client,String model){this(mapper,client,model,null);}
+    FlowAssistant(ObjectMapper mapper,ModelClient client,String model,AgentTools tools){this(mapper,client,model,tools,null);}
     @org.springframework.beans.factory.annotation.Autowired
-    FlowAssistant(ObjectMapper mapper,ModelClient client,@Value("${flow.model:qwen3.6:35b-mlx}") String model,AgentTools tools){
+    FlowAssistant(ObjectMapper mapper,ModelClient client,@Value("${flow.model:qwen3.6:35b-mlx}") String model,AgentTools tools,MaskingSettings masking){
+        this.masking=masking;
         this.tools=tools;
         this.json=mapper.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.model=model;this.client=client;
@@ -112,7 +115,13 @@ class FlowAssistant {
         if(insight.contains("删除空分组")||insight.contains("份文件")||insight.contains("勾稽一致"))return headline;
         return headline+insight+"。";
     }
-    Report diagnose(Inspection inspection,Long modelId){
+    private ModelClient.Model masked(ModelClient.Model active,String actorId)throws IOException{
+        // Resolve on the authenticated request before any work moves off-thread.
+        try{return masking==null?active:active.masked(masking.terms(actorId));}
+        catch(RuntimeException unavailable){throw new IOException("masking_unavailable");}
+    }
+    Report diagnose(Inspection inspection,Long modelId){return diagnose(inspection,modelId,null);}
+    Report diagnose(Inspection inspection,Long modelId,String actorId){
         var local=inspection.local();
         if(!slot.tryAcquire())return local;
         try{
@@ -121,7 +130,7 @@ class FlowAssistant {
             String payload=json.writeValueAsString(inspection.summary());
             if(payload.length()>19000)return local;
             var messages=List.of(Map.of("role","system","content",DIAGNOSTIC_GUIDE),Map.of("role","user","content",payload));
-            String content=client.chat(active.get(),messages,false);
+            String content=client.chat(masked(active.get(),actorId),messages,false);
             if(content.length()>24000)return local;
             var raw=json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(content);
@@ -616,6 +625,22 @@ class FlowAssistant {
             if(!"user".equals(m.path("role").asText()))continue;
             if(!submitted||j!=history.size()-1)turns.add(clipped(m.path("content"),2500));
         }
+        // A restored card can request just its missing recommendations. Keep
+        // question positions stable, without importing any proposed edits.
+        if(state.hasNonNull("reviewQuestions")){
+            var raw=state.get("reviewQuestions");
+            if(!raw.isArray()||raw.size()>4||submitted)throw new IOException("invalid_arguments");
+            var card=json.createObjectNode().put("mode","clarify").put("message","已核对待选项，原有回答不变。");
+            var pending=card.putArray("questions");
+            for(var item:raw){
+                if(item.isNull()){pending.addNull();continue;}
+                if(!(item instanceof ObjectNode q))throw new IOException("invalid_arguments");
+                var clean=q.deepCopy().retain("id","question","options","multi");
+                pending.add(questions(json,json.createArrayNode().add(clean)).get(0));
+            }
+            reviewQuestions(card,context,active,sink,trace,deadline);
+            return card;
+        }
         // Match the original question against the source evidence before adding
         // a correction that can quite legitimately mention a different count.
         var conflict=ExcelSkills.groupConflict(context);
@@ -663,7 +688,27 @@ class FlowAssistant {
             }
         };
         boolean singleHeader=state.path("fullLayout").asBoolean()&&ExcelSkills.singleHeader(context);
-        return new DesignPlanner(json,compiler,host,context,state.path("forcePropose").asBoolean(),singleHeader,grouping).run();
+        var result=new DesignPlanner(json,compiler,host,context,state.path("forcePropose").asBoolean(),singleHeader,grouping).run();
+        if(state.path("reviewMissing").asBoolean()&&"clarify".equals(result.path("mode").asText()))
+            reviewQuestions(result,context,active,sink,trace,deadline);
+        return result;
+    }
+    private void reviewQuestions(ObjectNode card,ObjectNode context,ModelClient.Model active,Sink sink,List<Trace> trace,long deadline)
+            throws IOException,InterruptedException{
+        var review=new QuestionReview(context,card.path("questions"));
+        if(!review.needed())return;
+        var messages=review.messages();
+        if(messages.isEmpty()||deadline-System.nanoTime()<TimeUnit.SECONDS.toNanos(2)){review.unavailable();return;}
+        snapshot(sink,"对照模板标题和来源列，核对其余选项",1,trace);
+        // Suggestions are optional. A bad or slow answer must never lose the
+        // original clarification, or trigger another intent generation.
+        try{
+            String text=await(()->client.structured(active,messages,review.schema()),sink,
+                    Math.min(deadline,System.nanoTime()+TimeUnit.SECONDS.toNanos(15)));
+            review.accept(DesignProtocol.parse(json,text));
+        }catch(DesignProtocol.Invalid|ExecutionException|java.net.http.HttpTimeoutException unavailable){
+            review.unavailable();
+        }
     }
     private JsonNode loop(JsonNode request,AgentWorkspaceService.Workspace ws,ModelClient.Model active,Sink sink,List<Trace> trace)
             throws IOException,InterruptedException,ExecutionException{
@@ -1017,7 +1062,8 @@ class FlowAssistant {
         return result;
     }
     void stream(JsonNode request,Sink sink)throws IOException {stream(request,null,sink);}
-    void stream(JsonNode request,AgentWorkspaceService.Workspace ws,Sink sink)throws IOException {
+    void stream(JsonNode request,AgentWorkspaceService.Workspace ws,Sink sink)throws IOException {stream(request,ws,null,sink);}
+    void stream(JsonNode request,AgentWorkspaceService.Workspace ws,String actorId,Sink sink)throws IOException {
         var trace=new ArrayList<Trace>();
         String run=request.path("runId").asText(),thread=request.path("threadId").asText(),id=UUID.randomUUID().toString();
         Map<String,String> ids=Map.of("runId",run,"threadId",thread);
@@ -1031,7 +1077,7 @@ class FlowAssistant {
                 try{sink.write(chunk);}
                 catch(IOException disconnected){throw new java.io.UncheckedIOException(disconnected);}
             };
-            var active=client.active(request.at("/state/modelId").asLong(-1),model);
+            var active=masked(client.active(request.at("/state/modelId").asLong(-1),model),actorId);
             result=ws!=null&&tools!=null&&!request.path("state").hasNonNull("repair")?
                     loop(request,ws,active,guarded,trace):propose(request,active,guarded,attempt);
             // Only the server can identify the model that generated this reply.
@@ -1067,6 +1113,7 @@ class FlowAssistant {
         return root.getClass().getSimpleName();
     }
     private static String failureMessage(String code){
+        if(code.startsWith("masking_"))return "无法完成脱敏，已停止向模型发送本次内容。请检查脱敏规则后重试。";
         if("model_unavailable".equals(code))return "所选模型已停用或不存在，请刷新后重新选择。草稿未修改。";
         if("timeout".equals(code))return "模型响应超时，请稍后重试或简化要求。草稿未修改。";
         if("connect".equals(code))return "无法连接到所选模型服务，请检查网络或模型设置。草稿未修改。";

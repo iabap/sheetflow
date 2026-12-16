@@ -8,7 +8,8 @@ import {once} from 'node:events'
 export async function verifyGenericDesign(page,evidence){
   const btn=name=>page.getByRole('button',{name,exact:true})
   const card=page.locator('.thread .clarify-card'),paper=page.locator('.final-view .paper')
-  const requests=[],dialogs=[],inference=[]
+  const historyCards=page.locator('.thread .decision-history .decision-card')
+  const requests=[],dialogs=[],inference=[],questionReviews=[]
   const url=new URL(page.url()).origin
   assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/)
   assert.notEqual(new URL(url).port,'18766')
@@ -64,9 +65,9 @@ export async function verifyGenericDesign(page,evidence){
     splitRecovery:[
       {version:1,goal:'按部门填写费用明细',scope:'unknown',rules:[],process:'direct',questions:[
         {question:'文件按什么范围生成？',options:['合成一份','按部门分别生成'],recommendedOption:'按部门分别生成',reason:'有两个非空部门，模板抬头只能填写一个部门。'},
-        {question:'文件名怎样区分部门？',options:['只用部门','序号后加部门'],recommended_option:'只用部门',recommended_reason:'两个部门名称不同，按部门即可区分文件。'},
+        {question:'文件名怎样区分部门？',options:['只用部门','序号后加部门'],recommendedOption:'',reason:''},
         {question:'同一部门的多条事项如何列出？',options:['只列合计','逐行列出'],recommendedOption:'',reason:''},
-        {question:'费用列填什么？',options:['逐行填费用','重复填部门合计'],recommendation:{option:'逐行填费用',reason:'源表每条事项都有费用，模板的事项和费用在同一明细行。'}}
+        {question:'费用列填什么？',options:['逐行填费用','重复填部门合计'],recommendedOption:'',reason:''}
       ]},
       ...plan('S1',[['B1','部门','first'],['A4','事项'],['B4','费用']],'部门')
     ],
@@ -96,13 +97,41 @@ export async function verifyGenericDesign(page,evidence){
       ...lookup
     ]
   }
+  replies.manualRecommendations=[replies.splitRecovery[0]]
+  // Additional recommendation checks do not consume the intent, calculation
+  // or delivery replies, including when every answer remains undecided.
+  function reviewQuestions(keys,properties){
+    const reply=properties.version?{version:1}:{}
+    const recommendations={}
+    if(current==='splitRecovery'||current==='manualRecommendations'){
+      recommendations.Q2={choice:'A',reason:'部门列有两个不同的非空值，按部门即可区分文件。'}
+      recommendations.Q4={choice:'费用',reason:'模板的事项和费用在同一明细行，源表每条事项都有费用。'}
+      if(current==='manualRecommendations'&&questionReviews.length===2)
+        recommendations.Q3={choice:'B',reason:'模板预留了事项和费用两列明细，逐行列出可以保留各项费用。'}
+    }
+    for(const key of keys)reply[key]=recommendations[key]||{choice:'?',reason:'依据不足，请确认是只需合计还是逐行展示。'}
+    return reply
+  }
   let current,modelId
+  let maskedForm=false
   const model=createServer(async(req,res)=>{
     let bytes=''
     for await(const chunk of req)bytes+=chunk
     const {messages,model,format}=JSON.parse(bytes)
-    inference.push({messages,model,format})
-    const reply=replies[current]?.[inference.length-1]
+    const keys=Object.keys(format?.properties||{}).filter(k=>/^Q\d+$/.test(k)).sort()
+    let reply
+    if(keys.length){
+      questionReviews.push({messages,model,format,keys})
+      reply=reviewQuestions(keys,format.properties)
+    }else{
+      inference.push({messages,model,format})
+      reply=replies[current]?.[inference.length-1]
+      if(maskedForm&&inference.length===2){
+        // Echo only the column identifier actually offered to the model.
+        const column=format?.properties?.fills?.items?.properties?.column?.enum?.[0]
+        reply=plan('S1',[['B3',column,'first']],null,[],false)[1]
+      }
+    }
     res.setHeader('Content-Type','application/json')
     if(!reply){res.writeHead(503);res.end('{}');return}
     res.end(JSON.stringify({message:{role:'assistant',content:JSON.stringify(reply)}}))
@@ -122,7 +151,7 @@ export async function verifyGenericDesign(page,evidence){
   page.on('dialog',dialog)
   const start=async(name,files,goal='',fixture=name)=>{
     current=name
-    requests.length=inference.length=0
+    requests.length=inference.length=questionReviews.length=0
     dialogs.length=0
     await page.getByLabel('批量导入数据文件').setInputFiles(files.map(([name,rows])=>({
       name:name+'.csv',mimeType:'text/csv',buffer:Buffer.from(rows)
@@ -137,6 +166,8 @@ export async function verifyGenericDesign(page,evidence){
     if(modelId){
       assert.equal(requests[0].state.modelId,modelId)
       assert.equal(inference.length,['form','replyFormat','iteration'].includes(current)?2:1)
+      if(['scope','sources','lookup'].includes(current))assert.deepEqual(questionReviews.map(r=>r.keys),[['Q1']])
+      if(['headers','grouping'].includes(current))assert.equal(questionReviews.length,0)
       assert.equal(requests[0].state.designVersion,1)
       assert.ok(inference[0].format.properties.goal)
       assert.equal(inference[0].model,'sheetflow-test-inference')
@@ -190,7 +221,53 @@ export async function verifyGenericDesign(page,evidence){
       modelName:'sheetflow-test-inference',baseUrl:'http://127.0.0.1:'+model.address().port,isDefault:true}})
     assert.ok(response.ok(),await response.text())
     modelId=(await response.json()).id
+    const settings=page.locator('dialog[open].mask-settings')
+    const terms=settings.getByLabel('自定义脱敏词',{exact:true})
+    const saveTerms=async value=>{
+      await terms.fill(value)
+      await settings.getByRole('button',{name:'保存规则',exact:true}).click()
+      await settings.waitFor({state:'hidden'})
+    }
+    await btn('脱敏规则').first().click()
+    await terms.waitFor()
+    const previousSize=page.viewportSize()
+    await settings.screenshot({path:path.join(evidence,'personal-masking.png')})
+    await page.setViewportSize({width:390,height:760})
+    assert.ok(await settings.evaluate(d=>{
+      const bounds=d.getBoundingClientRect()
+      const body=d.querySelector('.mask-body')
+      const save=d.querySelector('footer .primary').getBoundingClientRect()
+      return bounds.left>=0&&bounds.right<=innerWidth&&body.scrollWidth<=body.clientWidth&&save.bottom<=innerHeight
+    }))
+    await settings.screenshot({path:path.join(evidence,'personal-masking-mobile.png')})
+    await page.setViewportSize(previousSize)
+    await settings.getByText('查看内置筛选规则',{exact:true}).click()
+    await settings.getByText(/每表最多 8 列/).waitFor()
+    await terms.fill('仓库')
+    await settings.getByText('预览替换效果',{exact:true}).click()
+    await settings.getByLabel('脱敏预览文本').fill('仓库、仓库编号')
+    assert.equal(await settings.locator('.mask-example p').innerText(),'〔隐藏1〕、〔隐藏1〕编号')
+    await saveTerms('仓库')
+    maskedForm=true
     await start('form',[['清点','仓库,品名\n西区库,苹果\n西区库,梨']])
+    maskedForm=false
+    for(const {messages,format} of inference)assert.doesNotMatch(JSON.stringify({messages,format}),/仓库/)
+    const alias=inference[1].format.properties.fills.items.properties.column.enum[0]
+    assert.ok(typeof alias==='string'&&alias.length>0&&alias!=='品名')
+    assert.equal(JSON.parse(inference[1].messages[1].content).tables.S1.columns[0],alias)
+    await apply(1)
+    await paper.getByText('西区库',{exact:true}).waitFor()
+    await reset()
+    await btn('脱敏规则').first().click()
+    await terms.waitFor()
+    assert.equal(await terms.inputValue(),'')
+    assert.equal(await settings.getByLabel('脱敏预览文本').inputValue(),'')
+    await settings.getByRole('button',{name:'显示原文',exact:true}).click()
+    assert.equal(await terms.inputValue(),'仓库')
+    await saveTerms('')
+    await start('form',[['清点','仓库,品名\n西区库,苹果\n西区库,梨']])
+    assert.ok(inference[1].format.properties.fills.items.properties.column.enum.includes('仓库'))
+    console.log('PASS custom masking / model messages and schema / restored preview / clear via settings')
     assert.match(await page.locator('.proposal').innerText(),/保留原样 说明/)
     await apply(1)
     await paper.getByText('西区库',{exact:true}).waitFor()
@@ -284,17 +361,34 @@ export async function verifyGenericDesign(page,evidence){
     await preview.selectOption('1')
     await paper.getByText('出差',{exact:true}).waitFor()
     assert.doesNotMatch(await paper.innerText(),/培训|调研/)
-    const rulesTab=page.locator('.assistant .tabs').getByRole('button',{name:/业务规则/})
-    const auditTab=page.locator('.assistant .tabs').getByRole('button',{name:/业务验收/})
+    const rulesTab=page.locator('.assistant .tabs').getByRole('button',{name:/处理规则/})
+    const auditTab=page.locator('.assistant .tabs').getByRole('button',{name:/试算核对/})
     await rulesTab.click()
-    await btn('＋ 补充口径').click()
-    await page.getByLabel('业务口径',{exact:true}).fill('按部门分别列示')
-    await btn('保存口径').click()
-    const note=page.locator('.rules-pane .rule').filter({hasText:'按部门分别列示'})
-    await note.getByRole('button',{name:'锁定',exact:true}).click()
+    const panel=page.locator('.rules-pane')
+    await panel.locator('.note .answer').filter({hasText:'按部门分开'}).waitFor()
+    const firstNote=panel.locator('.note').first()
+    assert.ok(!await firstNote.locator('.expanded').isVisible())
+    await firstNote.locator('summary').click()
+    assert.match(await firstNote.innerText(),/原问题.*如何填写/)
+    await firstNote.getByRole('button',{name:'编辑',exact:true}).click()
+    assert.equal(await page.getByLabel('要求内容',{exact:true}).inputValue(),'按部门分开')
+    await btn('保存要求').click()
+    await btn('＋ 添加要求').click()
+    await page.getByLabel('要求内容',{exact:true}).fill('按部门分别列示')
+    await btn('保存要求').click()
+    const note=panel.locator('.note').filter({hasText:'按部门分别列示'})
+    await note.locator('summary').click()
+    await note.getByRole('button',{name:'固定',exact:true}).click()
     assert.ok(await note.getByRole('button',{name:'移除'}).isDisabled())
+    const openNaming=async()=>{
+      await panel.locator('[data-group="files"]>summary').click()
+      await panel.locator('[data-group="files"] .setting>summary').filter({hasText:'文件名'}).click()
+    }
+    await openNaming()
     await btn('锁定文件名').click()
     assert.ok(await btn('修改文件名').isDisabled())
+    await panel.locator('[data-group^="bind:"]>summary').first().click()
+    await panel.locator('.setting>summary').filter({hasText:'A4'}).first().click()
     await page.locator('.rules-pane button[aria-label^="定位"][aria-label$="A4"]').click()
     await page.locator('.layout-editor .viewport button[aria-pressed=true]').waitFor()
     await btn('对话').click()
@@ -305,6 +399,7 @@ export async function verifyGenericDesign(page,evidence){
     assert.match(await page.locator('.check .bad').innerText(),/锁定/)
     assert.ok(await btn('应用并试算').isDisabled())
     await rulesTab.click()
+    await openNaming()
     await btn('解锁文件名').click()
     await btn('修改文件名').click()
     await page.getByLabel('核对方式',{exact:true}).selectOption('deep')
@@ -317,7 +412,12 @@ export async function verifyGenericDesign(page,evidence){
     assert.doesNotMatch(JSON.stringify(inference.at(-1).messages),/销售|研究|出差|调研|培训/)
     assert.match(await page.locator('.thread .impact').innerText(),/本轮只改文件名[\s\S]*01 研究.xlsx/)
     await auditTab.click()
-    assert.match(await page.locator('.audit').innerText(),/2 份[\s\S]*3 行[\s\S]*未发现明确的规则冲突/)
+    assert.match(await page.locator('.audit').innerText(),/2 份[\s\S]*3 行/)
+    await page.locator('.audit .review summary').click()
+    assert.match(await page.locator('.audit').innerText(),/未发现明确的规则冲突/)
+    await btn('查看建议预览').click()
+    await page.locator('dialog.candidate .paper').waitFor()
+    await btn('返回核对').click()
     await btn('对话').click()
     await btn('应用并试算').click()
     await paper.waitFor()
@@ -337,6 +437,7 @@ export async function verifyGenericDesign(page,evidence){
     assert.doesNotMatch(JSON.stringify(inference.at(-1).messages),/研究|销售|培训|调研|出差|\.zip/)
     await auditTab.click()
     const reportPane=page.locator('.audit')
+    await page.locator('.assistant').screenshot({path:path.join(evidence,'audit-comparison.png')})
     assert.match(await reportPane.innerText(),/参考成品比对[\s\S]*文件名一致 0 \/ 2 份/)
     assert.match(await reportPane.innerText(),/成品工作表 · 1 张/)
     assert.ok(!dialogs.length)
@@ -344,12 +445,18 @@ export async function verifyGenericDesign(page,evidence){
     await reset()
     await start('splitRecovery',[['部门开支','部门,事项,费用\n研究,培训,60\n销售,出差,80\n研究,调研,50\n,待归属,17']],'','scope')
     const questions=card.locator('.clarify-question')
+    assert.deepEqual(questionReviews.map(r=>r.keys),[['Q2','Q3','Q4']])
+    assert.equal(questionReviews[0].model,'sheetflow-test-inference')
+    assert.deepEqual(questionReviews[0].format.properties.Q4.properties.choice.enum,['费用','部门','?'])
+    assert.doesNotMatch(JSON.stringify(questionReviews[0].messages),/研究|销售|培训|出差|调研|待归属/)
     assert.equal(await questions.count(),4)
     for(const i of [0,1,3]){
       assert.equal(await questions.nth(i).locator('.opt-chip.recommended .rec-tag').count(),1)
       assert.ok((await questions.nth(i).locator('.reason').innerText()).trim())
     }
     assert.equal(await questions.nth(2).locator('.rec-tag').count(),0)
+    assert.deepEqual(await card.locator('.opt-chip.recommended span:not(.opt-check)').allTextContents(),
+      ['按部门分别生成','只用部门','逐行填费用'])
     assert.match(await card.locator('.rec-hint').innerText(),/可采纳 3 项.*第 3 题需你判断/)
     assert.match(await questions.nth(2).innerText(),/依据不足/)
     await questions.nth(1).locator('.opt-chip').filter({hasText:'序号后加部门'}).click()
@@ -362,6 +469,8 @@ export async function verifyGenericDesign(page,evidence){
     await btn('提交回答').click()
     const splitRecovery=page.locator('.thread .split-recovery')
     await splitRecovery.waitFor()
+    assert.equal(await historyCards.count(),0)
+    assert.doesNotMatch((await page.locator('.thread>p').allTextContents()).join('\n'),/文件按什么范围生成|按部门分别生成/)
     assert.deepEqual(await selections.allTextContents(),chosen)
     assert.equal(requests.length,2)
     assert.deepEqual(requests[1].state.decisions.items.map(item=>item.answer),chosen)
@@ -375,12 +484,16 @@ export async function verifyGenericDesign(page,evidence){
     await btn('收起').click()
     await btn('模板助手').click()
     await tryLocal.waitFor()
+    assert.equal(await historyCards.count(),0)
     assert.deepEqual(await selections.allTextContents(),chosen)
     await questions.nth(0).locator('.opt-chip').first().click()
     assert.equal(await tryLocal.count(),0)
     await questions.nth(0).locator('.opt-chip').last().click()
     await tryLocal.click()
     await page.locator('.thread .check b').waitFor()
+    assert.equal(await historyCards.count(),4)
+    for(const [i,text] of chosen.entries())
+      assert.ok((await historyCards.nth(i).locator('.decision-answer').innerText()).includes(text))
     await btn('应用并试算').click()
     await paper.getByText('调研',{exact:true}).waitFor()
     assert.equal(await preview.locator('option').count(),2)
@@ -390,8 +503,38 @@ export async function verifyGenericDesign(page,evidence){
     assert.doesNotMatch(await paper.innerText(),/培训|调研|待归属/)
     assert.equal(requests.length,2)
     assert.equal(inference.length,3)
+    assert.equal(questionReviews.length,1)
     assert.deepEqual(dialogs,[])
     console.log('PASS per-question recommendations / manual answers retained / blank split key repaired locally without another model call')
+    await reset()
+    await start('manualRecommendations',[['部门开支','部门,事项,费用\n研究,培训,60\n销售,出差,80\n研究,调研,50']],'','scope')
+    const titles=questions.locator('b')
+    const options=card.locator('.opt-chip span:not(.opt-check)')
+    const originalTitles=await titles.allTextContents(),originalOptions=await options.allTextContents()
+    assert.equal(originalTitles.length,4)
+    assert.deepEqual(questionReviews.map(r=>r.keys),[['Q2','Q3','Q4']])
+    assert.equal(await questions.nth(2).locator('.rec-tag').count(),0)
+    await questions.nth(1).locator('.opt-chip').filter({hasText:'序号后加部门'}).click()
+    await btn('补齐推荐').click()
+    await questions.nth(2).locator('.opt-chip.recommended .rec-tag').waitFor()
+    assert.equal(requests.length,2)
+    const pendingReview=requests[1].state.reviewQuestions
+    assert.ok(Array.isArray(pendingReview))
+    assert.deepEqual(pendingReview.map(q=>q?.question??null),[null,null,'同一部门的多条事项如何列出？',null])
+    assert.deepEqual(pendingReview[2].options,['只列合计','逐行列出'])
+    assert.equal(inference.length,1)
+    assert.deepEqual(questionReviews.map(r=>r.keys),[['Q2','Q3','Q4'],['Q3']])
+    assert.deepEqual(await titles.allTextContents(),originalTitles)
+    assert.deepEqual(await options.allTextContents(),originalOptions)
+    assert.deepEqual(await selections.allTextContents(),['序号后加部门'])
+    assert.equal(await card.locator('.rec-tag').count(),4)
+    await card.locator('.rec-all').click()
+    assert.deepEqual(await selections.allTextContents(),chosen)
+    assert.equal(requests.length,2)
+    assert.equal(inference.length,1)
+    assert.equal(questionReviews.length,2)
+    assert.deepEqual(dialogs,[])
+    console.log('PASS manual recommendation refresh checks only outstanding questions and preserves choices')
     await reset()
     await start('headers',[['派工','工单号,班组,工序,工时\nO1,甲,清点,1\nO1,甲,装车,2\nO2,乙,卸货,1\nO3,乙,包装,1']])
     assert.equal(await card.locator('.opt-chip').count(),2)
@@ -416,10 +559,13 @@ export async function verifyGenericDesign(page,evidence){
     await btn('提交回答').click()
     await issue.waitFor()
     assert.match(await issue.innerText(),/文件和回答都已保留/)
+    assert.equal(await historyCards.count(),0)
     assert.match(await card.locator('[aria-pressed=true]').innerText(),/库存乙/)
     assert.equal(await btn('重试本次回答').count(),0)
     await btn('重新生成').click()
     await apply(3)
+    assert.equal(await historyCards.count(),1)
+    assert.match(await historyCards.locator('.decision-answer').innerText(),/库存乙/)
     assert.deepEqual(requests[2].state.decisions,requests[1].state.decisions)
     assert.match(await paper.innerText(),/合计\s+7/)
     await reset()
@@ -441,6 +587,7 @@ export async function verifyGenericDesign(page,evidence){
     await btn('提交回答').click()
     const recovery=page.locator('.thread .group-recovery')
     await recovery.waitFor()
+    assert.equal(await historyCards.count(),0)
     assert.equal(requests.length,2)
     assert.equal(requests[1].state.decisions.supplement,'')
     assert.match(requests[1].state.decisions.items[0].answer,/档案号/)
@@ -450,6 +597,8 @@ export async function verifyGenericDesign(page,evidence){
     assert.ok(await btn('提交回答').isDisabled())
     await recovery.getByRole('button',{name:/重复列出/}).click()
     await apply(3)
+    assert.equal(await historyCards.count(),1)
+    assert.match(await historyCards.locator('.decision-answer').innerText(),/重复列出/)
     assert.equal(requests[2].state.decisions.items.length,1)
     assert.match(requests[2].state.decisions.items[0].answer,/重复列出/)
     assert.equal(requests[2].state.decisions.groupChoice,requests[2].state.decisions.items[0].answer)
@@ -490,11 +639,15 @@ export async function verifyGenericDesign(page,evidence){
     assert.equal(await selected.getAttribute('aria-pressed'),'true')
     assert.equal(await composer.inputValue(),'')
     assert.equal(await page.locator('.thread p.user').filter({hasText:supplement}).count(),1)
+    assert.equal(await historyCards.count(),0)
+    assert.doesNotMatch((await page.locator('.thread>p').allTextContents()).join('\n'),/是否补充名称|从目录匹配货号/)
     assert.ok(await btn('提交回答').isEnabled())
     assert.ok(await btn('应用并试算').isDisabled())
     assert.equal(await page.locator('.thread .confirmed').count(),0)
     await btn('重试本次回答').click()
     await btn('重试本次回答').waitFor()
+    assert.equal(await historyCards.count(),0)
+    assert.equal(await page.locator('.thread p.user').filter({hasText:supplement}).count(),1)
     assert.equal(await composer.inputValue(),'')
     assert.equal(requests[2].state.decisions.supplement,supplement)
     assert.deepEqual(requests[2].state.decisions,requests[1].state.decisions)
@@ -506,6 +659,10 @@ export async function verifyGenericDesign(page,evidence){
     await composer.fill(correction)
     await composer.press('Control+Enter')
     await apply(4)
+    assert.equal(await historyCards.count(),1)
+    assert.match(await historyCards.locator('.decision-answer').innerText(),/从目录匹配货号/)
+    assert.equal(await page.locator('.thread p.user').filter({hasText:supplement}).count(),1)
+    assert.equal(await page.locator('.thread p.user').filter({hasText:correction}).count(),1)
     assert.equal(requests[3].state.decisions.supplement,supplement+'\n'+correction)
     assert.equal(requests[3].state.decisions.latestSupplement,correction)
     assert.equal(requests[3].messages.filter(m=>m.content.includes(supplement)).length,1)
@@ -516,7 +673,7 @@ export async function verifyGenericDesign(page,evidence){
     await reset()
     console.log('PASS all designs call the selected model / single cell / pending choice restore / grouped headers / source ambiguity / lookup / retry after missing column / no modal')
     current='unavailable'
-    requests.length=inference.length=0
+    requests.length=inference.length=questionReviews.length=0
     await btn('用这组文件重新生成方案').click()
     await page.getByText('已选 2 / 2 张表').waitFor()
     assert.equal(await page.getByLabel('处理要求').inputValue(),'')

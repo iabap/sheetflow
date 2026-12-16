@@ -1,4 +1,5 @@
 <script setup>
+import MaskingRules from './MaskingRules.vue'
 import {referenceProblem} from './agentWorkspace.js'
 import {requirementHint} from './designConversation.js'
 import {author} from './platform.js'
@@ -179,7 +180,7 @@ function begin(ai){
           <div class="layout-info">
             <span class="layout-tag">历史成品参考</span>
             <strong v-if="referenceFile">{{referenceFile.name}} · {{Math.ceil(referenceFile.size/1024)}} KB</strong>
-            <small>可选，仅向模型发送结构和差异统计</small>
+            <small>可选，在工作台核对结构和取值规则</small>
           </div>
           <div class="layout-actions">
             <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx,.zip" aria-label="添加历史成品" @change="pickReference($event.target.files[0]);$event.target.value=''">
@@ -204,7 +205,7 @@ function begin(ai){
         <button :disabled="!selected.length&&(!layout||!!rows.length)" @click="begin(false)">{{layout&&!rows.length?'先查看模板':'手动配置'}}</button>
         <button class="primary" :disabled="!selected.length" @click="begin(true)">{{goal.trim()||layout?'让助手生成方案':'进入工作台'}}</button>
       </div>
-      <small>助手会用所选模型生成建议，遇到影响结果的疑问时再集中确认。模型可见要求、配置、表头、版式短标签、结构统计和部分代码值，不发送源表数据行。</small>
+      <small>模型可见要求、配置、表头、短标签、结构统计和部分代码值，不发送源表数据行。 <MaskingRules :disabled="!!busy" @unauthorized="emit('unauthorized',$event)"/></small>
     </fieldset>
   </section>
   <dialog v-if="preview" ref="previewDialog" :class="preview.book?'layout-preview':'source-preview'"

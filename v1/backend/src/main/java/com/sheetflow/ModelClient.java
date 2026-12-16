@@ -12,7 +12,13 @@ import org.springframework.stereotype.Component;
 
 @Component
 class ModelClient {
-    record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key){}
+    record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key,@JsonIgnore ModelMask mask){
+        Model(String provider,String baseUrl,String modelName,String key){this(provider,baseUrl,modelName,key,null);}
+        Model masked(List<String> terms){
+            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms));
+        }
+        String restore(String reply){return mask==null?reply:mask.restore(reply);}
+    }
     private final ObjectMapper json;
     private final JdbcTemplate db;
     private final HttpClient http=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).connectTimeout(Duration.ofSeconds(5)).build();
@@ -114,6 +120,7 @@ class ModelClient {
             payload.remove("response_format");
             payload.put("tools",tools);
         }
+        if(m.mask()!=null)m.mask().protect(json,payload);
         boolean triedThinkingToggle=false;
         long deadline=System.nanoTime()+Duration.ofSeconds(test?15:120).toNanos();
         while(true){
@@ -154,14 +161,14 @@ class ModelClient {
                 try{normalized=arguments(json,args).toString();}
                 catch(IOException malformed){normalized=args.asText(args.toString());}
                 calls.add(new ToolCall(call.path("id").asText(UUID.randomUUID().toString()),fn.path("name").asText(),
-                        normalized));
+                        m.restore(normalized)));
             }
-            if(!calls.isEmpty())return new ChatTurn(stripJson(content.asText("")),calls,false);
+            if(!calls.isEmpty())return new ChatTurn(m.restore(stripJson(content.asText(""))),calls,false);
             if(!content.isTextual())throw new IOException("empty_content");
             String cleaned=schema==null?stripJson(content.asText()):content.asText().strip();
             if(lengthLimit&&!cleaned.endsWith("}"))
                 throw new IOException("truncated");
-            return new ChatTurn(cleaned,List.of(),false);
+            return new ChatTurn(m.restore(cleaned),List.of(),false);
         }
     }
     static String unfence(String raw){

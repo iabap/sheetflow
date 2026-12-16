@@ -91,6 +91,8 @@ async function mutate(path,method,data){
   return json(await postResponse('/api/'+path,JSON.stringify(data),'application/json',method))
 }
 export const api = {
+  masking:()=>get('/api/me/masking'),
+  saveMasking:terms=>mutate('me/masking','PUT',{terms}),
   logout:()=>postResponse('/logout'),
   models:(all=false)=>get('/api/models'+(all?'?all=true':'')),
   tags:baseUrl=>get('/api/models/ollama/tags?'+new URLSearchParams({baseUrl})),

@@ -6,7 +6,7 @@ const changed=computed(()=>[...props.value.metrics,...props.value.amounts].filte
 </script>
 <template>
   <div class="impact" aria-label="修改影响">
-    <strong>{{title}}</strong>
+    <strong v-if="title">{{title}}</strong>
     <div v-if="value.naming">分组、加工步骤、输出表和单元格标注均未改变</div>
     <template v-else>
       <span v-for="t in value.totals" :key="t.title">{{t.title}} {{t.count}} 项　</span>

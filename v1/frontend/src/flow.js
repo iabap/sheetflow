@@ -1,3 +1,5 @@
+import {retainedDecisions} from './decisionHistory.js'
+
 export const operations={
   formula:'Excel 公式',subtotal:'多层分组小计',sort:'排序',dedup:'去重',ledger:'流水余额与小计',reconcile:'清理流水与合同匹配',
   group:'分组汇总',join:'关联两表',filter:'筛选行',calc:'计算列',if:'条件分类',append:'纵向追加',select:'选列与改名'
@@ -549,13 +551,15 @@ export function readChat(key){
   try{
     const raw=sessionStorage.getItem(key)
     if(!raw||raw.length>64000)return null
-    const {messages,understood,clarification,answers,answeredOnce,modelId}=JSON.parse(raw)
+    const {messages,understood,clarification,answers,answeredOnce,modelId,decisions}=JSON.parse(raw)
     if(!Array.isArray(messages)||!Array.isArray(understood)||!answers||typeof answers!=='object')return null
     // A cached question card from a legacy local shortcut cannot stand in for a model response.
     if(clarification?.standard||clarification?.localDesign)return null
     if(clarification&&(!Array.isArray(clarification.questions)||clarification.questions.some(q=>
       !Array.isArray(answers[q.id]?.selected)||typeof answers[q.id]?.custom!=='string')))return null
-    return {messages:chatMessages(messages),understood:understood.filter(v=>typeof v==='string').slice(0,20),clarification,answers,
+    const history=chatMessages(messages),turns=retainedDecisions(decisions,history)
+    return {messages:history,understood:understood.filter(v=>typeof v==='string').slice(0,20),clarification,answers,
+      ...(turns.length?{decisions:turns}:{}),
       ...(Number.isSafeInteger(modelId)&&modelId>0?{modelId}:{}),...(answeredOnce===true?{answeredOnce:true}:{})}
   }catch{return null}
 }
@@ -567,7 +571,11 @@ export function saveChat(key,session){
     if(session.answeredOnce)data.answeredOnce=true
     if(Number.isSafeInteger(session.modelId)&&session.modelId>0)data.modelId=session.modelId
     for(const answer of Object.values(answers))if(answer.custom.length>2500)return
+    const turns=retainedDecisions(session.decisions,data.messages)
+    if(turns.length)data.decisions=turns
     let text=JSON.stringify(data)
+    // Expendable display metadata must never displace the conversation.
+    while(text.length>64000&&data.decisions?.length){data.decisions.shift();text=JSON.stringify(data)}
     while(text.length>64000&&data.messages.length){data.messages.shift();text=JSON.stringify(data)}
     if(text.length<=64000)sessionStorage.setItem(key,text)
   }catch{ /* Storage can be unavailable in private windows. */ }

@@ -268,7 +268,8 @@ const changes=computed(()=>review.value?.changes||appliedReview.value?.changes||
 const previousStep=computed(()=>inspection.value?.type==='step'&&plan.value.steps.find(s=>s.name===inspection.value.name))
 const proposedSteps=computed(()=>review.value?.changes.filter(c=>c.type==='step'&&c.action!=='移除')||[])
 const context=computed(()=>({memory:editorMemory.value,locate,clearInspection,showReview,appliedReview:appliedReview.value,current:trialSummary(current.value),ensureWorkspace,forgetWorkspace,referenceFile:referenceFile.value,setReferenceFile:file=>{referenceFile.value=file},chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
-  imported:freshImport.value}))
+  imported:freshImport.value,trial,finalPreview,trialError:current.value?.error,hasPreview:!!current.value?.workbook,
+  canTrial:!awaitingProposal.value&&!!groups.value.length&&groups.value.every(group=>group.length)}))
 function exportResult(){
   run('export',()=>submit(api.flowJobCreate(form())))
 }

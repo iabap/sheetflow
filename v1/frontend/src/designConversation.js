@@ -88,6 +88,26 @@ export function decisionTurn(questions,answers,typed){
 }
 export const canRecommend=q=>q.recommended===true&&typeof q.recommendedOption==='string'&&!!q.recommendedOption.trim()&&
   typeof q.reason==='string'&&!!q.reason.trim()&&Array.isArray(q.options)&&q.options.filter(o=>o===q.recommendedOption).length===1
+// Keep original positions even when a local grouping question was inserted.
+// The comparison receives no already selected answers as competing options.
+export function pendingReview(questions,answers){
+  return questions.map(q=>!canRecommend(q)&&!q.manualOnly&&!q.localEvidence&&q.options?.length>1&&!answered(answers[q.id])
+    ?{id:q.id,question:q.question,options:q.options,multi:!!q.multi}:null)
+}
+export function applyReview(questions,answers,reviewed,model){
+  let added=0
+  for(const [i,q] of pendingReview(questions,answers).entries()){
+    const result=reviewed?.[i]
+    if(!q||!result||q.id!==result.id||q.question!==result.question||
+      JSON.stringify(q.options)!==JSON.stringify(result.options)||q.multi!==!!result.multi)continue
+    if(canRecommend(result)){
+      Object.assign(questions[i],{recommended:true,recommendedOption:result.recommendedOption,
+        reason:result.reason,recommendationSource:result.recommendationSource,reviewedBy:model,reviewNote:undefined})
+      added++
+    }else if(typeof result.reviewNote==='string')questions[i].reviewNote=result.reviewNote
+  }
+  return added
+}
 export function combineRules(previous,choices){
   return [...new Set([...previous,...choices].map(v=>v.trim()).filter(Boolean))].slice(-20)
 }
