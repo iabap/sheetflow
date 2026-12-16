@@ -56,7 +56,7 @@ sheetflow:
 spring:
   config:
     activate:
-      on-profile: '!local-trial'
+      on-profile: '!local-trial & !server-password'
   security:
     oauth2:
       client:

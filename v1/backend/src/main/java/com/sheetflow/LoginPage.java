@@ -16,14 +16,16 @@ import org.springframework.web.util.HtmlUtils;
 @RestController
 class LoginPage {
     private final boolean localTrial;
+    private final boolean passwordLogin;
 
     LoginPage(Environment env) {
         localTrial = env.acceptsProfiles(Profiles.of(SecurityConfig.TRIAL_PROFILE));
+        passwordLogin = SecurityConfig.usesPasswordLogin(env);
     }
 
     @GetMapping("/login")
     ResponseEntity<String> login(CsrfToken csrf, @RequestParam(required=false) String error) {
-        if (!localTrial) return ResponseEntity.status(HttpStatus.FOUND).cacheControl(CacheControl.noStore())
+        if (!passwordLogin) return ResponseEntity.status(HttpStatus.FOUND).cacheControl(CacheControl.noStore())
                 .location(URI.create("/oauth2/authorization/company")).build();
         return ResponseEntity.ok().contentType(MediaType.parseMediaType("text/html;charset=UTF-8"))
                 .cacheControl(CacheControl.noStore()).header("Content-Security-Policy",
@@ -49,11 +51,12 @@ class LoginPage {
                     %s
                     <form method="post" action="/login">
                     <input type="hidden" name="%s" value="%s">
-                    <label>账号<input placeholder="请输入账号" name="username" value="trial" autocomplete="username" required></label>
+                    <label>账号<input placeholder="请输入账号" name="username" value="%s" autocomplete="username" required></label>
                     <label>密码<input placeholder="请输入密码" name="password" type="password" autocomplete="current-password" required></label>
                     <button type="submit">登录工作台</button>
-                    </form><footer>本机工作区 · 请使用管理员分配的账号</footer></main></body></html>
+                    </form><footer>%s请使用管理员分配的账号</footer></main></body></html>
                     """.formatted(error == null ? "" : "<p role=\"alert\">账号或密码不正确。</p>",
-                        HtmlUtils.htmlEscape(csrf.getParameterName()), HtmlUtils.htmlEscape(csrf.getToken())));
+                        HtmlUtils.htmlEscape(csrf.getParameterName()), HtmlUtils.htmlEscape(csrf.getToken()),
+                        localTrial ? "trial" : "", localTrial ? "本机工作区 · " : ""));
     }
 }

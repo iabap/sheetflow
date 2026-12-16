@@ -6,6 +6,12 @@ AI 辅助的 Excel 数据加工与文档生成工作台。内测请只使用合�
 - [Docker 部署教程](docs/02-Docker部署教程.md)：由企业 IT 配置测试域名与统一登录后，在测试服务器部署。
 - [Compose 配置](docker-compose.yml)：固定镜像、MySQL、应用、数据和日志挂载。
 
+### 已有账号的 HTTPS 部署
+
+已有工作台账号的实例可选用 `server-password` 配置。它只读取数据库中已启用的账号，保留已有密码和角色，支持个人改密。启动时不会创建管理员，也不会读取 `APP_TRIAL_PASSWORD`。请先确认数据库中已有可用的管理员。默认的企业 OIDC 部署仍使用原 Compose 文件。
+
+此模式要求应用绑定 `127.0.0.1`，同一主机上的 HTTPS 代理负责转发。代理须替换客户端提供的转发头，固定外部主机名、HTTPS 协议和端口，限制登录频率，并屏蔽 `/actuator`。应用只允许从回环地址通过明文 GET 请求检查 `/actuator/health`。使用 Docker 时需让代理与应用共享回环网络，并保留安全会话 Cookie 和 `framework` 转发头处理。不要同时启用 `local-trial`，该模式仅供本机内测。
+
 ### 本地启动
 
 macOS 双击 [启动工作台.command](启动工作台.command)，Windows 双击 [启动新版隔离工作台.cmd](启动新版隔离工作台.cmd)。打开 [本地工作台](http://127.0.0.1:18766/login)，账号为 `trial`。需要 Java 17 或以上版本、Node.js、MySQL 8 和已包含前端的 `backend/target/sheetflow.jar`。未自动识别 MySQL 时请设置 `SHEETFLOW_ISOLATED_MYSQLD`（兼容旧环境变量 `XZF_ISOLATED_MYSQLD`）。

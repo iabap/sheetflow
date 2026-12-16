@@ -21,6 +21,7 @@ import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
+import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.web.filter.OncePerRequestFilter;
 import jakarta.servlet.*;
 import jakarta.servlet.http.*;
@@ -28,6 +29,11 @@ import jakarta.servlet.http.*;
 @Configuration
 public class SecurityConfig {
     static final String TRIAL_PROFILE = "local-trial";
+    static final String SERVER_PROFILE = "server-password";
+
+    static boolean usesPasswordLogin(Environment env) {
+        return env.acceptsProfiles(Profiles.of(TRIAL_PROFILE, SERVER_PROFILE));
+    }
 
     @Bean
     SecurityFilterChain web(HttpSecurity http, Environment env, SubjectAccess access) throws Exception {
@@ -37,7 +43,25 @@ public class SecurityConfig {
                 .exceptionHandling(e -> e.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .requestCache(c -> c.disable())
                 .logout(l -> l.logoutSuccessHandler((req,res,a)->res.setStatus(200)));
-        if (env.acceptsProfiles(Profiles.of(TRIAL_PROFILE))) {
+        if (env.acceptsProfiles(Profiles.of(SERVER_PROFILE))) {
+            http.addFilterBefore(new OncePerRequestFilter() {
+                @Override protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+                        throws java.io.IOException, ServletException {
+                    // The loopback health probe is the only plain HTTP request allowed.
+                    boolean probe = "GET".equals(req.getMethod()) && "/actuator/health".equals(req.getRequestURI());
+                    if (!req.isSecure() && !probe) {
+                        res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                        return;
+                    }
+                    if (req.isSecure() && req.getRequestURI().startsWith("/actuator")) {
+                        res.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                        return;
+                    }
+                    chain.doFilter(req,res);
+                }
+            }, CsrfFilter.class);
+        }
+        if (usesPasswordLogin(env)) {
             http.formLogin(f -> f.loginPage("/login").failureUrl("/login?error").defaultSuccessUrl("/", true));
             http.addFilterBefore(new OncePerRequestFilter() {
                 @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)
@@ -78,7 +102,7 @@ public class SecurityConfig {
     }
 
     @Bean
-    @Profile(TRIAL_PROFILE)
+    @Profile(TRIAL_PROFILE + " & !" + SERVER_PROFILE)
     @DependsOnDatabaseInitialization
     UserDetailsService trialUser(Environment env, PasswordEncoder encoder, JdbcTemplate db,
                                  @Value("${sheetflow.local-trial.password:}") String password) {
@@ -92,6 +116,25 @@ public class SecurityConfig {
         }
         if(managed.isEmpty())db.update("INSERT INTO app_user(username,display_name,password_hash,role) VALUES('trial','管理员',?,'ADMIN')",encoder.encode(password));
         else if(!managed.get(0))db.update("UPDATE app_user SET password_hash=? WHERE username='trial' AND password_managed=FALSE",encoder.encode(password));
+        return passwordUsers(db);
+    }
+
+    @Bean
+    @Profile(SERVER_PROFILE)
+    @DependsOnDatabaseInitialization
+    UserDetailsService serverUsers(Environment env, JdbcTemplate db) {
+        if (env.acceptsProfiles(Profiles.of(TRIAL_PROFILE))
+                || !"127.0.0.1".equals(env.getProperty("server.address"))
+                || !"framework".equalsIgnoreCase(env.getProperty("server.forward-headers-strategy"))
+                || !env.getProperty("server.servlet.session.cookie.secure", Boolean.class, false)
+                || !env.getProperty("server.servlet.session.cookie.http-only", Boolean.class, false)) {
+            throw new IllegalStateException("server-password requires a loopback HTTPS proxy and secure session cookies");
+        }
+        // Existing accounts only. Never provision or reset a trial administrator on a public server.
+        return passwordUsers(db);
+    }
+
+    private UserDetailsService passwordUsers(JdbcTemplate db) {
         return name -> {
             return db.query("SELECT username,password_hash,role,session_version FROM app_user WHERE username=? AND enabled=TRUE",
                     (r,i)->new LocalUser(r.getString(1),r.getString(2),r.getString(3),r.getInt(4)),name)
@@ -102,7 +145,7 @@ public class SecurityConfig {
     @Bean
     SubjectAccess subjectAccess(@Value("${sheetflow.group-claim}") String claim, Environment env,
                                 org.springframework.beans.factory.ObjectProvider<JdbcTemplate> db) {
-        return new SubjectAccess(claim, env.acceptsProfiles(Profiles.of(TRIAL_PROFILE)),db.getIfAvailable());
+        return new SubjectAccess(claim, usesPasswordLogin(env),db.getIfAvailable());
     }
 
     record SubjectAccess(String claim, boolean localTrial, JdbcTemplate db) {
