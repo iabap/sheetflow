@@ -72,7 +72,7 @@ final class DesignPlanner {
         terminalSteps 是各分支最后一步的表名，必须用于最终交付。尤其只有一张输出表时，必须取该分支最后的结果，不能绕过筛选、计算、排序或选列。
         outputs 是单独导出的数据表，不对应模板页。用户指定 onlyOutputs 时必须按其名称和顺序填写。columns 省略或 [] 表示全部列。仅需填写模板、未指定额外数据表时 outputs 可为 []。
         fills 的 at 为 P加页码!单元格，例如 P1!A1，使用 targets 和 mustFill 中的实际位置。mustFill 必须填写，mustKeep 不能填写。只标注有依据的格子，保留静态文字、公式和无来源的空格，不要给模板添加不存在的明细区。
-        mode=rows 逐行展开，同一行使用同一张结果表。first 取首行，sum 是合计格，count 是行数。区分单值和明细。两个分类合计不得使用同一表的同一列重复求和，不同含义的明细列不能都引用同一列。缺少必要的分类条件时，未指定的分类格留空。
+        mode=rows 逐行展开。先按模板页和行号选定一张包含全部所需列的结果表，该行所有明细格的 from 必须相同，原始列也从该结果表取。不同页或不同行独立选择。first 取首行，sum 是合计格，count 是行数。区分单值和明细。两个分类合计不得使用同一表的同一列重复求和，不同含义的明细列不能都引用同一列。缺少必要的分类条件时，未指定的分类格留空。
         分文件时，split.from 为包含所有分组的处理结果，by 为非空分组列。优先使用用户要求筛选后的结果，不要重新引用未筛选的来源。对每个填写位置引用的表，分组列异名时都要在 keys 中单独指定 from 和 by。同名可以省略。用户指定命名或要求仿照参考成品时填写 pattern。只有分组方式一致且引用列仍存在时，才能沿用 referenceInference.filenameCandidate 的格式。
         """+NamingEdit.FORMAT;
     private static final Pattern STEP=Pattern.compile("^\\$\\.steps\\[(\\d+)]");
@@ -422,6 +422,77 @@ final class DesignPlanner {
             @Override public String getMessage(){return path+" · "+raw;}
         };
     }
+    // Only steps that append a column preserve all existing values and row positions.
+    // Equal counts or matching headers on separate branches are insufficient.
+    private boolean extendsRow(String candidate,Set<String> sources){
+        var needed=new HashSet<String>();
+        for(String id:sources)needed.add(work.tables().get(id).input());
+        String current=work.tables().get(candidate).input();
+        needed.remove(current);
+        for(int i=work.steps().size()-1;i>=0&&!needed.isEmpty();i--){
+            var step=work.steps().get(i);
+            if(!current.equals(step.path("name").asText()))continue;
+            if(!Set.of("calc","if","formula").contains(step.path("op").asText()))break;
+            current=step.get("input").asText();
+            needed.remove(current);
+        }
+        return needed.isEmpty();
+    }
+    private void repairRows(DesignCompiler.RowConflict conflict,ObjectNode facts,ObjectNode spec)
+            throws IOException,InterruptedException,ExecutionException,Invalid{
+        var selected=new LinkedHashMap<String,String>();
+        var candidates=new LinkedHashMap<String,List<String>>();
+        var pending=json.createObjectNode();
+        var affected=new LinkedHashSet<String>();
+        for(var entry:conflict.rows.entrySet()){
+            String row=entry.getKey();
+            var cells=entry.getValue();
+            var sources=new LinkedHashSet<String>();
+            for(var cell:cells)sources.add(cell.from());
+            var options=sources.stream().filter(id->facts.path("tables").has(id)&&cells.stream().allMatch(cell->
+                    work.tables().get(id).model().columns().contains(cell.column())
+                    &&(projection==null||!projection.bound().has(cell.at())||id.equals(cell.from())))).toList();
+            if(options.isEmpty())throw conflict.unresolved(row);
+            // Explicit per-table keys may partition otherwise identical rows differently.
+            if(spec.at("/split/keys").isEmpty()){
+                for(String id:options)if(extendsRow(id,sources))selected.put(row,id);
+            }
+            if(selected.containsKey(row))continue;
+            candidates.put(row,options);
+            var marks=pending.putArray(row);
+            for(var cell:cells){
+                affected.add(cell.at());
+                marks.addObject().put("at",cell.at()).put("from",cell.from()).put("column",cell.column());
+            }
+        }
+        if(!candidates.isEmpty()){
+            var repair=facts.deepCopy();
+            repair.remove(List.of("onlyOutputs","sources","possibleSplitKeys"));
+            repair.withObject("/targets").retain(affected);
+            repair.set("conflictingRows",pending);
+            repair.set("candidates",json.valueToTree(candidates));
+            if(spec.has("split"))repair.set("split",spec.get("split"));
+            var schema=DesignProtocol.repairRowSources(candidates);
+            try{
+                var reply=ask("核对明细行的取值表","""
+                    conflictingRows 按模板页和行号列出混用多张表的明细。每行只选一个来源，返回 rows，键和 candidates 完全一致，值为该行候选表名。
+                    结合用户要求和加工步骤选取正确范围的结果表，不得绕过筛选、排序或分组。位置、列名和逐行展开方式已锁定。
+                    同名列不代表含义相同。若依据不足或需要先关联不同表，返回该行的值为空字符串。
+                    """,schema,repair);
+                DesignProtocol.check(reply,schema,"$");
+                for(String row:candidates.keySet()){
+                    String id=reply.path("rows").get(row).asText();
+                    if(id.isEmpty())throw conflict.unresolved(row);
+                    selected.put(row,id);
+                }
+            }catch(DesignProtocol.ReplyFormat invalid){throw conflict.unresolved(candidates.keySet().iterator().next());}
+        }
+        conflict.rows.forEach((row,cells)->{
+            String from=selected.get(row);
+            for(var cell:cells)((ObjectNode)spec.get("fills").get(cell.index())).put("from",from).put("column",cell.column());
+            corrections.add(cells.get(0).at()+" 所在明细行统一取自「"+from+"」");
+        });
+    }
     private ObjectNode deliver(ObjectNode facts,boolean split)throws IOException,InterruptedException,ExecutionException,Invalid{
         var allowed=projection==null?work.tables().keySet():projection.results().values();
         var schema=DesignProtocol.delivery(allowed,compiler.hasLayout(),split&&projection==null);
@@ -507,6 +578,10 @@ final class DesignPlanner {
             }catch(Invalid problem){
                 var key=section(problem);
                 if(key==null||!schema.path("properties").has(key)||fixed.size()>=2||!fixed.add(key))throw problem;
+                if(problem instanceof DesignCompiler.RowConflict conflict){
+                    repairRows(conflict,facts,spec);
+                    continue;
+                }
                 var repair=facts.deepCopy();
                 repair.set("previous",spec);
                 repair.put("problem",problem.getMessage());

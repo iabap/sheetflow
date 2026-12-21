@@ -10,7 +10,37 @@ const pages = shallowRef([]), selected = shallowRef(null)
 const page = computed(() => pages.value[index.value])
 const traced=computed(()=>props.traces?.get(page.value?.name))
 const bound=computed(()=>new Map((props.bindings||[]).filter(b=>b.sheet===page.value?.name).map(b=>[b.cell,b.mode==='serial'?(b.field||'')+'{流水号}':b.field])))
-const width = computed(() => page.value.widths.reduce((sum,n) => sum + Math.max(n,32), 0))
+// Keep the paper layout for templates and merged forms. Plain results can freeze their header.
+const grid = computed(() => {
+  const sheet=page.value, header=sheet?.lines[0]?.cells
+  return props.result && !props.bindable && header?.length===sheet?.widths.length &&
+    header?.every(c=>c.bold && c.across===1 && c.down===1) &&
+    sheet.lines.every(line=>line.cells.length===header.length)
+})
+const widths=computed(()=>page.value.widths.map((n,i)=>{
+  if(!grid.value)return Math.max(n,32)
+  const longest=Math.max(...page.value.lines.map(line=>line.cells[i].text.length))
+  return Math.max(n,112,Math.min(340,longest*13+24))
+}))
+const width = computed(() => widths.value.reduce((sum,n) => sum + n, 0))
+const viewport=ref(null), canLeft=ref(false), canRight=ref(false)
+function updateScroll(){
+  const el=viewport.value
+  canLeft.value=!!el && el.scrollLeft>1
+  canRight.value=!!el && el.scrollLeft+el.clientWidth<el.scrollWidth-1
+}
+watch(viewport,(el,_,onCleanup)=>{
+  updateScroll()
+  if(!el)return
+  const observer=new ResizeObserver(updateScroll)
+  observer.observe(el)
+  observer.observe(el.firstElementChild)
+  onCleanup(()=>observer.disconnect())
+},{flush:'post'})
+function pan(direction){
+  const el=viewport.value
+  el.scrollBy({left:direction*el.clientWidth*.8,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})
+}
 const fields = computed(() => page.value?.lines.flatMap(row => row.cells).filter(marked) || [])
 const editable=computed(()=>!!props.adapter?.editTemplate)
 const changes=ref(new Map())
@@ -101,6 +131,11 @@ function switchPage(i){
     <div class="sheets" aria-label="工作表">
       <button type="button" v-for="(s,i) in pages" :key="s.name" :data-label="s.name" :aria-pressed="i===index" @click="switchPage(i)">{{s.name}}</button>
     </div>
+    <div class="pan" v-if="page && (canLeft || canRight)">
+      <span>共 {{page.widths.length}} 列</span>
+      <button type="button" aria-label="向左查看列" :disabled="!canLeft" @click="pan(-1)">←</button>
+      <button type="button" aria-label="向右查看列" :disabled="!canRight" @click="pan(1)">→</button>
+    </div>
     <div v-if="!result" class="toggle">
       <button type="button" :disabled="invalid || !!changes.size" :aria-pressed="!markup" @click="markup=false">填充样张</button>
       <button type="button" :aria-pressed="markup" @click="markup=true">{{editable?'在线标注':'模板标注'}}</button>
@@ -128,10 +163,10 @@ function switchPage(i){
       <span v-else>本页没有动态字段</span>
       <small>选择蓝色单元格查看标注</small>
     </div>
-    <div :key="page.name" class="viewport" tabindex="0" :aria-label="page.name + ' 工作表'">
-      <div class="paper" :style="{width:width+56+'px', minWidth:Math.min(width+56, 670)+'px'}">
+    <div :key="page.name" ref="viewport" class="viewport" :class="{grid}" @scroll.passive="updateScroll" tabindex="0" :aria-label="page.name + ' 工作表'">
+      <div class="paper" :style="{width:width+(grid?0:56)+'px'}">
         <table :aria-label="page.name">
-          <colgroup><col v-for="(n,i) in page.widths" :key="i" :style="{width:100*Math.max(n,32)/width+'%'}"></colgroup>
+          <colgroup><col v-for="(n,i) in widths" :key="i" :style="{width:100*n/width+'%'}"></colgroup>
           <tbody>
             <tr v-for="(line,i) in page.lines" :key="i" :style="{height:Math.min(200,line.height*1.28)+'px'}">
               <td v-for="c in line.cells" :key="c.address" :colspan="c.across" :rowspan="c.down" :style="cellStyle(c)">
@@ -173,7 +208,17 @@ function switchPage(i){
 .viewport,.status{background:#eaeeec;padding:20px;overflow:auto}
 .viewport{max-height:clamp(500px,calc(100vh - 250px),800px);min-height:440px;scrollbar-width:thin;scrollbar-color:#bfcdc6 transparent}
 .status{min-height:165px;text-align:center;padding-top:64px}
-.paper{margin:auto;background:white;padding:22px 28px 32px;box-shadow:0 4px 20px rgba(16,32,25,.08),0 1px 3px rgba(16,32,25,.05);border-radius:2px;max-width:100%}
+.paper{margin:auto;background:white;padding:22px 28px 32px;box-shadow:0 4px 20px rgba(16,32,25,.08),0 1px 3px rgba(16,32,25,.05);border-radius:2px}
+.pan{display:flex;align-items:center;gap:5px;margin-left:auto;color:var(--secondary);font-size:12px}
+.pan span{margin-right:5px}
+.pan button{height:28px;width:32px;padding:0;font-size:16px;color:var(--green)}
+.pan button:disabled{opacity:.45;cursor:default}
+.viewport.grid{padding:0;background:#fff;scroll-padding-top:40px}
+.grid .paper{min-width:100%;padding:0;box-shadow:none}
+.grid table{font-family:inherit;color:var(--ink)}
+.grid td{padding:7px 10px;box-shadow:inset -1px -1px #e3ebe7;font-variant-numeric:tabular-nums}
+.grid tr:hover td{background:#f6faf8}
+.grid tr:first-child td{position:sticky;top:0;z-index:2;background:#edf5f1;color:#234838;box-shadow:inset -1px -1px #cfdfd7}
 table{width:100%;table-layout:fixed;border-collapse:collapse;color:#181818;font:14px/1.5 'Songti SC',SimSun,serif}
 td{border:solid #444;padding:1px 4px;white-space:pre-wrap;overflow-wrap:anywhere;vertical-align:middle}
 td button{height:auto;min-height:20px;width:100%;text-align:inherit;font:inherit;color:#174bb3;background:#eef5ff;border:0;border-radius:2px;padding:1px 3px;overflow-wrap:anywhere;white-space:pre-wrap;position:relative}

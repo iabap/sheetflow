@@ -34,7 +34,9 @@ public final class FlowEngine {
             this(sources,steps,outputs,instructions,bindings,null);
         }
     }
-    public record Upload(String name, byte[] bytes) {}
+    public record Upload(String name, byte[] bytes, @com.fasterxml.jackson.annotation.JsonIgnore ParsedSource parsed) {
+        public Upload(String name,byte[] bytes){this(name,bytes,null);}
+    }
     public record Origin(String source, String file, String sheet, int row) {}
     public record Line(List<String> values, List<Origin> origins, int originCount) {}
     public record Sample(String name, List<String> fields, int count, List<Line> rows, List<String> notes,
@@ -167,13 +169,16 @@ public final class FlowEngine {
             if(DateUtil.isCellDateFormatted(c))return c.getLocalDateTimeCellValue().toLocalDate().toString();
             if(c.getCellStyle()!=null && Objects.toString(c.getCellStyle().getDataFormatString(),"").matches("0{2,32}"))return format.formatCellValue(c);
             String raw=c instanceof XSSFCell xc && xc.getRawValue()!=null?xc.getRawValue():NumberToTextConverter.toText(c.getNumericCellValue());
-            var number=new BigDecimal(raw);
-            require(Math.abs((long)number.scale())<=32 && number.precision()<=32,"数字超出支持范围");
-            // Excel displays 15 significant digits. Preserve integral identifiers, including long codes.
-            return number.stripTrailingZeros().scale()>0 ? number.round(EXCEL_PRECISION) : number;
+            return excelNumber(raw);
         }
         if(c.getCellType()==CellType.BOOLEAN)return String.valueOf(c.getBooleanCellValue());
         throw new IllegalArgumentException(c.getAddress()+" 含公式或错误，请先在 Excel 中粘贴为值");
+    }
+    static BigDecimal excelNumber(String raw) {
+        var number=new BigDecimal(raw);
+        require(Math.abs((long)number.scale())<=32 && number.precision()<=32,"数字超出支持范围");
+        // Excel displays 15 significant digits. Preserve integral identifiers, including long codes.
+        return number.stripTrailingZeros().scale()>0 ? number.round(EXCEL_PRECISION) : number;
     }
     public record PreviewRow(int row, List<String> values) {}
     public record SheetHint(String sheet, int header, List<String> fields, boolean hidden, String warning,
@@ -184,6 +189,7 @@ public final class FlowEngine {
     }
 
     private static Object value(Object cell,DataFormatter format){
+        if(cell instanceof StreamingXlsx.Scalar scalar)return scalar.value();
         return cell instanceof Cell c?read(c,format):cell;
     }
     private static String previewValue(Object cell,DataFormatter format) {
@@ -277,7 +283,17 @@ public final class FlowEngine {
             checkCancelled();
             require(++fileCount<=TabularReader.MAX_FILES,"每次最多处理 64 份文件");
             require((inputBytes+=f.bytes.length)<=TabularReader.MAX_BATCH_BYTES,"文件合计最多 100 MB");
-            require(hashes.add(org.apache.commons.codec.digest.DigestUtils.sha256Hex(f.bytes)),"同一数据源内重复上传了相同文件");
+            String digest=org.apache.commons.codec.digest.DigestUtils.sha256Hex(f.bytes);
+            require(hashes.add(digest),"同一数据源内重复上传了相同文件");
+            var key=new ParsedSource.Key(digest,s.sheet,rowNumber,rule.aliases());
+            if(f.parsed!=null){
+                var cached=f.parsed.read(key,fields,rows,cells,s.name,f.name,this::checkCancelled);
+                if(cached!=null){
+                    fields=cached.fields();
+                    notes.add(f.name+" · "+cached.sheet()+" · "+cached.count()+" 行");
+                    continue;
+                }
+            }
             try(var book=new TabularReader(f,false)) {
                 var tab=s.sheet==null||s.sheet.isBlank()?book.tabs.get(0):book.tabs.stream()
                         .filter(t->t.name().equalsIgnoreCase(s.sheet)).findFirst().orElse(null);
@@ -303,6 +319,7 @@ public final class FlowEngine {
                     require(cells+(rows.size()+1L)*fields.size()<=TabularReader.MAX_CELLS,"加工数据过多，请拆分工作簿或减少步骤");
                     rows.add(new Data(values,List.of(new Origin(s.name,f.name,tab.name(),row.number())),1));
                 }
+                if(f.parsed!=null)f.parsed.save(key,tab.name(),fields,rows.subList(start,rows.size()));
                 notes.add(f.name+" · "+tab.name()+" · "+(rows.size()-start)+" 行");
             }
         }

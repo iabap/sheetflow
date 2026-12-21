@@ -1,4 +1,7 @@
 <script setup>
+import FlowTransfer from './FlowTransfer.vue'
+import {trialMemo} from './flowUploads.js'
+const previewOnce=trialMemo()
 import FlowJob from './FlowJob.vue'
 import {useFlowJob} from './flowJobs.js'
 import {isFreshImport} from './agentWorkspace.js'
@@ -186,7 +189,7 @@ function form(definition=snapshot.value){
 }
 async function previewProposal(changes){
   const next=applyProposal(plan.value,changes)
-  const res=await api.flowTrial(form(JSON.stringify(next)))
+  const res=await previewOnce(form(JSON.stringify(next)),api.flowTrial)
   const zeroError=!res.error?emptyFilterError(next,res.stages):''
   return {trial:trialSummary(res),error:res.error||zeroError||null,availableColumns:Object.fromEntries(res.stages.map(s=>[s.name,s.fields])),outputs:res.outputs.map(o=>({
     sheet:o.name,rows:o.count,before:current.value?.outputs.find(v=>v.name===o.name)?.count
@@ -304,7 +307,7 @@ function previewFile(i){
 async function evaluate(i=0){
   const body=form()
   if(plan.value.split)body.set('previewIndex',i)
-  const res=await api.flowTrial(body)
+  const res=await previewOnce(body,api.flowTrial)
   // A failed split still has usable upstream fields for correcting the key mapping.
   fields.value=Object.fromEntries(res.stages.map(s=>[s.name,s.fields]))
   fieldEnums.value=Object.fromEntries(res.stages.filter(s=>s.enums&&Object.keys(s.enums).length).map(s=>[s.name,s.enums]))
@@ -570,6 +573,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
       <button class="primary" :disabled="!!busy||exporting||!isReady" @click="exportResult"><FlowIcon name="download"/>{{plan.split?'导出 ZIP':'导出 Excel'}}</button>
     </div>
   </header>
+  <FlowTransfer/>
   <DesignStages v-if="code" :inert="!!busy" :home="home" :plan="plan" :current="activePhase" :layout="!!layout"
     :result="current" :awaiting="awaitingProposal" :files-ready="!home&&groups.length>0&&groups.every(g=>g.length)" @go="stageView"/>
   <FlowJob v-if="job" :job="job" @cancel="cancel" @dismiss="job=null"/>

@@ -174,6 +174,47 @@ class FlowScaleTest {
         return out.toByteArray();
     }
 
+    @Test void largeLedgerPreservesSparseCellsTypesHiddenSheetsAndRowNumbers()throws IOException{
+        var out=new ByteArrayOutputStream();
+        try(var book=new XSSFWorkbook()){
+            var sheet=book.createSheet("明细");
+            sheet.createRow(0).createCell(0).setCellValue("往来明细账");
+            var header=sheet.createRow(1);
+            String[] fields={"客户","日期","已清","金额","备注"};
+            for(int i=0;i<fields.length;i++)header.createCell(i).setCellValue(fields[i]);
+            var date=book.createCellStyle();
+            date.setDataFormat(book.createDataFormat().getFormat("yyyy-mm-dd"));
+            var code=book.createCellStyle();
+            code.setDataFormat(book.createDataFormat().getFormat("000000"));
+            for(int i=3;i<5004;i++){
+                var row=sheet.createRow(i);
+                row.createCell(0).setCellValue(i);
+                row.getCell(0).setCellStyle(code);
+                row.createCell(1).setCellValue(LocalDate.of(2026,10,1));
+                row.getCell(1).setCellStyle(date);
+                row.createCell(2).setCellValue(true);
+                if(i!=3)row.createCell(3).setCellValue(-20.25);
+                row.createCell(4).setCellValue(" 明细 ");
+            }
+            book.createSheet("隐藏").createRow(0).createCell(0).setCellValue("列");
+            book.setSheetHidden(1,true);
+            book.write(out);
+        }
+        var file=new Upload("FBL5N.XLSX",out.toByteArray());
+        var hints=FlowEngine.inspect(file,null,null);
+        assertTrue(hints.get(1).hidden());
+        var hint=hints.get(0);
+        assertEquals(2,hint.header());
+        assertEquals(5001,hint.rowCount());
+        assertEquals(4,hint.preview().get(0).row());
+        assertEquals(List.of("000003","2026-10-01","true","","明细"),hint.preview().get(0).values());
+        assertEquals(hint,FlowEngine.inspect(file,0,2).get(0));
+        var sample=run(plan(2,null),file).outputSamples().get(0);
+        assertEquals(5001,sample.count());
+        assertEquals(hint.preview().get(0).values(),sample.rows().get(0).values());
+        assertEquals("-20.25",sample.rows().get(1).values().get(3));
+    }
+
     @Test void readsSapAlvStyleXlsxWithDirectoriesTablesMetadataAndWideColumns()throws IOException{
         byte[] base;
         try(var book=new XSSFWorkbook();var out=new ByteArrayOutputStream()){

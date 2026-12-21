@@ -1,4 +1,7 @@
 <script setup>
+import FlowTransfer from './FlowTransfer.vue'
+import {trialMemo} from './flowUploads.js'
+const previewOnce=trialMemo()
 import MaskingRules from './MaskingRules.vue'
 import {emptyOverrides,excludeGroups,mergeFixes,runtimeRules,evidenceSummary} from './flow.js'
 import TemplateDiff from './TemplateDiff.vue'
@@ -221,7 +224,7 @@ function trial(index=0,scroll=true){
     trialFailed.value=true
     const body=form()
     body.set('previewIndex',index)
-    const data=await api.runFlowTrial(selected.value.id,body)
+    const data=await previewOnce(body,data=>api.runFlowTrial(selected.value.id,data),selected.value)
     if(data.error||!data.workbook)throw Error(data.error||'未能生成预览，请核对数据文件。')
     trialFailed.value=false
     result.value=data
@@ -238,6 +241,7 @@ function changePreview(event){
 
 <template>
 <section class="runner studio panel" :aria-busy="!!busy">
+  <FlowTransfer/>
   <TemplateDiff ref="compareModal"/>
   <dialog ref="grantModal" class="lifecycle" aria-label="权限设置" @close="error=''">
     <form v-if="permissions" @submit.prevent="savePermissions">

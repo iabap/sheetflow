@@ -320,6 +320,15 @@ final class DesignProtocol {
         }
         return object("version",version(),"keys",keys);
     }
+    static ObjectNode repairRowSources(Map<String,List<String>> candidates){
+        var rows=new ArrayList<Object>();
+        candidates.forEach((row,tables)->{
+            var options=new ArrayList<>(tables);
+            options.add("");
+            rows.add(row);rows.add(choice(options));
+        });
+        return object("version",version(),"rows",object(rows.toArray()));
+    }
     static ObjectNode repairFills(ObjectNode schema,Set<String> affected){
         var part=part(schema,"fills");
         var fills=(ObjectNode)part.at("/properties/fills");

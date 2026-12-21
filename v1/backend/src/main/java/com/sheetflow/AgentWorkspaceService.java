@@ -16,7 +16,9 @@ import org.springframework.util.FileSystemUtils;
 
 @Service
 class AgentWorkspaceService {
-    record Stored(String name,Path path){}
+    record Stored(String name,Path path,ParsedSource parsed){
+        Stored(String name,Path path){this(name,path,null);}
+    }
     record Workspace(String id,String ownerUsername,String subjectCode,Plan basePlan,List<List<Stored>> sources,
                      Path layout,String referenceFilename,Path reference,int referenceFiles,Instant createdAt,Instant lastAccessAt){
         byte[] layoutBytes()throws IOException{return layout==null?null:Files.readAllBytes(layout);}
@@ -25,7 +27,7 @@ class AgentWorkspaceService {
             var inputs=new ArrayList<List<Upload>>();
             for(var group:sources){
                 var files=new ArrayList<Upload>();
-                for(var f:group)files.add(new Upload(f.name,Files.readAllBytes(f.path)));
+                for(var f:group)files.add(new Upload(f.name,Files.readAllBytes(f.path),f.parsed));
                 inputs.add(files);
             }
             return inputs;
@@ -85,7 +87,7 @@ class AgentWorkspaceService {
             int index=0;
             for(var group:inputs){
                 var files=new ArrayList<Stored>();
-                for(var f:group)files.add(new Stored(f.name(),Files.write(dir.resolve("source"+index++),f.bytes())));
+                for(var f:group)files.add(new Stored(f.name(),Files.write(dir.resolve("source"+index++),f.bytes()),f.parsed()));
                 sources.add(files);
             }
             var w=new Workspace(id,owner,code,plan,sources,layout==null?null:Files.write(dir.resolve("layout"),layout),

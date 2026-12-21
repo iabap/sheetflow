@@ -1,3 +1,5 @@
+import {withUploads,forgetUploads} from './flowUploads.js'
+
 export const LOGIN_PATH = '/login'
 
 export class ApiError extends Error {
@@ -7,13 +9,28 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = 'GET', body, accept = 'application/json', csrf } = {}) {
+// Fetch has no upload progress events. Use XHR only for the initial same-origin file transfer.
+function uploadFile(path,body,headers,progress){
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest()
+    xhr.open('POST',path)
+    headers.forEach((value,name)=>xhr.setRequestHeader(name,value))
+    xhr.upload.onprogress=e=>{if(e.lengthComputable)progress(Math.floor(e.loaded/e.total*100))}
+    xhr.onerror=xhr.onabort=xhr.ontimeout=()=>reject(Error())
+    xhr.onload=()=>resolve(new Response(xhr.responseText,{status:xhr.status,headers:{
+      'Content-Type':xhr.getResponseHeader('Content-Type')||''
+    }}))
+    xhr.send(body)
+  })
+}
+
+async function request(path, { progress, method = 'GET', body, accept = 'application/json', csrf } = {}) {
   const headers = new Headers({ Accept: accept })
   if (typeof body === 'string') headers.set('Content-Type','application/json')
   if (csrf) headers.set(csrf.headerName, csrf.token)
   let response
   try {
-    response = await fetch(path, { method, body, headers, credentials: 'same-origin', redirect: 'manual', cache: 'no-store' })
+    response = progress && typeof XMLHttpRequest!=='undefined' ? await uploadFile(path,body,headers,progress) : await fetch(path, { method, body, headers, credentials: 'same-origin', redirect: 'manual', cache: 'no-store' })
   } catch {
     throw new ApiError('无法连接到服务，请稍后重试。')
   }
@@ -25,6 +42,7 @@ async function request(path, { method = 'GET', body, accept = 'application/json'
     const data = await response.json().catch(() => null)
     const message = [data?.detail, data?.message, data?.error].find(value => typeof value === 'string' && value.trim())
     const failure=new ApiError(message || `请求未成功（HTTP ${response.status}）。`, response.status)
+    if(response.status===410 && data?.code==='UPLOAD_EXPIRED' && Array.isArray(data.missing))failure.missingUploads=data.missing
     if(response.status===422 && data?.code==='HEADER_MAPPING_REQUIRED') failure.sample=data.sample
     throw failure
   }
@@ -44,13 +62,19 @@ async function json(response) {
 }
 
 const get = async path => json(await request(path))
-const postResponse = async (path, body, accept, method='POST') => {
+const send = async (path, body, accept, method='POST',progress) => {
   // Fetch a fresh session token for each mutation; never retry a POST automatically.
   const csrf = await get('/api/csrf')
   if (typeof csrf?.headerName !== 'string' || !csrf.headerName || typeof csrf?.token !== 'string' || !csrf.token) {
     throw new ApiError('未取得安全令牌，操作未提交。')
   }
-  return request(path, { method, body, csrf, accept })
+  return request(path, { method, body, csrf, accept, progress })
+}
+const postResponse = (path,body,accept,method='POST')=>{
+  if(method==='POST'&&path.startsWith('/api/flows/')&&body instanceof FormData)
+    return withUploads(path,body,async(form,progress)=>json(await send('/api/flows/uploads',form,'application/json','POST',progress)),
+      prepared=>send(path,prepared,accept))
+  return send(path,body,accept,method)
 }
 const post = async (path, body) => json(await postResponse(path, body))
 
@@ -93,7 +117,7 @@ async function mutate(path,method,data){
 export const api = {
   masking:()=>get('/api/me/masking'),
   saveMasking:terms=>mutate('me/masking','PUT',{terms}),
-  logout:()=>postResponse('/logout'),
+  logout:()=>postResponse('/logout').finally(forgetUploads),
   models:(all=false)=>get('/api/models'+(all?'?all=true':'')),
   tags:baseUrl=>get('/api/models/ollama/tags?'+new URLSearchParams({baseUrl})),
   testModel:id=>mutate('models/'+id+'/test','POST'),

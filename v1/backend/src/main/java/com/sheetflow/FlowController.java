@@ -140,6 +140,7 @@ class FlowController {
                     @RequestParam(required=false) String overrides,
                     @RequestParam(defaultValue="0") int previewIndex,
                     @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
+        files=resolve(actor,code,files);
         var flow=saved(actor,code,id,files);
         var engine=new FlowEngine(RuntimeOverrides.parse(json,overrides,flow.plan()));
         return preview(engine,flow.plan(),uploads(flow.plan(),files),previewIndex,flow::template).audited(engine,flow.plan());
@@ -149,6 +150,7 @@ class FlowController {
                     @RequestParam(required=false) String overrides,
                     @RequestParam(required=false) Long modelId,
                     @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
+        files=resolve(actor,code,files);
         var flow=saved(actor,code,id,files);
         return assistant.diagnose(inspectRun(flow,files,overrides,false),modelId,access.actorId(actor));
     }
@@ -166,6 +168,7 @@ class FlowController {
                          @RequestParam(required=false) String overrides,
                          @RequestParam MultiValueMap<String,MultipartFile> files,
                          jakarta.servlet.http.HttpServletResponse response)throws IOException{
+        files=resolve(actor,code,files);
         var flow=saved(actor,code,id,files);
         var report=inspectRun(flow,files,overrides,true).local();
         var info=flow.info();
@@ -180,6 +183,7 @@ class FlowController {
     public ResponseEntity<byte[]> runExport(Authentication actor,@RequestParam String code,@PathVariable long id,
                     @RequestParam(required=false) String overrides,
                                       @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
+        files=resolve(actor,code,files);
         var flow=saved(actor,code,id,files);
         return generate(actor,code,flow.info(),flow.plan(),files,flow::template,flow.filename(),RuntimeOverrides.parse(json,overrides,flow.plan()));
     }
@@ -187,6 +191,36 @@ class FlowController {
     ResponseEntity<byte[]> runLayout(Authentication actor,@RequestParam String code,@PathVariable long id) {
         requireMember(actor,code);
         return reference(actor,code,id);
+    }
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private FlowFileStore fileStore;
+
+    @PostMapping("/uploads")
+    Object upload(Authentication actor,@RequestParam String code,@RequestParam String kind,
+                  @RequestParam MultipartFile file)throws IOException{
+        requireMember(actor,code);
+        if(!"source".equals(kind))access.requirePublisher(actor,code);
+        return Map.of("id",fileStore.store(access.username(actor),code,kind,file));
+    }
+    @ExceptionHandler(FlowFileStore.Expired.class)
+    ResponseEntity<?> expired(FlowFileStore.Expired expired){
+        return ResponseEntity.status(HttpStatus.GONE).body(Map.of("code","UPLOAD_EXPIRED","missing",expired.missing,"message","临时文件已过期，请重新选择文件"));
+    }
+    private MultiValueMap<String,MultipartFile> resolve(Authentication actor,String code,MultiValueMap<String,MultipartFile> files)throws IOException{
+        return fileStore==null?files:fileStore.resolve(access.username(actor),code,files);
+    }
+    @PostMapping(value="/inspect",params="uploadIds")
+    Object inspectStored(Authentication actor,@RequestParam String code,
+                         @RequestParam(required=false) Integer sheetIndex,@RequestParam(required=false) Integer header)throws IOException{
+        var files=resolve(actor,code,new org.springframework.util.LinkedMultiValueMap<>());
+        check(files.size()==1&&files.containsKey("file")&&files.get("file").size()==1,"请选择一份源文件");
+        return inspect(actor,code,files.getFirst("file"),sheetIndex,header);
+    }
+    @PostMapping(value="/layout",params="uploadIds")
+    Object layoutStored(Authentication actor,@RequestParam String code)throws IOException{
+        var files=resolve(actor,code,new org.springframework.util.LinkedMultiValueMap<>());
+        check(files.size()==1&&files.containsKey("layout")&&files.get("layout").size()==1,"请选择一份版式");
+        return inspectLayout(actor,code,files.getFirst("layout"));
     }
     @PostMapping("/inspect")
     Object inspect(Authentication actor,@RequestParam String code,@RequestParam MultipartFile file,
@@ -251,7 +285,7 @@ class FlowController {
         var inputs=new ArrayList<List<Upload>>();
         for(var group:validated(plan,files)){
             var data=new ArrayList<Upload>();
-            for(var file:group)data.add(new Upload(file.getOriginalFilename(),file.getBytes()));
+            for(var file:group)data.add(new Upload(file.getOriginalFilename(),file.getBytes(),FlowFileStore.parsed(file)));
             inputs.add(data);
         }
         return inputs;
@@ -282,7 +316,8 @@ class FlowController {
         access.requirePublisher(actor,code);
         var config=parse(plan);
         var engine=new FlowEngine();
-        return preview(engine,config,uploads(config,files),previewIndex,()->layout(files,config))
+        var resolved=resolve(actor,code,files);
+        return preview(engine,config,uploads(config,resolved),previewIndex,()->layout(resolved,config))
                 .forDesigner(engine,config).audited(engine,config);
     }
     // The amount evidence belongs only in the authenticated trial response. Neither
@@ -330,7 +365,8 @@ class FlowController {
         access.requirePublisher(actor,code);
         var config=parse(plan);
         var info=studioTemplate(actor,code,name,templateId);
-        return generate(actor,code,info,config,files,()->layout(files,config),config.split()==null?"加工结果":"批量导出",Overrides.EMPTY);
+        var resolved=resolve(actor,code,files);
+        return generate(actor,code,info,config,resolved,()->layout(resolved,config),config.split()==null?"加工结果":"批量导出",Overrides.EMPTY);
     }
     private FlowRunService.Template studioTemplate(Authentication actor,String code,String name,Long templateId){
         check(name.length()<=80,"模板名过长");
@@ -351,6 +387,7 @@ class FlowController {
         access.requirePublisher(actor,code);
         var config=parse(plan);
         var info=studioTemplate(actor,code,name,templateId);
+        files=resolve(actor,code,files);
         var inputs=jobInputs(config,files);
         var template=layout(files,config);
         return jobs.submit(actor,code,info,config,inputs,template==null?null:template.clean(),config.split()==null?"加工结果":"批量导出");
@@ -370,6 +407,7 @@ class FlowController {
     FlowJobService.Job submitRun(Authentication actor,@RequestParam String code,@PathVariable long id,
                     @RequestParam(required=false) String overrides,
                 @RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
+        files=resolve(actor,code,files);
         var flow=saved(actor,code,id,files);
         return jobs.submit(actor,code,flow.info(),flow.plan(),jobInputs(flow.plan(),files),flow.layout(),flow.filename(),RuntimeOverrides.parse(json,overrides,flow.plan()));
     }
@@ -600,6 +638,7 @@ class FlowController {
         check(!name.isBlank() && name.length()<=80 && name.equals(name.strip()),"请填写模板名称，最多 80 字，首尾不留空格");
         var engine=new FlowEngine();
         var config=parse(plan);
+        files=resolve(actor,code,files);
         var result=process(engine,config,files);
         check(result.error()==null,result.error());
         var template=layout(files,config);
@@ -637,6 +676,7 @@ class FlowController {
                      @RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
         access.requirePublisher(actor,code);
         var config=parse(plan);
+        files=resolve(actor,code,files);
         var ref=files.getFirst("reference");
         check(files.getOrDefault("reference",List.of()).size()<=1,"仅支持一份参考文件");
         var parts=new org.springframework.util.LinkedMultiValueMap<>(files);

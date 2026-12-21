@@ -109,7 +109,7 @@ class FlowJobService {
                 for(var file:group){
                     Path path=dir.resolve("source-"+n++);
                     try(var input=file.getInputStream()){Files.copy(input,path);}
-                    stored.add(new SourceFile(file.getOriginalFilename(),path));
+                    stored.add(new SourceFile(file.getOriginalFilename(),path,FlowFileStore.parsed(file)));
                 }
                 sources.add(stored);
             }
@@ -133,7 +133,7 @@ class FlowJobService {
         }finally{if(!submitted)cleanup(dir);}
     }
 
-    private record SourceFile(String name,Path path){}
+    private record SourceFile(String name,Path path,com.sheetflow.excel.ParsedSource parsed){}
     private final class Task {
         private final Job job;
         private final Authentication actor;
@@ -189,7 +189,7 @@ class FlowJobService {
                     var files=new ArrayList<Upload>();
                     for(var source:group){
                         check();
-                        files.add(new Upload(source.name(),Files.readAllBytes(source.path())));
+                        files.add(new Upload(source.name(),Files.readAllBytes(source.path()),source.parsed()));
                     }
                     inputs.add(files);
                 }

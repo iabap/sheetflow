@@ -52,10 +52,10 @@ final class DesignFields {
         Input(String id,String name,List<String> columns){this(id,name,columns,Map.of());}
         Input visible(){return new Input(id,name,columns);}
         String resolve(String raw,String path)throws Invalid{
-            String key=visibleColumn(raw,path);
-            return localNames.getOrDefault(key,key);
+            return localColumn(visibleColumn(raw,path));
         }
-        private String visibleColumn(String raw,String path)throws Invalid{
+        String localColumn(String visible){return localNames.getOrDefault(visible,visible);}
+        String visibleColumn(String raw,String path)throws Invalid{
             String field=raw.strip();
             if(columns.contains(field))return field;
             var aligned=ProposalReferences.resolve(columns,field);

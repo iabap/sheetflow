@@ -1191,8 +1191,8 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .assistant form .retry{color:var(--green);border-color:var(--accent-border);background:var(--soft)}
 .assistant form .edit-last{justify-self:start;padding:0 4px;height:auto;font-size:12px}
 .thread .bad{color:#a3381c}
-.candidate{margin:auto;width:min(960px,93vw);max-height:92vh;padding:18px;border:0;border-radius:12px;box-shadow:0 18px 60px rgba(16,32,25,.2);color:var(--ink)}
-.candidate :deep(.viewport){height:min(68vh,620px);max-height:none;min-height:0}
+.candidate{margin:auto;width:min(1360px,95vw);max-height:92vh;padding:18px;border:0;border-radius:12px;box-shadow:0 18px 60px rgba(16,32,25,.2);color:var(--ink)}
+.candidate :deep(.viewport){height:clamp(180px,calc(92dvh - 208px),740px);max-height:none;min-height:0}
 .candidate .row{padding-bottom:12px;border-bottom:var(--edge);margin-bottom:14px}
 .candidate::backdrop{background:#10271c66;backdrop-filter:blur(3px)}
 @media(min-width:1051px){

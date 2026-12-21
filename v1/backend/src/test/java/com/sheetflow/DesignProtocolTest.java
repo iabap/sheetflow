@@ -791,6 +791,100 @@ class DesignProtocolTest {
         assertFalse(formats.get(2).path("properties").has("split"));
         assertFalse(formats.get(2).path("properties").has("outputs"));
     }
+    @Test void detailRowUsesTheLatestReferencedColumnExtensionWithoutRegeneratingMarks()throws Exception{
+        var ws=workspace(true,FIRST);
+        var delivery=read(fill(MARKS));
+        ((ObjectNode)delivery.at("/fills/0")).put("column","S1.物 料");
+        ((ObjectNode)delivery.at("/fills/1")).put("from","换算").put("column","换算工时");
+        var program=steps("""
+            {"op":"calc","name":"求差","from":"S1","column":"工时","operator":"sub","otherColumn":"目标","as":"差额"}
+            ""","""
+            {"op":"formula","name":"换算","from":"求差","expression":"[差额]*2","as":"换算工时"}
+            """);
+        var p=run(ws,request(ws),DIRECT.replace("direct","rows"),program,delivery.toString());
+        assertEquals("propose",p.path("mode").asText(),p::toString);
+        assertEquals("换算",p.at("/bindings/0/input").asText());
+        assertEquals("物料",p.at("/bindings/0/field").asText());
+        assertEquals("换算",p.at("/bindings/1/input").asText());
+        assertEquals("换算工时",p.at("/bindings/1/field").asText());
+        assertEquals("来源1",p.at("/bindings/2/input").asText());
+        assertTrue(p.at("/design/corrections/0").asText().contains("换算"));
+    }
+    @Test void confirmationLetterTwelfthMarkUsesLedgerRowsButNetTotalRetainsOriginalMovements()throws Exception{
+        var ws=workspace(true,"客户,合同号,凭证日期,文本,总帐金额\nA,K1,2026-01-01,发货,10\nA,K1,2026-02-01,回款,-3\n",
+                "客户名称,询证函编号,合同号,合同金额,收款合计,应收账款余额,已开票金额,未开票金额\n甲,001,K1,10,3,7,8,2\n");
+        try(var template=getClass().getResourceAsStream("/templates/master.xlsx")){
+            Files.copy(template,ws.layout(),StandardCopyOption.REPLACE_EXISTING);
+        }
+        var req=request(ws);
+        ((ObjectNode)req.get("state")).remove("layout");
+        var program=steps("""
+            {"op":"ledger","name":"合同流水","from":"S1","by":["客户","合同号"],"amount":"总帐金额","label":"文本"}
+            """);
+        var delivery=read(fill("[]"));
+        var marks=delivery.withArray("fills");
+        marks.addObject().put("at","P1!B3").put("from","S2").put("column","客户名称").put("mode","first");
+        marks.addObject().put("at","P1!F2").put("from","S2").put("column","询证函编号").put("mode","first");
+        marks.addObject().put("at","P3!E9").put("from","S1").put("column","总帐金额").put("mode","sum");
+        var equipment=List.of("合同号","合同金额","收款合计","应收账款余额","已开票金额","未开票金额");
+        for(int i=0;i<equipment.size();i++)marks.addObject().put("at","P2!"+"ACDEFG".charAt(i)+"8")
+                .put("from","S2").put("column",equipment.get(i)).put("mode","rows");
+        var ledger=List.of("凭证日期","文本","借方","贷方","滚动余额");
+        for(int i=0;i<ledger.size();i++)marks.addObject().put("at","P3!"+"ABCDE".charAt(i)+"8")
+                .put("from",i<2?"S1":"合同流水").put("column",ledger.get(i)).put("mode","rows");
+        var p=run(ws,req,DIRECT.replace("direct","reshape"),program,delivery.toString(),"""
+            {"version":1,"rows":{"P3!8":"合同流水"}}
+            """);
+        assertEquals("propose",p.path("mode").asText(),p::toString);
+        assertEquals("[\"合同流水\"]",contexts.get(3).at("/candidates/P3!8").toString());
+        assertEquals("来源1",p.at("/bindings/2/input").asText());
+        for(int i=3;i<14;i++)assertEquals(i<9?"来源2":"合同流水",p.at("/bindings/"+i+"/input").asText());
+    }
+    @Test void mixedSourcesAreRepairedOncePerPageWithoutTouchingTotalsOrSplit()throws Exception{
+        var ws=workspace(true,FIRST,MORE);
+        try(var book=new XSSFWorkbook(new ByteArrayInputStream(ws.layoutBytes()))){
+            book.cloneSheet(0);
+            try(var out=Files.newOutputStream(ws.layout())){book.write(out);}
+        }
+        var delivery=read(fill(MARKS));
+        delivery.putObject("split").put("from","S1").put("by","组");
+        var marks=delivery.withArray("fills");
+        ((ObjectNode)marks.get(0)).put("at","p1!$a$2").put("from","S2");
+        marks.addObject().put("at","P2!A2").put("from","S1").put("column","物料").put("mode","rows");
+        marks.addObject().put("at","P2!B2").put("from","S2").put("column","工时").put("mode","rows");
+        var p=run(ws,request(ws),DIRECT.replace("single","split"),
+                "{\"version\":1,\"detail\":\"保留一般加工\"}",delivery.toString(),"""
+            {"version":1,"rows":{"P1!2":"S1","P2!2":"S2"}}
+            """);
+        assertEquals("propose",p.path("mode").asText(),p::toString);
+        var repair=contexts.get(3);
+        assertFalse(repair.has("previous"));
+        assertFalse(repair.path("targets").has("P1!B3"));
+        assertEquals(2,repair.path("conflictingRows").size());
+        assertFalse(formats.get(3).path("properties").has("fills"));
+        assertEquals("组",p.at("/split/field").asText());
+        assertEquals(5,p.path("bindings").size());
+        for(int i=0;i<5;i++)assertEquals(i<3?"来源1":"来源2",p.at("/bindings/"+i+"/input").asText());
+        assertEquals("sum",p.at("/bindings/2/mode").asText());
+    }
+    @Test void ambiguousOrUnsupportedDetailSourcesFailWithAddressesAndNoPartialPatch()throws Exception{
+        var ws=workspace(true,FIRST,FIRST);
+        var delivery=read(fill(MARKS));
+        ((ObjectNode)delivery.at("/fills/1")).put("from","S2");
+        for(String answer:List.of("{\"version\":1,\"rows\":{\"P1!2\":\"\"}}",
+                "{\"version\":1,\"rows\":{\"P1!2\":\"S3\"}}",fill(MARKS))){
+            var p=run(ws,request(ws),DIRECT,delivery.toString(),answer);
+            assertEquals("DESIGN_INVALID",p.path("errorCode").asText());
+            assertFalse(p.has("bindings"));
+            for(String text:List.of("P1!A2","P1!B2","S1","S2","关联"))
+                assertTrue(p.path("trialError").asText().contains(text),p::toString);
+        }
+        var separate=workspace(true,"物料\nK1\n","工时\n2\n");
+        delivery.withArray("fills").remove(2);
+        var p=run(separate,request(separate),DIRECT,delivery.toString());
+        assertTrue(p.path("trialError").asText().contains("P1!B2"),p::toString);
+        assertFalse(p.has("bindings"));
+    }
     @Test void aConflictCanOnlyRewriteTheTwoAffectedCells()throws Exception{
         var ws=workspace(true,FIRST);
         var repeated=fill(MARKS.replace("物料","工时"));

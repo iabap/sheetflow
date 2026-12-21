@@ -1,5 +1,8 @@
 package com.sheetflow.excel;
 
+import org.apache.commons.compress.archivers.zip.ZipFile;
+import org.apache.commons.io.input.BoundedInputStream;
+import org.apache.poi.openxml4j.util.ZipArchiveThresholdInputStream;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.Row;
@@ -49,7 +52,7 @@ final class ExcelWorkbook {
     private ExcelWorkbook() {}
 
     private static final int DATA_MAX_PARTS = 512;
-    private static final int DATA_MAX_SHEETS = 64;
+    static final int DATA_MAX_SHEETS = 64;
     static final int DATA_MAX_COLS = 200;
     private static final Set<String> DANGEROUS_RELS = Set.of(
             "oleObject", "package", "control", "vbaProject", "externalLink",
@@ -61,6 +64,24 @@ final class ExcelWorkbook {
     static {org.apache.poi.util.IOUtils.setByteArrayMaxOverride(150_000_000);}
     static XSSFWorkbook openData(byte[] bytes) throws IOException {
         preflightData(bytes);
+        return checkedData(bytes);
+    }
+
+    static final class FormulaSizeException extends IllegalArgumentException {
+        FormulaSizeException() { super("含公式的工作簿过大，请先在 Excel 中粘贴为值或拆分文件"); }
+    }
+
+    static java.io.Closeable openTabular(byte[] bytes, List<TabularReader.Tab> tabs) throws IOException {
+        Limits limits = preflightData(bytes);
+        if (!limits.formulas && (limits.cells > 20_000 || limits.expanded > 4_000_000))
+            return StreamingXlsx.open(bytes, tabs);
+        // Formula evaluation requires the full POI object model. Reserve headroom for the app.
+        if (limits.formulas && Math.max(limits.cells * 1024L, limits.expanded * 8L) > Runtime.getRuntime().maxMemory() / 2)
+            throw new FormulaSizeException();
+        return checkedData(bytes);
+    }
+
+    private static XSSFWorkbook checkedData(byte[] bytes) throws IOException {
         var book=new XSSFWorkbook(new ByteArrayInputStream(bytes));
         try{
             checkShape(book,TabularReader.MAX_ROWS+100,DATA_MAX_SHEETS,DATA_MAX_COLS);
@@ -113,7 +134,7 @@ final class ExcelWorkbook {
      * charts, printer settings, cell hyperlinks) while strictly blocking XXE, zip bombs, path traversal,
      * VBA macros, OLE embeddings, ActiveX controls and external workbook links.
      */
-    private static void preflightData(byte[] bytes) throws IOException {
+    private static Limits preflightData(byte[] bytes) throws IOException {
         XMLInputFactory xml = XMLInputFactory.newDefaultFactory();
         xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -122,15 +143,16 @@ final class ExcelWorkbook {
         Limits limits = new Limits();
         limits.data = true;
         int maxPart = 150_000_000, maxExpanded = 300_000_000;
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes))) {
-            for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+        try (ZipFile zip = ZipFile.builder().setByteArray(bytes).get()) {
+            var entries = zip.getEntries();
+            while (entries.hasMoreElements()) {
+                var entry = entries.nextElement();
                 String name = entry.getName();
                 if (name == null || name.isBlank() || name.startsWith("/") || name.startsWith("\\")
                         || name.contains("..") || name.contains("\\")) {
                     throw new IOException("工作簿包含非法路径");
                 }
                 if (entry.isDirectory()) {
-                    zip.closeEntry();
                     continue;
                 }
                 String lower = name.toLowerCase(java.util.Locale.ROOT);
@@ -143,13 +165,16 @@ final class ExcelWorkbook {
                 }
                 if (entry.getSize() > maxPart) throw new IOException("工作簿单个部件解压超过上限");
                 int remaining = Math.min(maxPart, maxExpanded - limits.expanded);
-                byte[] part = zip.readNBytes(remaining + 1);
-                if (part.length > remaining) throw new IOException("工作簿解压超过上限");
-                limits.expanded += part.length;
-                if (isXmlDataPart(lower)) {
-                    inspectDataXml(xml, name, lower, part, limits);
+                try (var input = new ZipArchiveThresholdInputStream(zip.getInputStream(entry));
+                     var checked = new java.util.zip.CheckedInputStream(input, new java.util.zip.CRC32());
+                     var part = BoundedInputStream.builder().setInputStream(checked).setMaxCount(remaining + 1L).get()) {
+                    if (isXmlDataPart(lower)) inspectDataXml(xml, lower, part, limits);
+                    else part.transferTo(java.io.OutputStream.nullOutputStream());
+                    if (part.getCount() > remaining) throw new IOException("工作簿解压超过上限");
+                    if (part.getCount() != entry.getSize() || checked.getChecksum().getValue() != entry.getCrc())
+                        throw new IOException("工作簿部件损坏");
+                    limits.expanded += (int) part.getCount();
                 }
-                zip.closeEntry();
             }
         } catch (XMLStreamException e) {
             throw new IOException("工作簿 XML 非法", e);
@@ -157,6 +182,7 @@ final class ExcelWorkbook {
         if (!limits.xlsx || !seenLower.contains("[content_types].xml") || !seenLower.contains("xl/workbook.xml")) {
             throw new IOException("仅支持非宏标准 .xlsx 格式，不支持加密或损坏文件");
         }
+        return limits;
     }
 
     private static boolean isDangerousDataPart(String lower) {
@@ -171,13 +197,13 @@ final class ExcelWorkbook {
         return lower.endsWith(".xml") || lower.endsWith(".rels") || lower.endsWith(".vml");
     }
 
-    private static void inspectDataXml(XMLInputFactory factory, String name, String lower, byte[] part, Limits limits)
+    private static void inspectDataXml(XMLInputFactory factory, String lower, InputStream part, Limits limits)
             throws XMLStreamException, IOException {
-        XMLStreamReader reader = factory.createXMLStreamReader(new ByteArrayInputStream(part));
+        XMLStreamReader reader = factory.createXMLStreamReader(part);
         boolean sheet = lower.startsWith("xl/worksheets/") && lower.endsWith(".xml");
         boolean contentTypes = "[content_types].xml".equals(lower);
         boolean rels = lower.endsWith(".rels");
-        int nodes = 0, depth = 0, rows = 0;
+        int nodes = 0, depth = 0, rows = 0, column = 0;
         try {
             while (reader.hasNext()) {
                 int event = reader.next();
@@ -188,11 +214,18 @@ final class ExcelWorkbook {
                 if (event != XMLStreamConstants.START_ELEMENT) continue;
                 if (++nodes > 32_000_000 || ++depth > 64) throw new IOException("工作簿 XML 结构超过上限");
                 String tag = reader.getLocalName();
-                if (sheet && "c".equals(tag) && ++limits.cells > TabularReader.MAX_CELLS) {
-                    throw new IOException("工作簿单元格超过上限");
+                if (sheet && "f".equals(tag)) limits.formulas = true;
+                if (sheet && "c".equals(tag)) {
+                    if (++limits.cells > TabularReader.MAX_CELLS) throw new IOException("工作簿单元格超过上限");
+                    String ref = reader.getAttributeValue(null, "r");
+                    column = ref == null ? column + 1 : new org.apache.poi.ss.util.CellReference(ref).getCol() + 1;
+                    if (column < 1 || column > DATA_MAX_COLS) throw new IOException("工作表最大列数为 " + DATA_MAX_COLS);
                 }
-                if (sheet && "row".equals(tag) && ++rows > TabularReader.MAX_ROWS + 100) {
-                    throw new IOException("工作表行数超过上限");
+                if (sheet && "row".equals(tag)) {
+                    String row = reader.getAttributeValue(null, "r");
+                    int max = TabularReader.MAX_ROWS + 100;
+                    if (++rows > max || row != null && Integer.parseInt(row) > max) throw new IOException("工作表行数超过上限");
+                    column = 0;
                 }
                 if (contentTypes && "Override".equals(tag)) {
                     String partName = reader.getAttributeValue(null, "PartName");
@@ -381,6 +414,6 @@ final class ExcelWorkbook {
     private static final class Limits {
         private int expanded;
         private int cells;
-        private boolean xlsx,data;
+        private boolean xlsx,data,formulas;
     }
 }

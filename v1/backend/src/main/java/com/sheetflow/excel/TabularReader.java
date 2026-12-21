@@ -16,7 +16,7 @@ public final class TabularReader implements Closeable {
     }
     record Tab(String name,boolean hidden,Iterable<Record> rows) {}
     final List<Tab> tabs=new ArrayList<>();
-    private final Workbook book;
+    private final Closeable resource;
 
     public static void validate(String name,long size){
         if(name==null||name.length()>255||!name.matches("(?i).+[.](xlsx?|csv)")||size<=0||size>MAX_BYTES)
@@ -26,7 +26,7 @@ public final class TabularReader implements Closeable {
         validate(file.name(),file.bytes().length);
         String name=file.name().toLowerCase(Locale.ROOT);
         if(name.endsWith(".csv")){
-            book=null;
+            resource=null;
             String text=decode(file.bytes());
             String line=text.lines().filter(s->!s.isBlank()).findFirst().orElse("");
             char delimiter=!line.contains(",")&&line.contains("\t")?'\t':',';
@@ -35,8 +35,10 @@ public final class TabularReader implements Closeable {
         }
         var input=new ByteArrayInputStream(file.bytes());
         try{
-            book=name.endsWith(".xls")?new HSSFWorkbook(input):ExcelWorkbook.openData(file.bytes());
-        }catch(RuntimeException e){throw new IOException("无法读取工作簿，请检查文件格式",e);}
+            resource=name.endsWith(".xls")?new HSSFWorkbook(input):ExcelWorkbook.openTabular(file.bytes(),tabs);
+        }catch(ExcelWorkbook.FormulaSizeException e){throw e;}
+        catch(RuntimeException e){throw new IOException("无法读取工作簿，请检查文件格式",e);}
+        if(!(resource instanceof Workbook book))return;
         try{
             long count=0;
             for(int i=0;i<book.getNumberOfSheets();i++){
@@ -68,7 +70,7 @@ public final class TabularReader implements Closeable {
             }
         };
     }
-    public void close()throws IOException{if(book!=null)book.close();}
+    public void close()throws IOException{if(resource!=null)resource.close();}
 
     private static String decode(byte[] bytes)throws IOException{
         boolean bom=bytes.length>=3&&bytes[0]==(byte)0xef&&bytes[1]==(byte)0xbb&&bytes[2]==(byte)0xbf;

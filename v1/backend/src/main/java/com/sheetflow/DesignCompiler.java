@@ -296,6 +296,23 @@ final class DesignCompiler {
         if(!writable.contains(at)||keep.contains(at))throw new Invalid(path+".at","该目标未开放或被保护。请核对页码、空白格、合并位置和保留要求");
         return at;
     }
+    record DetailCell(int index,String at,String from,String column){}
+    static final class RowConflict extends Invalid {
+        final Map<String,List<DetailCell>> rows;
+        RowConflict(Map<String,List<DetailCell>> rows){
+            super("$.fills",describe(rows.values().iterator().next()));
+            this.rows=rows;
+        }
+        Invalid unresolved(String row){
+            return new Invalid(path,describe(rows.get(row)));
+        }
+        private static String describe(List<DetailCell> row){
+            var first=row.get(0);
+            var other=row.stream().filter(c->!c.from().equals(first.from())).findFirst().orElseThrow();
+            return first.at()+" 取自「"+first.from()+"」，"+other.at()+" 取自「"+other.from()
+                    +"」。同一明细行只能使用同一个处理结果。请指定该行的取值表。如果需要跨表取值，请说明按哪些列关联";
+        }
+    }
     ObjectNode delivery(Work work,ObjectNode data,boolean split)throws Invalid{
         var schema=DesignProtocol.delivery(work.tables().keySet(),hasLayout(),split);
         DesignProtocol.check(data,schema,"$");
@@ -322,7 +339,7 @@ final class DesignCompiler {
             throw new Invalid("$.outputs","输出表名称和顺序必须符合用户指定的 onlyOutputs");
         var bindings=patch.putArray("bindings");
         var seen=new HashSet<String>();
-        var rows=new HashMap<String,String>();
+        var rows=new LinkedHashMap<String,List<DetailCell>>();
         var repeated=new LinkedHashMap<List<String>,List<String>>();
         for(var mark:data.path("fills")){
             String path="$.fills["+bindings.size()+"]";
@@ -332,11 +349,11 @@ final class DesignCompiler {
             String cell=at.substring(sep+1),sheet=pages.get(Integer.parseInt(at.substring(1,sep))-1);
             String from=value(mark,"from"),mode=value(mark,"mode");
             var table=work.tables().get(from);
-            String field=table.model().resolve(value(mark,"column"),path+".column");
+            String column=table.model().visibleColumn(value(mark,"column"),path+".column");
+            String field=table.model().localColumn(column);
             if("rows".equals(mode)){
-                String band=at.substring(0,sep)+"!"+cell.replaceAll("[A-Z]","");
-                String first=rows.putIfAbsent(band,from);
-                if(first!=null&&!first.equals(from))throw new Invalid(path+".from","同一明细行只能使用同一个处理结果");
+                String band=at.replaceFirst("![A-Z]+","!");
+                rows.computeIfAbsent(band,k->new ArrayList<>()).add(new DetailCell(bindings.size(),at,from,column));
                 if(table.count()==0)throw new Invalid(path+".from","明细的取值表为 0 行");
             }
             if(!"first".equals(mode)&&targets.containsKey(at)){
@@ -347,6 +364,8 @@ final class DesignCompiler {
             bindings.addObject().put("sheet",sheet).put("cell",cell).put("input",table.input()).put("field",field).put("mode",mode);
             references.add(from);
         }
+        rows.values().removeIf(row->row.stream().allMatch(c->c.from().equals(row.get(0).from())));
+        if(!rows.isEmpty())throw new RowConflict(rows);
         if(!seen.containsAll(required)){
             var missing=new LinkedHashSet<>(required);
             missing.removeAll(seen);
