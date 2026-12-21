@@ -1,4 +1,6 @@
 <script setup>
+import {activeDraftCode,readActiveDraft,setActiveDraft,clearActiveDraft,appendDraftFiles,tagSavedFiles,
+  tagDraftFile,draftChat,formatDraftTime,meaningfulDraft} from './flowDrafts.js'
 import FlowTransfer from './FlowTransfer.vue'
 import {trialMemo} from './flowUploads.js'
 const previewOnce=trialMemo()
@@ -69,7 +71,158 @@ function downloadTemplate(){
 const layout=shallowRef(null),layoutOpen=ref(false),layoutInput=ref(null),layoutChanged=ref(false),requestId=ref(0)
 const snapshot=computed(()=>JSON.stringify(plan.value))
 const calculation=computed(()=>JSON.stringify(calculationPlan(plan.value)))
-const dirty=computed(()=>home.value?starting.value:!!base.value&&(visibility.value!==initialVisibility.value||notes.value!==initialNotes.value||layoutChanged.value||snapshot.value!==base.value||title.value!==baseName.value))
+const drafts=ref([]),draftId=ref(null),draftSavedAt=ref(null),draftSaving=ref(false),draftSynced=ref(true)
+const notesOrigin=ref('empty'),notesModel=ref(''),notesPlanKey=ref(''),summarizing=ref(false)
+const chatModelId=ref(null),pendingChat=shallowRef(null)
+const username=props.grants.user.username
+let draftTimer,draftRequest,editVersion=0,summaryVersion=0,pendingSummaryKey='',disposed=false
+let demoFileVersion=0,lastChatState=''
+const currentPlanKey=()=>executionKey(plan.value)+'|'+(layout.value?.file?.name||'')
+function stopSummary(){
+  summaryVersion++;summarizing.value=false;pendingSummaryKey=''
+}
+async function summarizeTemplate(force=false){
+  const key=currentPlanKey()
+  if(!force&&(notesOrigin.value==='manual'&&notes.value.trim()||summarizing.value&&pendingSummaryKey===key))return
+  const version=++summaryVersion
+  pendingSummaryKey=key;summarizing.value=true
+  try{
+    const result=await api.summarizeFlow({code:code.value,plan:snapshot.value,modelId:chatModelId.value,
+      layoutSheets:layout.value?.book?.sheets?.map(s=>s.name)||[]})
+    if(version!==summaryVersion||key!==currentPlanKey())return
+    notes.value=result.summary
+    notesOrigin.value='ai';notesModel.value=result.aiUsed?result.modelName:'';notesPlanKey.value=key
+  }catch(e){
+    if(version!==summaryVersion)return
+    if(e.status===401)emit('unauthorized',e.message)
+    else error.value='简介生成失败，可手动填写或重新总结。'
+  }finally{if(version===summaryVersion)stopSummary()}
+}
+function editNotes(){
+  stopSummary();notesOrigin.value='manual';notesModel.value=''
+}
+function resetDraft(){
+  clearTimeout(draftTimer);stopSummary()
+  draftId.value=null;draftSavedAt.value=null;draftSynced.value=true
+  chatModelId.value=null;pendingChat.value=null;lastChatState=''
+  notesOrigin.value='empty';notesModel.value='';notesPlanKey.value=''
+}
+function shouldSaveDraft(){
+  if(home.value||disposed||['init','open','save'].includes(busy.value))return false
+  if(!draftId.value&&examples[choice.value]&&!templateDirty.value&&fileVersion.value===demoFileVersion&&!referenceFile.value)return false
+  return meaningfulDraft({fileCount:totalFiles.value,layout:layout.value,reference:referenceFile.value,
+    plan:plan.value,choice:choice.value,assistant:assistant.value})
+}
+function draftChanged(immediate=false){
+  if(home.value||disposed||['init','open','save'].includes(busy.value))return
+  draftSynced.value=false;editVersion++
+  clearTimeout(draftTimer)
+  if(shouldSaveDraft())draftTimer=setTimeout(saveDraft,immediate?0:1200)
+}
+function chatChanged(state,immediate=false){
+  chatModelId.value=state.modelId||null
+  const serialized=JSON.stringify([readChat(chatKey.value),state])
+  if(lastChatState===serialized)return
+  lastChatState=serialized;pendingChat.value=state
+  draftChanged(immediate)
+}
+function saveDraft(){
+  clearTimeout(draftTimer)
+  if(home.value||disposed||busy.value==='save')return
+  if(draftRequest)return draftRequest.then(()=>{if(!draftSynced.value&&shouldSaveDraft())return saveDraft()})
+  if(error.value.startsWith('草稿保存失败。'))error.value=''
+  const version=editVersion
+  const files={sources:groups.value.map(group=>group.slice()),layout:layout.value?.file,reference:referenceFile.value}
+  const ui={section:section.value,index:index.value,view:view.value,layoutOpen:layoutOpen.value,assistant:assistant.value,
+    inspection:view.value==='inspect'?inspection.value:null,layoutChanged:layoutChanged.value,freshImport:freshImport.value,
+    notesOrigin:notesOrigin.value,notesModel:notesModel.value,modelId:chatModelId.value,
+    summaryCurrent:notesPlanKey.value===currentPlanKey(),previewIndex:current.value?.index||0}
+  const body=new FormData()
+  const metadata={code:code.value,title:title.value,baseRevision:revision.value,choice:choice.value,
+    description:notes.value,visibility:visibility.value,plan:snapshot.value,assistantOpen:assistant.value,
+    chat:draftChat(ui,readChat(chatKey.value),pendingChat.value)}
+  for(const [name,value] of Object.entries(metadata))body.set(name,value)
+  const template=saved.value[choice.value]
+  if(template)body.set('baseTemplateId',template.id)
+  appendDraftFiles(body,files,draftId.value)
+  draftSaving.value=true
+  draftRequest=api.saveFlowDraft(body,draftId.value).then(result=>{
+    tagSavedFiles(files,result)
+    draftId.value=result.id;draftSavedAt.value=result.updatedAt
+    draftSynced.value=editVersion===version
+    setActiveDraft(username,metadata.code,result.id)
+    const planAtSave=JSON.parse(metadata.plan)
+    const item={...metadata,id:result.id,updatedAt:result.updatedAt,sourceNames:planAtSave.sources.map(s=>s.name),
+      fileCount:files.sources.flat().length,stepCount:planAtSave.steps.length,hasLayout:!!files.layout,hasReference:!!files.reference}
+    delete item.plan;delete item.chat
+    drafts.value=[item,...drafts.value.filter(d=>d.id!==item.id)]
+  }).catch(e=>{
+    draftSynced.value=false
+    if(e.status===401)emit('unauthorized',e.message)
+    else error.value='草稿保存失败。'+e.message
+  }).finally(()=>{draftSaving.value=false;draftRequest=null})
+  return draftRequest
+}
+async function resumeDraft(id){
+  const draft=await api.flowDraft(code.value,id)
+  async function download(entry){
+    if(!entry)return null
+    return tagDraftFile(await api.flowDraftFile(code.value,id,entry.key,entry.name),id,entry.key)
+  }
+  const [sources,file,reference]=await Promise.all([
+    Promise.all(draft.files.sources.map(group=>Promise.all(group.map(download)))),
+    download(draft.files.layout),download(draft.files.reference)])
+  const original=file?{file,...await api.inspectLayout(code.value,file)}:null
+  const i=saved.value.findIndex(t=>t.id===draft.baseTemplateId)
+  const record=saved.value[i],ui=draft.chat?.ui||{}
+  resetDraft()
+  if(!exporting.value)job.value=null
+  assistant.value=false;seed.value='';requestId.value=0;session.value++;undo.value=null
+  deliveryOpen.value=false;treeOpen.value=false;inspection.value=null;proposed.value=null
+  choice.value=record?String(i):draft.baseTemplateId?'import':draft.choice
+  title.value=draft.title;revision.value=record?draft.baseRevision:0
+  baseName.value=record?.name||examples[choice.value]?.title||'未命名模板'
+  base.value=record?JSON.stringify(JSON.parse(record.definition)):choice.value==='import'?'{}':JSON.stringify(examples[choice.value]?.plan||blank())
+  initialVisibility.value=record?.visibility||'SHARED';visibility.value=draft.visibility
+  initialNotes.value=record?.description||'';notes.value=draft.description
+  notesOrigin.value=ui.notesOrigin||(notes.value?'manual':'empty');notesModel.value=ui.notesModel||''
+  plan.value=draft.plan;groups.value=sources;layout.value=original;referenceFile.value=reference
+  layoutChanged.value=!!ui.layoutChanged||!!record&&record.hasLayout!==!!original
+  initialPlan.value=ui.freshImport?snapshot.value:''
+  if(ui.summaryCurrent)notesPlanKey.value=currentPlanKey()
+  invalidate(true)
+  select(['sources','steps','outputs'].includes(ui.section)?ui.section:'sources',ui.index||0)
+  layoutOpen.value=!!original&&!!ui.layoutOpen
+  view.value=['edit','empty','final','graph'].includes(ui.view)?ui.view:'edit'
+  draftId.value=id;draftSavedAt.value=draft.updatedAt;draftSynced.value=true
+  setActiveDraft(username,code.value,id)
+  saveChat(chatKey.value,draft.chat?.chat||null)
+  pendingChat.value=draft.chat?.pending||null
+  chatModelId.value=pendingChat.value?.modelId||ui.modelId||draft.chat?.chat?.modelId||null
+  lastChatState=JSON.stringify([readChat(chatKey.value),pendingChat.value])
+  try{
+    if(sources.length&&sources.every(group=>group.length))await evaluate(ui.previewIndex||0)
+  }finally{
+    if(view.value==='final'&&!current.value?.workbook)view.value='edit'
+    assistant.value=!!draft.assistantOpen
+    await nextTick()
+    if(ui.view==='inspect'&&ui.inspection){
+      inspection.value=ui.inspection;view.value='inspect'
+      await nextTick()
+    }
+  }
+}
+function deleteDraft(id){
+  if(!confirm('永久删除这份草稿及其文件？'))return
+  run('delete',async()=>{
+    await api.deleteFlowDraft(code.value,id)
+    drafts.value=drafts.value.filter(d=>d.id!==id)
+    clearActiveDraft(username,code.value,id)
+  })
+}
+onBeforeUnmount(()=>{disposed=true;clearTimeout(draftTimer);stopSummary()})
+const templateDirty=computed(()=>!!base.value&&(visibility.value!==initialVisibility.value||notes.value!==initialNotes.value||layoutChanged.value||snapshot.value!==base.value||title.value!==baseName.value))
+const dirty=computed(()=>home.value?starting.value:templateDirty.value&&!draftSynced.value)
 const item=computed(()=>plan.value[section.value][index.value])
 const tables=computed(()=>[...plan.value.sources,...plan.value.steps.slice(0,section.value==='steps'?index.value:undefined)].map(t=>t.name))
 const resultFor=(result,key,i)=>key==='outputs'?result?.outputs[i]:result?.stages.find(s=>s.name===plan.value[key][i]?.name)
@@ -85,8 +238,13 @@ const readOnly=computed(()=>isUpgrade.value&&!saved.value[choice.value]?.canEdit
 const scopeLocked=computed(()=>isUpgrade.value&&!saved.value[choice.value]?.canManage)
 watch(scopeLocked,locked=>{if(locked)visibility.value=initialVisibility.value})
 const historical=computed(()=>isUpgrade.value&&saved.value.some(t=>t.name===baseName.value&&t.revision>revision.value))
-const canSave=computed(()=>!readOnly.value&&!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||dirty.value))
-const savedTitle=computed(()=>isUpgrade.value?'v'+revision.value:'新模板')
+const canSave=computed(()=>!readOnly.value&&!historical.value&&!busy.value&&isReady.value&&(!isUpgrade.value||templateDirty.value))
+const savedTitle=computed(()=>{
+  const version=isUpgrade.value?'v'+revision.value:'新模板'
+  if(draftSaving.value)return version+' · 保存中…'
+  if(draftSynced.value&&draftId.value)return '草稿已保存 '+formatDraftTime(draftSavedAt.value,true)
+  return version+(!draftSynced.value&&(draftId.value||templateDirty.value||totalFiles.value)?' · 未保存':'')
+})
 watch(dirty,v=>emit('dirty',v))
 watch(()=>executionKey(plan.value),()=>invalidate(),{flush:'sync'})
 function invalidate(reset=false){
@@ -182,7 +340,7 @@ function form(definition=snapshot.value){
   const body=new FormData()
   body.set('code',code.value);body.set('plan',definition)
   body.set('name',title.value||'未命名模板')
-  if(!dirty.value&&revision.value&&saved.value[choice.value])body.set('templateId',saved.value[choice.value].id)
+  if(!templateDirty.value&&revision.value&&saved.value[choice.value])body.set('templateId',saved.value[choice.value].id)
   if(layout.value)body.set('layout',layout.value.file)
   groups.value.forEach((files,i)=>files.forEach(file=>body.append('source'+i,file)))
   return body
@@ -203,12 +361,15 @@ function forgetChat(){
   history.replaceState({...history.state,flowChat:null},'')
 }
 watch([assistant,chatKey],()=>{
-  // Keep only a navigation pointer and import schema. Files, trials and proposals are never persisted.
+  // Navigation fallback for sessions without a saved draft.
   const flowChat=assistant.value&&!home.value?{code:code.value,id:saved.value[choice.value]?.id,choice:choice.value,
     user:props.grants.user.username,sources:choice.value==='import'?clone(plan.value.sources):undefined}:null
   history.replaceState({...history.state,flowChat},'')
 })
 const referenceFile=shallowRef(null),workspace=ref(null)
+watch([snapshot,title,visibility,notes,groups,layout,referenceFile,assistant,section,index,view,layoutOpen,()=>current.value?.index],
+  ()=>draftChanged(),{deep:true})
+watch([calculation,groups,layout,referenceFile],()=>{pendingChat.value=null;lastChatState=''},{deep:true,flush:'sync'})
 let generation=0
 function clearWorkspace(){
   generation++
@@ -270,7 +431,7 @@ const review=computed(()=>assistant.value?proposed.value:null)
 const changes=computed(()=>review.value?.changes||appliedReview.value?.changes||[])
 const previousStep=computed(()=>inspection.value?.type==='step'&&plan.value.steps.find(s=>s.name===inspection.value.name))
 const proposedSteps=computed(()=>review.value?.changes.filter(c=>c.type==='step'&&c.action!=='移除')||[])
-const context=computed(()=>({memory:editorMemory.value,locate,clearInspection,showReview,appliedReview:appliedReview.value,current:trialSummary(current.value),ensureWorkspace,forgetWorkspace,referenceFile:referenceFile.value,setReferenceFile:file=>{referenceFile.value=file},chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
+const context=computed(()=>({memory:editorMemory.value,pendingChat:pendingChat.value,chatModelId:chatModelId.value,chatChanged,locate,clearInspection,showReview,appliedReview:appliedReview.value,current:trialSummary(current.value),ensureWorkspace,forgetWorkspace,referenceFile:referenceFile.value,setReferenceFile:file=>{referenceFile.value=file},chatKey:chatKey.value,seed:seed.value,version:fileVersion.value,fieldEnums:fieldEnums.value,preview:previewProposal,
   imported:freshImport.value,trial,finalPreview,trialError:current.value?.error,hasPreview:!!current.value?.workbook,
   canTrial:!awaitingProposal.value&&!!groups.value.length&&groups.value.every(group=>group.length)}))
 function exportResult(){
@@ -315,6 +476,7 @@ async function evaluate(i=0){
 }
 function trial(){return run('trial',evaluate)}
 async function load(value){
+  resetDraft()
   referenceFile.value=null
   if(!exporting.value)job.value=null
   deliveryOpen.value=false;view.value='edit'
@@ -335,6 +497,7 @@ async function load(value){
   seed.value='';initialPlan.value='';assistant.value=false
   visibility.value=initialVisibility.value=record?.visibility||'SHARED'
   notes.value=initialNotes.value=record?.description||''
+  notesOrigin.value=notes.value?'manual':'empty'
   choice.value=value
   title.value=baseName.value=demo?.title||record?.name||'未命名模板'
   revision.value=record?.revision||0
@@ -342,16 +505,18 @@ async function load(value){
   base.value=snapshot.value;invalidate(true)
   select(demo?'outputs':'sources',0)
   layoutOpen.value=!!demo?.layout
-  if(demo)await evaluate()
+  if(demo){demoFileVersion=fileVersion.value;await evaluate()}
   if(value==='master'&&current.value?.workbook)await finalPreview()
 }
 async function open(codeValue){
-  const list=await api.flows(codeValue)
+  const [list,items]=await Promise.all([api.flows(codeValue),api.flowDrafts(codeValue)])
+  drafts.value=items
   saved.value=list;code.value=codeValue
   await load('home')
 }
 function begin({plan:next,groups:files,goal,ai,layout:original,reference,referenceFile:historyFile,sampleTitle}){
   run('import',async()=>{
+    resetDraft()
     saveChat(chatKeyFor('import'),null)
     choice.value='import';title.value=baseName.value=sampleTitle||(next.sources.length===1?next.sources[0].name:'合成工作簿')
     revision.value=0;visibility.value=initialVisibility.value='SHARED';notes.value=initialNotes.value=''
@@ -379,7 +544,11 @@ onMounted(()=>run('init',async()=>{
   const target=handoff.takeStudio()
   const resume=!target&&history.state?.flowChat
   const restore=resume&&resume.user===props.grants.user.username&&codes.value.includes(resume.code)
-  await open(target?.code||(restore?resume.code:codes.value[0]))
+  const activeCode=activeDraftCode(username)
+  await open(target?.code||(codes.value.includes(activeCode)?activeCode:restore?resume.code:codes.value[0]))
+  const activeId=!target&&readActiveDraft(username,code.value)
+  if(activeId&&drafts.value.some(d=>d.id===activeId))return resumeDraft(activeId)
+  if(activeId)clearActiveDraft(username,code.value,activeId)
   if(target?.id){
     const i=saved.value.findIndex(t=>t.id===target.id)
     if(i<0)throw Error('未找到该模板版本')
@@ -401,24 +570,30 @@ onMounted(()=>run('init',async()=>{
 }))
 function choose(event,isCode=false){
   const value=event.target.value
-  event.target.value=isCode?code.value:choice.value
+  event.target.value=isCode?code.value:draftId.value?'draft:'+draftId.value:choice.value
   switchTo(value,isCode)
 }
 function switchTo(value,isCode=false){
-  if(busy.value||dirty.value&&!confirm('切换会放弃当前草稿，继续吗？'))return false
+  if(busy.value||draftSaving.value||dirty.value&&!confirm('切换会放弃当前草稿，继续吗？'))return false
+  clearTimeout(draftTimer);stopSummary()
+  clearActiveDraft(username,code.value,draftId.value)
   forgetChat()
-  run('open',()=>isCode?open(value):load(value))
+  run('open',()=>isCode?open(value):value.startsWith('draft:')?resumeDraft(value.slice(6)):load(value))
   return true
 }
 function showHome(){return home.value||switchTo('home')}
 defineExpose({showHome})
 function openSave(){
-  beforeSave.value={title:title.value,notes:notes.value,visibility:visibility.value}
+  beforeSave.value={title:title.value,notes:notes.value,visibility:visibility.value,
+    origin:notesOrigin.value,model:notesModel.value,key:notesPlanKey.value}
   error.value=''
   saveModal.value.showModal()
+  if(!notes.value.trim()||notesOrigin.value==='ai'&&notesPlanKey.value!==currentPlanKey())summarizeTemplate()
 }
 function cancelSave(){
   if(busy.value)return
+  stopSummary()
+  notesOrigin.value=beforeSave.value.origin;notesModel.value=beforeSave.value.model;notesPlanKey.value=beforeSave.value.key
   title.value=beforeSave.value.title
   notes.value=beforeSave.value.notes
   visibility.value=beforeSave.value.visibility
@@ -428,13 +603,19 @@ function cancelSave(){
   beforeSave.value=null
 }
 function save(){
-  if(!canSave.value||!title.value.trim()||(isUpgrade.value&&!changeNote.value.trim()))return
+  if(summarizing.value||!canSave.value||!title.value.trim()||(isUpgrade.value&&!changeNote.value.trim()))return
   return run('save',async()=>{
+    clearTimeout(draftTimer)
+    await draftRequest
     const body=form()
+    if(draftId.value)body.set('draftId',draftId.value)
     body.set('name',title.value);body.set('base',isUpgrade.value?revision.value:0)
     body.set('changeNote',changeNote.value.trim())
     body.set('visibility',visibility.value);body.set('description',notes.value)
     const v=await api.flowSave(body)
+    clearActiveDraft(username,code.value,draftId.value)
+    drafts.value=drafts.value.filter(d=>d.id!==draftId.value)
+    draftId.value=null;draftSavedAt.value=null;draftSynced.value=true
     initialVisibility.value=visibility.value
     initialNotes.value=notes.value=notes.value.trim()||(isUpgrade.value?initialNotes.value:'')
     changeNote.value=''
@@ -443,7 +624,8 @@ function save(){
     const previousKey=chatKey.value
     revision.value=v.revision;base.value=snapshot.value;baseName.value=title.value
     layoutChanged.value=false
-    saved.value=await api.flows(code.value)
+    const [templates,items]=await Promise.all([api.flows(code.value),api.flowDrafts(code.value)])
+    saved.value=templates;drafts.value=items
     choice.value=String(saved.value.findIndex(t=>t.name===title.value&&t.revision===v.revision))
     if(previousKey!==chatKey.value){
       saveChat(chatKey.value,readChat(previousKey))
@@ -528,6 +710,8 @@ function apply(proposal){
   undo.value.applied=snapshot.value
   requestId.value=0;seed.value=''
   finalPreview()
+  if(notesOrigin.value!=='manual')summarizeTemplate()
+  nextTick(()=>draftChanged(true))
 }
 function revert(){
   if(snapshot.value!==undo.value.applied&&!confirm('撤回到助手修改前的草稿，覆盖之后的手动修改？'))return
@@ -542,20 +726,23 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
 <section class="studio panel" :class="{home}">
   <header class="bar">
     <div class="title">
-      <button v-if="!home" class="link back" :disabled="!!busy" @click="showHome">← 新建任务</button>
+      <button v-if="!home" class="link back" :disabled="!!busy||draftSaving" @click="showHome">← 新建任务</button>
       <b v-else>新建任务</b>
-      <select v-if="codes.length>1" :value="code" :disabled="!!busy" aria-label="模板主体" @change="choose($event,true)"><option v-for="c in codes" :key="c">{{c}}</option></select>
+      <select v-if="codes.length>1" :value="code" :disabled="!!busy||draftSaving" aria-label="模板主体" @change="choose($event,true)"><option v-for="c in codes" :key="c">{{c}}</option></select>
       <template v-if="!home">
         <span class="divider-line" aria-hidden="true"></span>
         <input class="template-name" v-model.trim="title" aria-label="模板名称" placeholder="模板名称" maxlength="80" :disabled="!!busy">
-        <span class="revision" :class="{dirty}">{{savedTitle}}{{dirty?' · 未保存':''}}</span>
+        <span class="revision" :class="{dirty}">{{savedTitle}}</span>
       </template>
       <span :class="{'template-switcher':!home}">
         <span v-if="!home" class="switcher-label" aria-hidden="true">切换<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m2.5 4.5 3.5 3.5 3.5-3.5"/></svg></span>
-        <select aria-label="打开模板" :value="choice" :disabled="!!busy" @change="choose">
+        <select aria-label="打开模板" :value="draftId?'draft:'+draftId:choice" :disabled="!!busy||draftSaving" @change="choose">
           <option value="home">导入文件或打开模板</option>
           <option v-if="choice==='import'" value="import" disabled>已导入的文件</option>
           <option value="blank">＋ 空白模板</option>
+          <optgroup v-if="drafts.length" label="草稿">
+            <option v-for="d in drafts" :key="d.id" :value="'draft:'+d.id">{{d.title||'未命名草稿'}} · 草稿</option>
+          </optgroup>
           <optgroup label="内置示例"><option v-for="(demo,key) in examples" :value="key" :key="key">{{demo.title}}</option></optgroup>
           <optgroup v-if="saved.length" label="已保存的模板"><option v-for="(v,i) in saved" :key="i" :value="String(i)">{{v.name}} · v{{v.revision}}</option></optgroup>
         </select>
@@ -568,6 +755,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
         <FlowIcon name="sparkle"/>模板助手
       </button>
       <button :disabled="!!busy||!code" @click="trial"><FlowIcon name="trial"/>{{busy==='trial'?'试算中…':'运行试算'}}</button>
+      <button :disabled="!!busy||draftSaving" @click="saveDraft">保存草稿</button>
       <button :disabled="!canSave" @click="openSave"><FlowIcon name="save"/>{{isUpgrade?'升版保存':'保存模板'}}</button>
       <button :disabled="!!busy" :aria-pressed="deliveryOpen" @click="deliveryOpen=!deliveryOpen"><FlowIcon name="settings"/>导出设置</button>
       <button class="primary" :disabled="!!busy||exporting||!isReady" @click="exportResult"><FlowIcon name="download"/>{{plan.split?'导出 ZIP':'导出 Excel'}}</button>
@@ -589,9 +777,13 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
       </label>
       <small v-if="visibility==='RESTRICTED'&&!scopeLocked">保存后可在「使用模板 → 权限设置」选择成员。</small>
       <label>模板简介
-        <input v-model="notes" maxlength="200" :disabled="!!busy" placeholder="例如：导入底稿与 FBL5N 明细自动核对并批量生成询证函">
+        <textarea v-model="notes" maxlength="400" rows="3" @input="editNotes" :disabled="!!busy" placeholder="概括数据来源、加工规则与输出内容"></textarea>
         <small>显示在模板市场卡片上{{isUpgrade?'，留空会沿用上一版简介':''}}</small>
       </label>
+      <div class="summary-actions">
+        <small role="status">{{summarizing?'正在用 AI 总结…':notesOrigin==='manual'?'手动编辑':notesOrigin==='ai'?(notesModel?'由 '+notesModel+' AI 总结':'本地规则概括'):''}}</small>
+        <button type="button" class="link" :disabled="!!busy||summarizing" @click="summarizeTemplate(true)">AI 重新总结</button>
+      </div>
       <label>{{isUpgrade?'版本变更说明（必填）':'版本变更说明'}}
         <textarea v-model="changeNote" :required="isUpgrade" maxlength="500" rows="4" :disabled="!!busy"
           :placeholder="isUpgrade?'请说明本次调整的规则、字段或版式':'例如：初始版本，完成基础加工与模板标注'"></textarea>
@@ -599,7 +791,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
       <p v-if="error" role="alert" class="problem">{{error}}</p>
       <footer>
         <button type="button" :disabled="!!busy" @click="cancelSave">取消</button>
-        <button class="primary" :disabled="!canSave||!title.trim()||(isUpgrade&&!changeNote.trim())">
+        <button class="primary" :disabled="summarizing||!canSave||!title.trim()||(isUpgrade&&!changeNote.trim())">
           {{isUpgrade?'确认升版至 v'+(revision+1):'确认发布 v1'}}
         </button>
       </footer>
@@ -607,7 +799,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
   </dialog>
   <div v-if="!home&&notice" class="notice" role="status">{{notice}}</div>
   <div v-if="!home&&readOnly" class="notice" role="status">你没有此模板的编辑权限。请修改上方模板名称，另存为新模板。</div>
-  <div v-else-if="!home&&revision&&saved[choice]&&!dirty" class="notice" role="status">
+  <div v-else-if="!home&&revision&&saved[choice]&&!templateDirty" class="notice" role="status">
     <span v-if="historical">当前为历史版本 v{{revision}}。可修改名称另存，或前往「使用模板」对比并回滚。</span>
     <span v-else>已保存 v{{revision}}，可前往「使用模板」日常执行。</span>
     <button class="link" :disabled="!!busy" @click="handoff.toRunner({code,id:saved[choice].id})">去使用模板</button>
@@ -622,7 +814,8 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
   </div>
   <FlowDelivery :rules="rules" v-if="!home&&plan.split" :configure="deliveryOpen" :plan="plan" :fields="fields" :layout="!!layout" :result="current" :busy="!!busy"
     @preview="previewFile" @trial="trial" @single="single"/>
-  <FlowStart v-if="home&&code" :key="session" :code="code" :saved="saved" :busy="busy" @dirty="starting=$event"
+  <FlowStart v-if="home&&code" :key="session" :code="code" :saved="saved" :drafts="drafts" :busy="busy"
+    @resume="switchTo('draft:'+$event)" @delete-draft="deleteDraft" @dirty="starting=$event"
     @open="switchTo" @begin="begin" @unauthorized="emit('unauthorized',$event)"/>
   <div v-else-if="code" class="workspace" :class="{withAgent:assistant}" :style="{'--assistant-width':assistantWidth+'px'}">
     <button class="tree-toggle" :aria-expanded="treeOpen" :disabled="!!busy" aria-controls="design-outline" @click="treeOpen=!treeOpen">
@@ -793,6 +986,9 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
 .save-modal label{gap:6px;font-weight:550}
 .save-modal label :is(input,textarea,select,small){font-weight:400}
 .save-modal textarea{font:inherit;font-weight:400;resize:vertical;padding:10px;border:1px solid var(--border-input);border-radius:6px}
+.summary-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:-12px}
+.summary-actions small{color:var(--green)}
+.studio .bar{flex-wrap:wrap}
 .save-modal footer{display:flex;justify-content:flex-end;gap:8px;padding-top:16px;border-top:var(--edge)}
 .preserve{background:var(--soft);color:var(--green);padding:10px 12px;border-radius:7px}
 @media(prefers-reduced-motion:no-preference){.save-modal[open]{animation:appear .16s ease-out}}

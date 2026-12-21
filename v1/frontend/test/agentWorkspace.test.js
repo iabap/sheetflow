@@ -76,5 +76,31 @@ test('legacy trial errors and failed trace steps do not show repair instructions
   assert.match(trialMessage(raw),/分组列为空/)
   assert.doesNotMatch(traceLine({title:'核对分文件',status:'error',summary:raw}),/SPLIT_|不要将/)
   assert.doesNotMatch(trialMessage('SPLIT_KEYS: 请检查 split.keys'),/split|SPLIT/)
+  for(const issue of ['INVALID_NUMBER: bindings[1] 求和列包含空值或非数字','GROUP_INVALID_NUMBER: steps[2].metrics[0].field']){
+    assert.match(trialMessage(issue),/非数字/)
+    assert.doesNotMatch(trialMessage(issue),/[a-zA-Z_]/)
+  }
   assert.equal(trialMessage('第 3 步的公式找不到「金额」'),'第 3 步的公式找不到「金额」')
+})
+
+test('rounds and incremental checks stay distinct from full trials',()=>{
+  const steps=['inspect_column_profile','inspect_key_relationship','inspect_template_sheet','dry_run_steps','reflect','backtrack','reflect']
+    .map((tool,i)=>({tool,round:i+1,status:'done'}))
+  assert.equal(traceLine(steps[0]),'✓ 第 1 轮 · 检查列类型与空值')
+  assert.match(traceLine(steps[1]),/关联键匹配率/)
+  assert.match(traceLine(steps[2]),/模板工作表/)
+  assert.match(traceLine({...steps[3],summary:'2 项提示'}),/加工步骤 · 2 项提示/)
+  const summary=traceSummary(steps,false)
+  assert.match(summary,/7 轮调用/)
+  assert.match(summary,/加工试算 1 次 · 复核 2 次 · 回退 1 次/)
+  assert.doesNotMatch(summary,/通过|已自动修正/)
+  assert.doesNotMatch(traceLine({...steps[0],round:0}),/第 0 轮/)
+})
+
+test('step repair diagnostics keep only the Chinese advice',()=>{
+  for(const code of ['DIVISION_BY_ZERO','INVALID_DATE','FORMULA_UNSUPPORTED','FORMULA_CALC_ERROR','JOIN_RIGHT_DUPLICATE','JOIN_RIGHT_EMPTY','JOIN_LEFT_DUPLICATE','JOIN_CONFIRMATION']){
+    const message=trialMessage(code+': steps[2].arg 秘密文件.csv 隐私客户甲 13912345678')
+    assert.match(message,/核对/)
+    assert.doesNotMatch(message,/[A-Za-z0-9_]|秘密|隐私/)
+  }
 })

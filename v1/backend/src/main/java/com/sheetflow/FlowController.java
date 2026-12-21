@@ -194,6 +194,19 @@ class FlowController {
     }
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private FlowFileStore fileStore;
+    @org.springframework.beans.factory.annotation.Autowired
+    private FlowDraftService drafts;
+
+    record SummaryRequest(String code,String plan,Long modelId,List<String> layoutSheets){}
+    @PostMapping("/summarize")
+    FlowAssistant.Summary summarize(Authentication actor,@RequestBody SummaryRequest req){
+        access.requirePublisher(actor,req.code());
+        check(req.plan()!=null,"请选择模板方案");
+        var parsed=parse(req.plan());
+        check(parsed!=null&&parsed.sources()!=null&&parsed.steps()!=null&&parsed.outputs()!=null,"模板方案不完整");
+        check(req.layoutSheets()==null||req.layoutSheets().size()<=256&&req.layoutSheets().stream().allMatch(s->s!=null&&s.length()<=80),"版式工作表无效");
+        return assistant.summarize(parsed,req.layoutSheets(),req.modelId(),access.actorId(actor));
+    }
 
     @PostMapping("/uploads")
     Object upload(Authentication actor,@RequestParam String code,@RequestParam String kind,
@@ -626,9 +639,10 @@ class FlowController {
     public Object save(Authentication actor,@RequestParam String code,@RequestParam String plan,
                        @RequestParam String name,@RequestParam int base,
                        @RequestParam(defaultValue="SHARED") String visibility,@RequestParam(defaultValue="") String description,
-                       @RequestParam(defaultValue="") String changeNote,
+                       @RequestParam(defaultValue="") String changeNote,@RequestParam(required=false) String draftId,
                        @RequestParam MultiValueMap<String,MultipartFile> files) throws IOException {
         access.requirePublisher(actor,code);
+        if(draftId!=null&&!draftId.isBlank())FlowDraftService.uuid(draftId);
         description=description.strip();
         changeNote=changeNote.strip();
         check(SCOPES.contains(visibility)&&description.length()<=400,"请核对可见范围和说明（最多 400 字）");
@@ -666,6 +680,7 @@ class FlowController {
         audit.record(actor,code,"TEMPLATE_SAVE",name,"v"+(base+1)+" "+visibility);
         db.update("INSERT INTO flow_template(subject_id,name,revision,definition,created_by,layout_xlsx,visibility,description,change_note,owner_by) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 id,name,base+1,plan,access.username(actor),template==null?null:template.clean(),visibility,description,changeNote,owner);
+        if(draftId!=null&&!draftId.isBlank())drafts.delete(actor,code,draftId);
         return Map.of("revision",base+1);
     }
     @org.springframework.beans.factory.annotation.Autowired

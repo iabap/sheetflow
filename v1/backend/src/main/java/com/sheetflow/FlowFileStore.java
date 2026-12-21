@@ -83,7 +83,7 @@ class FlowFileStore {
         }
     }
 
-    synchronized String store(String user,String code,String kind,MultipartFile file)throws IOException{
+    static void validate(String kind,MultipartFile file){
         String name=file.getOriginalFilename();
         long size=file.getSize();
         if(name==null||name.isBlank()||name.length()>255||size<=0||size>50*MB)throw new IllegalArgumentException("文件无效或超过上限");
@@ -94,6 +94,11 @@ class FlowFileStore {
                 throw new IllegalArgumentException("参考文件格式或大小无效");}
             default -> throw new IllegalArgumentException("文件用途无效");
         }
+    }
+
+    synchronized String store(String user,String code,String kind,MultipartFile file)throws IOException{
+        validate(kind,file);
+        long size=file.getSize();
         clean();
         long total=size,own=size;
         int count=1;

@@ -15,15 +15,18 @@ final class ReferenceProcesses {
     private final Set<String> direct=new HashSet<>();
     private long budget=1_500_000;
     private int rowCount;
-    ReferenceProcesses(Map<String,List<List<String>>> samples,Map<String,Boolean> targets){
+    private final long deadline;
+    ReferenceProcesses(Map<String,List<List<String>>> samples,Map<String,Boolean> targets,long deadline){
+        this.deadline=deadline;
         for(var entry:samples.entrySet()){
             var seq=entry.getValue();
-            if(new HashSet<>(seq).size()<2||seq.stream().flatMap(Collection::stream).allMatch(String::isBlank))continue;
+            if((seq.size()>1&&new HashSet<>(seq).size()<2)||seq.stream().flatMap(Collection::stream).allMatch(String::isBlank))continue;
             expected.computeIfAbsent(new Expected(targets.get(entry.getKey()),seq),k->new ArrayList<>()).add(entry.getKey());
         }
     }
     private boolean more()throws InterruptedIOException{
         if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+        if(System.nanoTime()>=deadline)budget=-1;
         return (budget-=rowCount)>=0;
     }
     private boolean record(String id,String key,String column,String mode,String fn,
@@ -32,8 +35,8 @@ final class ReferenceProcesses {
         if(matches==null)return false;
         for(String at:matches){
             var list=rules.computeIfAbsent(at,k->new LinkedHashSet<>());
-            if(list.size()>=2&&list.stream().filter(c->c.path("from").asText().equals(id)&&c.path("by").asText().equals(key))
-                    .limit(2).count()==2)continue;
+            if(list.size()>=3&&list.stream().filter(c->c.path("from").asText().equals(id)&&c.path("by").asText().equals(key))
+                    .limit(3).count()==3)continue;
             var candidate=JsonNodeFactory.instance.objectNode().put("at",at).put("from",id).put("by",key)
                     .put("mode",mode).put("column",column).put("fn",fn).put("checkedFiles",seq.size());
             if(other!=null)candidate.put(property,other);
@@ -53,20 +56,25 @@ final class ReferenceProcesses {
         }
         return value==null?"0":display(value);
     }
-    void check(String id,String key,SourceProfiler.SourceStats source,List<List<Map<String,Object>>> groups,
-               Set<String> checked)throws InterruptedIOException{
-        direct.addAll(checked);
-        if(expected.isEmpty()||groups.size()<2||budget<=0)return;
-        rowCount=groups.stream().mapToInt(List::size).sum();
+    private List<String> numericColumns(String key,SourceProfiler.SourceStats source,List<List<Map<String,Object>>> groups)
+            throws InterruptedIOException{
         var numbers=new ArrayList<String>();
         for(var column:source.columns())if("number".equals(column.kind())&&!key.equals(column.name())){
-            if(!more())return;
+            if(!more())break;
             String name=column.name();
             if(groups.stream().flatMap(Collection::stream).allMatch(r->{
                 String value=display(r.get(name));
                 return !value.isBlank()&&value.length()<=48;
             }))numbers.add(name);
         }
+        return numbers;
+    }
+    void check(String id,String key,SourceProfiler.SourceStats source,List<List<Map<String,Object>>> groups,
+               Set<String> checked)throws InterruptedIOException{
+        direct.addAll(checked);
+        if(expected.isEmpty()||budget<=0)return;
+        rowCount=groups.stream().mapToInt(List::size).sum();
+        var numbers=numericColumns(key,source,groups);
         if(rowCount>groups.size()){
             // A repeated detail key must explain the whole ordered key column before
             // attempting per-key totals. Equal min and max are ambiguous and withheld.
@@ -114,21 +122,47 @@ final class ReferenceProcesses {
                 }
             }
         }
+        calculations(id,key,groups,numbers,null,"","");
+    }
+    // Evaluate only the band supporting this ordering. Keep tentative results
+    // separate until the sort has independent corroboration.
+    Map<String,Set<ObjectNode>> sortedCalculations(String id,String key,SourceProfiler.SourceStats source,
+            List<List<Map<String,Object>>> groups,Set<String> band,String sortBy,String order)throws InterruptedIOException{
+        rowCount=groups.stream().mapToInt(List::size).sum();
+        var numbers=numericColumns(key,source,groups);
+        return calculations(id,key,groups,numbers,band,sortBy,order);
+    }
+    void accept(Map<String,Set<ObjectNode>> sorted,Set<String> mapped){
+        direct.addAll(mapped);
+        sorted.forEach((at,items)->rules.computeIfAbsent(at,k->new LinkedHashSet<>()).addAll(items));
+    }
+    private Map<String,Set<ObjectNode>> calculations(String id,String key,List<List<Map<String,Object>>> groups,
+            List<String> numbers,Set<String> band,String sortBy,String order)throws InterruptedIOException{
+        var sorted=new LinkedHashMap<String,Set<ObjectNode>>();
+        if(expected.isEmpty())return sorted;
         for(String column:numbers)for(String arg:numbers)if(!column.equals(arg)){
             for(String fn:List.of("sub","add","mul")){
                 if(!fn.equals("sub")&&column.compareTo(arg)>0)continue;
-                if(!more())return;
+                if(!more())return sorted;
                 var series=groups.stream().map(g->g.stream().map(r->{
                     var a=decimal(r,column);
                     var b=decimal(r,arg);
                     return display(switch(fn){case "add"->a.add(b);case "sub"->a.subtract(b);default->a.multiply(b);});
                 }).toList()).toList();
-                record(id,key,column,"calc",fn,"arg",arg,true,series);
+                if(band==null)record(id,key,column,"calc",fn,"arg",arg,true,series);
+                else for(String at:expected.getOrDefault(new Expected(true,series),List.of()))if(band.contains(at)){
+                    var list=sorted.computeIfAbsent(at,k->new LinkedHashSet<>());
+                    if(list.size()<3)list.add(JsonNodeFactory.instance.objectNode().put("at",at).put("from",id)
+                            .put("by",key).put("column",column).put("mode","calc").put("arg",arg).put("fn",fn)
+                            .put("sortBy",sortBy).put("order",order).put("checkedFiles",groups.size()));
+                }
             }
         }
+        return sorted;
     }
     void write(ObjectNode result){
         var out=result.putArray("processCandidates");
+        var conflicts=result.putArray("ambiguousCandidates");
         if(budget<0){result.put("partial",true);return;}
         int ambiguous=0;
         var names=result.path("filenameCandidate");
@@ -138,8 +172,15 @@ final class ReferenceProcesses {
             var candidates=entry.getValue().stream().filter(rule->!names.path("from").equals(rule.path("from"))
                     ||names.path("by").equals(rule.path("by"))).toList();
             if(candidates.isEmpty())continue;
-            if(candidates.size()!=1){ambiguous++;continue;}
-            if(out.size()>=16){result.put("partial",true);break;}
+            if(candidates.size()!=1){
+                ambiguous++;
+                if(conflicts.size()<4){
+                    var options=conflicts.addObject().put("at",entry.getKey()).putArray("options");
+                    candidates.stream().limit(3).forEach(options::add);
+                }else result.put("partial",true);
+                continue;
+            }
+            if(out.size()>=16){result.put("partial",true);continue;}
             out.add(candidates.get(0));
         }
         if(ambiguous>0)result.put("ambiguousProcesses",ambiguous);

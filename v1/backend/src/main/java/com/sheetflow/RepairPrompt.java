@@ -2,6 +2,7 @@ package com.sheetflow;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
+import com.sheetflow.excel.FlowEngine;
 import com.sheetflow.excel.FlowEngine.*;
 import java.io.IOException;
 import java.util.*;
@@ -15,10 +16,106 @@ final class RepairPrompt {
     private static final Set<String> FUNCTIONS=Set.of("sum","max","min","count","avg","first","last","rows","serial",
             "eq","ne","in","notIn","contains","empty","notEmpty","gt","gte","lt","lte","oneToOne","oneToMany",
             "manyToOne","manyToMany","asc","desc","numAsc","numDesc","add","sub","mul","div","concat","coalesce");
-    private static String name(String text){
-        if(text.length()>160)return "";
+    static String safeName(String text){
+        if(text==null||text.length()>160)return "";
         String clean=text.replaceAll("[\\p{Cc}\\p{Cf}]","").strip();
-        return clean.length()<=80&&!clean.matches(".*(@|[0-9]{7,}|公司|电话[:：]).*")?clean:"";
+        return clean.length()<=80&&!clean.matches("(?i).*(@|[0-9]{7,}|公司|电话[:：]|[.](?:xlsx?|xlsm|csv)(?:$|[.])).*")?clean:"";
+    }
+    static final String NUMBER_GUIDE="数值错误的 steps 和 bindings 路径按合并后方案从 0 开始，failedStep、stage、column 从 1 开始。遇到 numberIssue 时先核对列、运算和用户已指定的筛选。blankRows 是空白行数，nonNumericRows 是非空的非数字行数，其中 cleanableRows 可清理。不得擅自删行、填零或改变合计口径。若列和规则正确，保留原规则，提示用户核对原表，有可清理值时建议开启数值格式清理。";
+    // The engine identifies the actual operand. Never infer it from a filename, row or quoted value.
+    static ObjectNode numberFailure(FlowEngine engine,Preview preview,int index){
+        var failure=engine.failedNumber();
+        var step=failure.step();
+        String field=failure.field(),path="steps["+index+"]";
+        var result=JsonNodeFactory.instance.objectNode().put("failedStep",index+1);
+        if(field==null)return result.put("errorCode","INVALID_NUMBER")
+                .put("error","INVALID_NUMBER: "+path+".arg 固定值不是有效数字，请核对常量格式或比较方式");
+        String code="INVALID_NUMBER";
+        if("group".equals(step.op())){
+            code="GROUP_INVALID_NUMBER";
+            for(int i=0;i<step.metrics().size();i++){
+                var metric=step.metrics().get(i);
+                if(field.equals(metric.field())&&Set.of("sum","avg","min","max").contains(metric.fn())){
+                    path+=".metrics["+i+"].field";
+                    break;
+                }
+            }
+        }else if("subtotal".equals(step.op()))path+=".match["+step.match().indexOf(field)+"]";
+        else path+=field.equals(step.field())?".field":".arg";
+        return counts(result,preview,step.input(),field,engine.numberIssue(step.input(),field),code,path);
+    }
+    static ObjectNode sumFailure(Plan plan,Preview preview,InvalidSum invalid){
+        int index=plan.bindings().indexOf(invalid.binding);
+        var result=JsonNodeFactory.instance.objectNode().put("failedBinding",index);
+        counts(result,preview,invalid.binding.input(),invalid.binding.field(),invalid.counts,
+                "INVALID_NUMBER","bindings["+index+"] 求和列");
+        if(plan.split()!=null)result.withObject("/numberIssue").put("scope","failedGroup");
+        return result;
+    }
+    private static ObjectNode counts(ObjectNode result,Preview preview,String input,String field,NumberIssue stats,String code,String path){
+        var detail=result.putObject("numberIssue").put("totalRows",stats.totalRows()).put("blankRows",stats.blankRows())
+                .put("nonNumericRows",stats.nonNumericRows()).put("cleanableRows",stats.cleanableRows());
+        for(int i=0;i<preview.stages().size();i++){
+            var stage=preview.stages().get(i);
+            if(!stage.name().equals(input))continue;
+            int column=stage.fields().indexOf(field);
+            if(column>=0){
+                detail.put("stage",i+1).put("column",column+1);
+                if(field.equals(safeName(field)))detail.put("field",field);
+            }
+            break;
+        }
+        String summary="共 "+stats.totalRows()+" 行，空白 "+stats.blankRows()+" 行，非数字 "+stats.nonNumericRows()+" 行";
+        if(stats.cleanableRows()>0){
+            summary+="，其中可清理 "+stats.cleanableRows()+" 行";
+            detail.put("hint","如需清理数值格式，请提示用户开启该选项或核对原表。");
+        }
+        return result.put("errorCode",code).put("error",code+": "+path+" 包含空值或非数字（"+summary+"）。请核对取值列与用户指定的筛选，不要自行删行或填零");
+    }
+    // Use the actual merged step and its input schema, never a name parsed from a row error.
+    static String stepIssue(Plan plan,Preview preview,int index){
+        var step=plan.steps().get(index);
+        String prefix=step.name()+" · ",raw=preview.error();
+        if(!raw.startsWith(prefix))return null;
+        String reason=raw.substring(prefix.length()),path="steps["+index+"]";
+        int origin=reason.lastIndexOf(" 行附近 · ");
+        if(origin>=0&&Set.of("calc","filter","if").contains(step.op()))
+            reason=reason.substring(origin+" 行附近 · ".length());
+        if("calc".equals(step.op())&&reason.startsWith("除数为零"))
+            return "DIVISION_BY_ZERO: "+path+".arg 除数为零，请核对分母与已确认的处理规则，不要删行或填零";
+        if(reason.startsWith("「"+step.field()+"」包含无效日期")){
+            for(var stage:preview.stages())if(stage.name().equals(step.input())){
+                int n=stage.fields().indexOf(step.field());
+                if(n>=0)return "INVALID_DATE: "+path+".field 输入表第 "+(n+1)+" 列包含无效日期，请核对日期列和格式";
+            }
+        }
+        if("join".equals(step.op())){
+            String hint="，请用 inspect_key_relationship 核对两侧键和基数，禁止擅自展开、去重或删行";
+            if(reason.startsWith("右表关联键重复"))return "JOIN_RIGHT_DUPLICATE: "+path+".match 右表关联键重复"+hint;
+            if(reason.startsWith("右表关联键为空"))return "JOIN_RIGHT_EMPTY: "+path+".match 右表关联键为空"+hint;
+            if(reason.startsWith("左表存在重复匹配"))return "JOIN_LEFT_DUPLICATE: "+path+".keys 左表存在重复匹配"+hint;
+        }
+        if("formula".equals(step.op())){
+            String hint="，可按原口径拆为 calc、if 或用户已确认的 filter";
+            if(reason.contains("公式不支持")||reason.startsWith("请用 [列名]"))
+                return "FORMULA_UNSUPPORTED: "+path+".arg 公式不支持"+hint;
+            if(reason.contains("公式计算错误")||reason.contains("公式错误")||reason.contains("无法计算"))
+                return "FORMULA_CALC_ERROR: "+path+".arg 公式计算错误"+hint;
+        }
+        return null;
+    }
+    static String stepAdvice(String code){
+        return switch(code){
+            case "DIVISION_BY_ZERO" -> "除数为零，请核对分母并说明零值的处理规则";
+            case "INVALID_DATE" -> "日期列含无效日期，请核对取值列和日期格式";
+            case "FORMULA_UNSUPPORTED" -> "公式不支持，请提供等价的计算规则";
+            case "FORMULA_CALC_ERROR" -> "公式计算错误，请核对引用列和计算条件";
+            case "JOIN_RIGHT_DUPLICATE" -> "右表关联键重复，请确认唯一匹配方式";
+            case "JOIN_RIGHT_EMPTY" -> "右表关联键为空，请补充匹配依据";
+            case "JOIN_CONFIRMATION" -> "多对多关联会重复明细，请确认各组的分配规则";
+            case "JOIN_LEFT_DUPLICATE" -> "左表存在重复匹配，请确认关联列与匹配方式";
+            default -> null;
+        };
     }
     static String formulaIssue(Plan plan,Preview preview,int index){
         var step=plan.steps().get(index);
@@ -27,7 +124,7 @@ final class RepairPrompt {
         if(!missing.matches())return null;
         // A bracketed token could be a value. Only repeat a name independently
         // observed in the workbook schema. Never quote a stage name or formula.
-        String field=name(missing.group(1));
+        String field=safeName(missing.group(1));
         boolean known=!field.isEmpty()&&preview.stages().stream().anyMatch(s->s.fields().contains(field));
         String reference=known?"「"+field+"」":"第 "+missing.group(2)+" 个列引用";
         String issue="FORMULA_MISSING_COLUMN: 第 "+(index+1)+" 步公式的"+reference+"在输入表中找不到";
@@ -36,7 +133,7 @@ final class RepairPrompt {
             if(!stage.name().equals(step.input()))continue;
             int sources=plan.sources().size();
             String input=i<sources?"第 "+(i+1)+" 张源表":"第 "+(i+1-sources)+" 步的结果";
-            var columns=stage.fields().stream().map(RepairPrompt::name).filter(s->!s.isEmpty()).limit(8).toList();
+            var columns=stage.fields().stream().map(RepairPrompt::safeName).filter(s->!s.isEmpty()).limit(8).toList();
             return issue+"。请核对"+input+(columns.isEmpty()?"":"，可用列有 "+String.join("、",columns)+(stage.fields().size()>columns.size()?" 等":""));
         }
         return issue;
@@ -44,7 +141,7 @@ final class RepairPrompt {
     private static ArrayNode names(JsonNode list){
         var result=JsonNodeFactory.instance.arrayNode();
         if(list.isArray())for(var item:list){
-            String value=name(item.asText(""));
+            String value=safeName(item.asText(""));
             if(item.isTextual()&&!value.isEmpty())result.add(value);
             if(result.size()==64)break;
         }
@@ -53,7 +150,7 @@ final class RepairPrompt {
     private static ObjectNode columns(JsonNode map,Set<String> stages){
         var result=JsonNodeFactory.instance.objectNode();
         map.fields().forEachRemaining(e->{
-            String key=name(e.getKey());
+            String key=safeName(e.getKey());
             if(stages.contains(key)&&e.getValue().isArray()&&result.size()<56)result.set(key,names(e.getValue()));
         });
         return result;
@@ -61,7 +158,7 @@ final class RepairPrompt {
     private static ObjectNode item(JsonNode source,boolean nested){
         var result=JsonNodeFactory.instance.objectNode();
         for(String key:List.of("name","input","right","field","as","sheet")){
-            String value=name(source.path(key).asText(""));
+            String value=safeName(source.path(key).asText(""));
             if(!value.isBlank())result.put(key,value);
         }
         String op=source.path("op").asText("");
@@ -76,7 +173,7 @@ final class RepairPrompt {
         if(source.path("keys").isObject()){
             var keys=result.putObject("keys");
             source.get("keys").fields().forEachRemaining(e->{
-                String stage=name(e.getKey()),field=name(e.getValue().asText(""));
+                String stage=safeName(e.getKey()),field=safeName(e.getValue().asText(""));
                 if(!stage.isEmpty()&&!field.isEmpty()&&keys.size()<56)keys.put(stage,field);
             });
         }
@@ -118,6 +215,14 @@ final class RepairPrompt {
     static String errorCode(String description){
         String prefix=description.split(":",2)[0];
         if(prefix.matches("[a-zA-Z0-9_]+"))return prefix.toUpperCase(Locale.ROOT);
+        if(description.contains("除数为零"))return "DIVISION_BY_ZERO";
+        if(description.contains("包含无效日期"))return "INVALID_DATE";
+        if(description.contains("公式不支持"))return "FORMULA_UNSUPPORTED";
+        if(description.contains("公式计算错误")||description.contains("公式错误"))return "FORMULA_CALC_ERROR";
+        if(description.contains("右表关联键重复"))return "JOIN_RIGHT_DUPLICATE";
+        if(description.contains("右表关联键为空"))return "JOIN_RIGHT_EMPTY";
+        if(description.contains("左表存在重复匹配"))return "JOIN_LEFT_DUPLICATE";
+        if(description.contains("包含空值或非数字")||description.contains("不是有效数字"))return "INVALID_NUMBER";
         if(description.contains("公式"))return description.contains("模板")?"LAYOUT_FORMULA_CELL":"FORMULA_INVALID";
         if(description.contains("合并区域"))return "LAYOUT_MERGED_CELL";
         if(description.contains("明细"))return "LAYOUT_DETAIL_INVALID";
@@ -171,21 +276,7 @@ final class RepairPrompt {
             return "SUBTOTAL_COLUMNS: subtotal 会插入分组小计行，keys、match、field 必须是互不重叠的列。若用户只要明细和一个合计格，请移除 subtotal，逐行格和合计格引用同一份处理后的明细，合计格直接用 mode=sum";
         if(text.contains("拆分字段")&&text.contains("存在空值"))return "SPLIT_EMPTY: 拆分字段存在空值，请检查发生空值的取值表、表尾非明细行及关联未命中行。不要将其他表的列名加入本表";
         if(text.contains("流水分组列不能为空"))return "LEDGER_EMPTY_KEY: 流水分组列不能为空，请检查关联后未匹配的记录；如仅保留匹配行，按关联后能识别匹配的列筛选，再排序并计算流水";
-        if(text.contains("包含空值或非数字")){
-            var steps=failed.path("steps");
-            for(int i=0;i<steps.size();i++){
-                var step=steps.path(i);
-                if(!"group".equals(step.path("op").asText()))continue;
-                var metrics=step.path("metrics");
-                for(int n=0;n<metrics.size();n++){
-                    var metric=metrics.path(n);
-                    if(!Set.of("sum","max","min","avg").contains(metric.path("fn").asText()))continue;
-                    var field=metric.path("field");
-                    if(field.isTextual()&&text.contains("「"+field.asText()+"」包含空值或非数字"))
-                        return "GROUP_INVALID_NUMBER: steps["+i+"].metrics["+n+"].field 的输入包含空值或非数字。核对是否需要汇总，检查用户指定的筛选是否已应用到本步输入，不要自行删行或填零";
-                }
-            }
-        }
+        if(text.contains("包含空值或非数字"))return legacyNumber(text,failed);
         if(text.contains("找不到列「")){
             // Return a path in the submitted schema, never an arbitrary workbook string.
             for(String section:List.of("steps","bindings","outputs")){
@@ -213,6 +304,52 @@ final class RepairPrompt {
         if(text.contains("请指定 1–"))return "INVALID_KEYS: 请选择有效的字段列表";
         for(String reason:REASONS)if(text.contains(reason))return reason;
         return "TRIAL_FAILED: 请检查工作簿格式及步骤参数类型";
+    }
+    // Older browser retries have only a text diagnostic. Use the last quoted operand
+    // and a known step prefix. Ambiguous matches cannot justify a specific path.
+    private static String legacyNumber(String text,ObjectNode failed){
+        String prefix=text.substring(0,text.lastIndexOf("包含空值或非数字"));
+        var steps=failed.path("steps");
+        int named=-1;
+        for(int i=0;i<steps.size();i++){
+            String name=steps.path(i).path("name").asText("");
+            if(!name.isEmpty()&&text.startsWith(name+" · "))named=i;
+        }
+        var paths=new LinkedHashSet<String>();
+        for(int i=0;i<steps.size();i++){
+            if(named>=0&&i!=named)continue;
+            var step=steps.path(i);
+            String op=step.path("op").asText(""),path="steps["+i+"]";
+            if("group".equals(op)){
+                var metrics=step.path("metrics");
+                for(int n=0;n<metrics.size();n++){
+                    var metric=metrics.path(n);
+                    if(Set.of("sum","max","min","avg").contains(metric.path("fn").asText())&&quoted(prefix,metric.path("field"))){
+                        paths.add(path+".metrics["+n+"].field");
+                        break;
+                    }
+                }
+            }else if("subtotal".equals(op)){
+                var match=step.path("match");
+                for(int n=0;n<match.size();n++)if(quoted(prefix,match.path(n)))paths.add(path+".match["+n+"]");
+            }else if(Set.of("ledger","reconcile","sort","calc","filter","if").contains(op)){
+                if(quoted(prefix,step.path("field")))paths.add(path+".field");
+                else if(Set.of("calc","filter","if").contains(op)&&(prefix.endsWith("「比较值」")||quoted(prefix,step.path("arg"))))
+                    paths.add(path+".arg");
+            }
+        }
+        var bindings=failed.path("bindings");
+        if(named<0)for(int i=0;i<bindings.size();i++){
+            var mark=bindings.path(i);
+            if("sum".equals(mark.path("mode").asText())&&quoted(prefix,mark.path("field")))paths.add("bindings["+i+"]");
+        }
+        if(paths.size()!=1)return "INVALID_NUMBER: 输入包含空值或非数字，请核对运算列和固定值";
+        String path=paths.iterator().next();
+        String code=path.contains(".metrics[")?"GROUP_INVALID_NUMBER":"INVALID_NUMBER";
+        return code+": "+path+" 的输入包含空值或非数字，请核对列、固定值和已确认的筛选，不要自行删行或填零";
+    }
+    private static boolean quoted(String prefix,JsonNode field){
+        return field.isTextual()&&prefix.endsWith("「"+field.asText()+"」");
     }
     static String build(JsonNode state)throws IOException{
         var repair=state.path("repair");

@@ -19,7 +19,8 @@ public record WorkbookView(List<Page> sheets, @JsonInclude(JsonInclude.Include.N
     public record Page(String name, List<Integer> widths, List<Line> lines, boolean truncated) {}
     public record Line(int height, List<Value> cells) {}
     public record Value(String address, String text, String note, int across, int down,
-                        String align, int size, boolean bold, String borders) {}
+                        String align, int size, boolean bold, String borders, boolean wrapText,
+                        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean blank) {}
 
     public static WorkbookView create(byte[] template, boolean jxls, int rows, boolean markup) throws IOException {
         if (rows != 0 && rows != 1 && rows != 3) throw new IOException("样张行数无效");
@@ -114,7 +115,8 @@ public record WorkbookView(List<Page> sheets, @JsonInclude(JsonInclude.Include.N
                         note == null ? "" : note.getString().getString(),
                         span == null ? 1 : span.getLastColumn() - j + 1,
                         span == null ? 1 : Math.min(height, span.getLastRow() + 1) - i,
-                        alignment, font.getFontHeightInPoints(), font.getBold(), borders));
+                        alignment, font.getFontHeightInPoints(), font.getBold(), borders, style.getWrapText(),
+                        cell == null || cell.getCellType() == CellType.BLANK));
             }
             lines.add(new Line(Math.round(row == null ? sheet.getDefaultRowHeightInPoints() : row.getHeightInPoints()), values));
         }

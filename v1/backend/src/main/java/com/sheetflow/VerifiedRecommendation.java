@@ -96,7 +96,7 @@ final class VerifiedRecommendation {
             JsonNode rule=null;
             for(String name:List.of("mappingCandidates","processCandidates"))for(var item:ref.path(name)){
                 if(!at.equals(item.path("at").asText()))continue;
-                if(rule!=null||item.path("checkedFiles").asInt()!=count)return List.of();
+                if(item.path("filtered").asBoolean()||item.has("sortBy")||rule!=null||item.path("checkedFiles").asInt()!=count)return List.of();
                 rule=item;
             }
             if(rule==null||result.size()==2)return List.of();

@@ -20,6 +20,7 @@ class FlowRunnerTest {
     @Autowired MockMvc mvc;
     @MockBean JdbcTemplate db;
     @MockBean FlowAssistant assistant;
+    @MockBean FlowDraftService drafts;
     @MockBean SerialService serials;
     @MockBean FlowRunService runs;
     @MockBean FlowJobService jobs;

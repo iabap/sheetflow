@@ -123,6 +123,80 @@ public final class SourceProfiler {
         }
         return checks;
     }
+    public record ColumnProfile(String name,String kind,int totalRows,int nonEmptyCount,int blankCount,
+                                int distinctCount,boolean hasLeadingZeros,boolean hasWhitespacePadding,List<String> codeEnums){}
+    private static boolean category(String field){
+        return field.matches("(?i).*(类别|类型|状态|标志|币种|货币|方向|分类|过账代码|type|status|category|currency)")
+                &&!field.matches("(?i).*(name|note|address|phone|mobile|mail|amount|price|contact|customer|account|user|id|key).*");
+    }
+    public static boolean safeCode(String field,String value){
+        if(!value.matches("[A-Za-z0-9_/-]{1,16}")||field.matches("(?i).*(客户|姓名|名称|电话|手机|邮箱|地址|备注|金额|余额|账号|编号|合同|身份证|name|phone|email|note|amount|customer|mobile).*"))return false;
+        boolean ledger=field.matches("(?i).*(科目|account( code)?)");
+        return (category(field)||ledger)&&value.replaceAll("[^0-9]","").length()<(ledger?11:6);
+    }
+    public static List<ColumnProfile> columns(FlowEngine engine,Sample stage,List<String> fields){
+        var rows=engine.profileRows(stage.name());
+        var result=new ArrayList<ColumnProfile>();
+        for(var field:fields){
+            if(!stage.fields().contains(field))throw new IllegalArgumentException();
+            boolean zeros=false,padding=false,date=true,number=true;
+            var distinct=new HashSet<String>();
+            int count=0;
+            for(var row:rows){
+                engine.checkCancelled();
+                String value=display(row.get(field)),trimmed=value.strip();
+                padding|=!trimmed.equals(value);
+                if(trimmed.isEmpty())continue;
+                count++;
+                distinct.add(value);
+                zeros|=trimmed.length()>1&&trimmed.charAt(0)=='0'&&Character.isDigit(trimmed.charAt(1));
+                date&=DATE.matcher(trimmed).matches();
+                number&=NUMBER.matcher(trimmed).matches();
+            }
+            // Only original categorical fields already approved by the engine's
+            // low-cardinality and sensitive-header checks can supply codes.
+            var codes=stage.enums().getOrDefault(field,List.of());
+            if(codes.size()>12||codes.stream().anyMatch(v->!safeCode(field,v)))codes=List.of();
+            result.add(new ColumnProfile(field,count==0?"empty":date?"date":number?"number":"text",
+                    stage.count(),count,stage.count()-count,distinct.size(),zeros,padding,codes));
+        }
+        return result;
+    }
+    private record Keys(int rows,int blanks,Map<List<String>,Integer> counts){
+        boolean unique(){return counts.size()==rows-blanks;}
+        int matched(Keys other){
+            return counts.entrySet().stream().filter(e->other.counts.containsKey(e.getKey())).mapToInt(Map.Entry::getValue).sum();
+        }
+        double rate(int matches){return rows==0?0:100.0*matches/rows;}
+    }
+    private static Keys keys(FlowEngine engine,Sample stage,List<String> fields){
+        if(!stage.fields().containsAll(fields))throw new IllegalArgumentException();
+        var counts=new HashMap<List<String>,Integer>();
+        int blanks=0;
+        for(var row:engine.profileRows(stage.name())){
+            engine.checkCancelled();
+            var key=fields.stream().map(f->display(row.get(f))).toList();
+            if(key.stream().anyMatch(String::isBlank))blanks++;
+            else counts.merge(key,1,Integer::sum);
+        }
+        return new Keys(stage.count(),blanks,counts);
+    }
+    private static List<String> normalized(List<String> key){
+        return key.stream().map(s->s.strip().replaceFirst("^0+(?!$)","")).toList();
+    }
+    public record Relationship(int leftRows,int rightRows,int leftBlankKeys,int rightBlankKeys,
+            int leftDistinctKeys,int rightDistinctKeys,int leftMatchedRows,double leftMatchRate,
+            int rightMatchedRows,double rightMatchRate,String inferredRelation,long formatMismatchCount){}
+    public static Relationship relationship(FlowEngine engine,Sample left,List<String> leftKeys,Sample right,List<String> rightKeys){
+        var a=keys(engine,left,leftKeys);
+        var b=keys(engine,right,rightKeys);
+        int l=a.matched(b),r=b.matched(a);
+        var normalizedRight=new HashSet<List<String>>();
+        for(var key:b.counts.keySet())normalizedRight.add(normalized(key));
+        long mismatches=a.counts.keySet().stream().filter(k->!b.counts.containsKey(k)&&normalizedRight.contains(normalized(k))).count();
+        return new Relationship(a.rows,b.rows,a.blanks,b.blanks,a.counts.size(),b.counts.size(),l,a.rate(l),r,b.rate(r),
+                (a.unique()?"one":"many")+(b.unique()?"ToOne":"ToMany"),mismatches);
+    }
     public static Profile profile(Plan plan,List<List<Upload>> inputs){
         var engine=new FlowEngine(()->Thread.currentThread().isInterrupted());
         var samples=readSources(engine,plan,inputs);
@@ -147,9 +221,7 @@ public final class SourceProfiler {
                     numeric=numeric&&NUMBER.matcher(v).matches();
                 }
                 List<String> enums=List.of();
-                boolean accountCol=f.matches("(?i).*(科目|account).*");
-                if(s.enums().containsKey(f)&&(accountCol||(f.matches("(?i).*(类别|类型|状态|标志|币种|货币|方向|分类|过账代码|type|status|category|currency)")
-                        &&s.enums().get(f).stream().noneMatch(v->v.matches(".*[0-9]{6,}.*")))))enums=s.enums().get(f);
+                if(s.enums().containsKey(f)&&s.enums().get(f).stream().allMatch(v->safeCode(f,v)))enums=s.enums().get(f);
                 columns.add(new ColumnStats(f,n==0?"empty":date?"date":numeric?"number":"text",n,distinct.size(),
                         s.count()==0?0:100.0*(s.count()-n)/s.count(),enums));
                 if(n>0&&singles.size()<maxKeys&&!f.matches(".*(金额|余额|单价|数量).*"))singles.add(key(engine,s,keys.size()+1,List.of(f)));

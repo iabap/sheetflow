@@ -322,7 +322,7 @@ class TemplateDesignTest {
                 }
             };
             var result=ask(ws,answered(ws,"按班组分文件"),client);
-            assertEquals(1,client.focused);
+            assertEquals(Set.of("组号","bare","姓名").contains(supplied)?1:2,client.focused,supplied);
             if(Set.of("组号","bare").contains(supplied)){
                 assertEquals("组号",result.at("/split/keys/来源2").asText(),result.toString());
                 assertEquals(suggestion.get("bindings"),result.get("bindings"));
@@ -427,6 +427,137 @@ class TemplateDesignTest {
         assertFalse(trial.path("ok").asBoolean());
         assertEquals("GROUP_INVALID_NUMBER",trial.path("errorCode").asText(),trial.toString());
         assertTrue(trial.path("error").asText().contains("steps[1].metrics[1].field"));
+        assertEquals(1,trial.at("/numberIssue/nonNumericRows").asInt(),trial.toString());
+        assertEquals(0,trial.at("/numberIssue/cleanableRows").asInt(),trial.toString());
+    }
+    @Test void bindingSumAndCleanableNumberFailuresExposeAnonymousStatsForSelfCorrection()throws Exception{
+        var ws=workspace(b->{
+            var s=b.createSheet("日报");
+            line(s,1,"组别","金额");
+            line(s,3,"合计","");
+        },"组别,金额\nA,¥100\nB,\nC,隐私客户甲");
+        var suggestion=proposed("日报","来源1","A2 组别","B3 金额 sum");
+        var trial=tools.new Session(ws).execute("test_plan",suggestion.toString());
+        ReferenceComparatorTest.safe(trial.toString());
+        assertFalse(trial.path("ok").asBoolean());
+        assertEquals("INVALID_NUMBER",trial.path("errorCode").asText(),trial.toString());
+        assertEquals(1,trial.path("failedBinding").asInt(),trial.toString());
+        assertTrue(trial.path("error").asText().contains("bindings[1]"),trial.toString());
+        assertEquals(3,trial.at("/numberIssue/totalRows").asInt(),trial.toString());
+        assertEquals(1,trial.at("/numberIssue/blankRows").asInt(),trial.toString());
+        assertEquals(2,trial.at("/numberIssue/nonNumericRows").asInt(),trial.toString());
+        assertEquals(1,trial.at("/numberIssue/cleanableRows").asInt(),trial.toString());
+    }
+    @Test void nonGroupStepNumericFailureExposesExactFieldAndAnonymousCounts()throws Exception{
+        var ws=workspace(b->line(b.createSheet("日报"),1,"组别","金额"),
+                "组别,金额\nA,10\nB,\nC,隐私客户甲");
+        var suggestion=proposed("日报","调整","A2 组别","B2 调整后");
+        var calc=suggestion.putArray("steps").addObject().put("name","调整").put("op","calc")
+                .put("input","来源1").put("field","金额").put("fn","add").put("arg","1").put("constant",true).put("as","调整后");
+        var trial=tools.new Session(ws).execute("test_plan",suggestion.toString());
+        ReferenceComparatorTest.safe(trial.toString());
+        assertFalse(trial.path("ok").asBoolean());
+        assertEquals("INVALID_NUMBER",trial.path("errorCode").asText(),trial.toString());
+        assertEquals(1,trial.path("failedStep").asInt(),trial.toString());
+        assertTrue(trial.path("error").asText().contains("steps[0].field"),trial.toString());
+        assertEquals(3,trial.at("/numberIssue/totalRows").asInt(),trial.toString());
+        assertEquals(1,trial.at("/numberIssue/blankRows").asInt(),trial.toString());
+        assertEquals(1,trial.at("/numberIssue/nonNumericRows").asInt(),trial.toString());
+        assertEquals(0,trial.at("/numberIssue/cleanableRows").asInt(),trial.toString());
+        calc.put("arg","secret@example.com");
+        var argTrial=tools.new Session(ws).execute("test_plan",suggestion.toString());
+        ReferenceComparatorTest.safe(argTrial.toString());
+        assertEquals("INVALID_NUMBER",argTrial.path("errorCode").asText(),argTrial.toString());
+        assertTrue(argTrial.path("error").asText().contains("steps[0].arg"));
+        assertFalse(argTrial.has("numberIssue"),"固定值不能冒充列统计");
+    }
+    @Test void mergedPlanUsesActualOperandEvenWhenAColumnIsNamedComparisonValue()throws Exception{
+        var original=workspace(b->line(b.createSheet("日报"),1,"组别","金额"),
+                "组别,金额,比较值,摘要\nA,1,隐私客户甲,说明\nB,2,3,记录");
+        var base=json.valueToTree(original.basePlan());
+        ((ObjectNode)base).putArray("steps").addObject().put("name","前置").put("input","来源1")
+                .put("op","sort").put("field","比较值").put("fn","asc");
+        var ws=new AgentWorkspaceService.Workspace("id","actor","A",json.treeToValue(base,Plan.class),
+                original.sources(),original.layout(),null,null,0,Instant.now(),Instant.now());
+        for(String op:List.of("filter","if","calc","ledger","subtotal","sort")){
+            var patch=json.createObjectNode();
+            var step=patch.putArray("steps").addObject().put("name","计算").put("input","前置").put("op",op);
+            String path=switch(op){
+                case "filter","if","calc" -> {
+                    step.put("field","金额").put("arg","比较值").put("constant",false).put("fn",op.equals("calc")?"add":"gt");
+                    if(!op.equals("filter"))step.put("as","结果");
+                    if(op.equals("if"))step.put("yes","是").put("no","否");
+                    yield "arg";
+                }
+                case "subtotal" -> {
+                    step.put("field","摘要").putArray("keys").add("组别");
+                    step.putArray("match").add("金额").add("比较值");
+                    yield "match[1]";
+                }
+                case "ledger" -> {
+                    step.put("field","比较值").put("arg","摘要").putArray("keys").add("组别");
+                    yield "field";
+                }
+                default -> {step.put("field","比较值").put("fn","numAsc");yield "field";}
+            };
+            for(String tool:List.of("dry_run_steps","test_plan")){
+                var trial=tools.new Session(ws).execute(tool,patch.toString());
+                ReferenceComparatorTest.safe(trial.toString());
+                assertEquals("INVALID_NUMBER",trial.path("errorCode").asText(),op+trial);
+                assertEquals(2,trial.path("failedStep").asInt());
+                assertTrue(trial.path("error").asText().contains("steps[1]."+path),trial.toString());
+                assertEquals(2,trial.at("/numberIssue/stage").asInt());
+                assertEquals("比较值",trial.at("/numberIssue/field").asText());
+                assertEquals(1,trial.at("/numberIssue/nonNumericRows").asInt());
+            }
+            if(op.equals("filter")){
+                step.put("constant",true);
+                var trial=tools.new Session(ws).execute("dry_run_steps",patch.toString());
+                ReferenceComparatorTest.safe(trial.toString());
+                assertTrue(trial.path("error").asText().contains("steps[1].arg"));
+                assertFalse(trial.has("numberIssue"));
+            }
+        }
+    }
+    @Test void sensitiveHeadersUseColumnPositionsAndLegacyDiagnosticsNeverEchoErrorFragments()throws Exception{
+        var ws=workspace(b->line(b.createSheet("明细"),1,"金额"),
+                "金额,secret@example.com,秘密文件.xlsx\n1,隐私客户甲,13912345678");
+        var patch=json.createObjectNode();
+        var steps=patch.putArray("steps");
+        steps.addObject().put("op","sort").put("name","排序").put("input","来源1")
+                .put("field","secret@example.com").put("fn","numDesc");
+        var trial=tools.new Session(ws).execute("dry_run_steps",patch.toString());
+        ReferenceComparatorTest.safe(trial.toString());
+        assertFalse(trial.path("numberIssue").has("field"));
+        assertEquals(2,trial.at("/numberIssue/column").asInt());
+
+        steps.addObject().put("op","calc").put("name","核算").put("field","金额").put("arg","secret@example.com");
+        var legacy=RepairPrompt.description("核算 · 秘密文件「金额」包含空值或非数字 · 「secret@example.com」包含空值或非数字",patch);
+        ReferenceComparatorTest.safe(legacy);
+        assertTrue(legacy.contains("steps[1].arg"),legacy);
+    }
+    @Test void inheritedSameNameSumsIdentifyActualBindingAndFailingPartition()throws Exception{
+        var original=workspace(b->line(b.createSheet("日报"),1,"金额","金额二"),
+                "组,金额\nA,1\nHT-X773,2","组,金额\nA,5\nHT-X773,隐私客户甲\nHT-X773,￥3");
+        var bindings=List.of(new FlowLayout.Binding("日报","A2","来源1","金额","sum"),
+                new FlowLayout.Binding("日报","B2","来源2","金额","sum"));
+        var base=new Plan(original.basePlan().sources(),List.of(),original.basePlan().outputs(),"",bindings);
+        var ws=new AgentWorkspaceService.Workspace("id","actor","A",base,original.sources(),original.layout(),
+                null,null,0,Instant.now(),Instant.now());
+        for(boolean split:List.of(false,true)){
+            var patch=json.createObjectNode();
+            patch.putArray("outputs").addObject().put("sheet","来源1").put("input","来源1");
+            if(split)patch.putObject("split").put("input","来源1").put("field","组");
+            var trial=tools.new Session(ws).execute("test_plan",patch.toString());
+            ReferenceComparatorTest.safe(trial.toString());
+            assertEquals("INVALID_NUMBER",trial.path("errorCode").asText(),trial.toString());
+            assertEquals(1,trial.path("failedBinding").asInt());
+            assertTrue(trial.path("error").asText().contains("bindings[1]"));
+            assertEquals(2,trial.at("/numberIssue/stage").asInt());
+            assertEquals(split?2:3,trial.at("/numberIssue/totalRows").asInt());
+            assertEquals(2,trial.at("/numberIssue/nonNumericRows").asInt());
+            assertEquals(1,trial.at("/numberIssue/cleanableRows").asInt());
+        }
     }
     @Test void identicalTotalsAreFlaggedForReviewWithoutAssumingACategoryFilter()throws Exception{
         var ws=workspace(b->{
@@ -514,7 +645,7 @@ class TemplateDesignTest {
             assertFalse(result.toString().contains("重复问题"));
         }
     }
-    @Test void malformedFormatGetsOnePrivateRetryAndSourceNameEchoesAreHarmless()throws Exception{
+    @Test void malformedFormatGetsTwoPrivateRetriesAndSourceNameEchoesAreHarmless()throws Exception{
         var ws=workspace(b->line(b.createSheet("抬头"),1,"{{仓库}}"),"仓库,品名\n甲,电机");
         var req=request(ws);
         req.withObject("/state").put("forcePropose",true);
@@ -535,7 +666,7 @@ class TemplateDesignTest {
                 }
             };
             var result=ask(ws,req,client);
-            assertEquals(2,client.calls);
+            assertEquals(validSecond?2:3,client.calls);
             assertTrue(result.path("questions").isEmpty());
             assertTrue(result.path("sources").isEmpty());
             assertEquals(validSecond,result.path("mode").asText().equals("propose"));
@@ -793,6 +924,38 @@ class TemplateDesignTest {
             assertEquals("100",page.getRow(1).getCell(2).getStringCellValue());
             assertEquals("123456789012345678",page.getRow(1).getCell(3).getStringCellValue());
             assertEquals("000014",page.getRow(2).getCell(3).getStringCellValue());
+        }
+    }
+    @Test void stepDiagnosticsUseMergedPositionsWithoutWorkbookValues()throws Exception{
+        for(String code:List.of("DIVISION_BY_ZERO","INVALID_DATE","FORMULA_CALC_ERROR","FORMULA_UNSUPPORTED",
+                "JOIN_RIGHT_DUPLICATE","JOIN_RIGHT_EMPTY","JOIN_LEFT_DUPLICATE")){
+            var ws=workspace(b->b.createSheet("登记"),"编号,金额,日期\nA,5,隐私客户甲\nA,6,2026-02-01",
+                    "编号,备注\nA,个人备注\n"+(code.equals("JOIN_RIGHT_EMPTY")?"":code.equals("JOIN_LEFT_DUPLICATE")?"B":"A")+",个人备注");
+            var patch=json.createObjectNode();
+            var steps=patch.putArray("steps");
+            steps.addObject().put("name","排序").put("input","来源1").put("op","sort").put("field","金额").put("fn","asc");
+            var step=steps.addObject().put("name","检查").put("input","排序");
+            switch(code){
+                case "DIVISION_BY_ZERO" -> step.put("op","calc").put("field","金额").put("fn","div").put("arg","0").put("constant",true).put("as","结果");
+                case "INVALID_DATE" -> step.put("op","filter").put("field","日期").put("fn","gt").put("arg","2026-01-01").put("constant",true);
+                case "FORMULA_CALC_ERROR","FORMULA_UNSUPPORTED" -> step.put("op","formula").put("as","结果").put("arg",
+                        code.endsWith("ERROR")?"[金额]/0":"INDIRECT([金额])");
+                default -> {
+                    step.put("op","join").put("right","来源2").put("fn","oneToOne");
+                    step.putArray("keys").add("编号");step.putArray("match").add("编号");
+                }
+            }
+            for(String tool:List.of("dry_run_steps","test_plan")){
+                var trial=tools.new Session(ws).execute(tool,patch.toString());
+                ReferenceComparatorTest.safe(trial.toString());
+                assertEquals(code,trial.path("errorCode").asText(),trial.toString());
+                assertEquals(2,trial.path("failedStep").asInt());
+                var error=trial.path("error").asText();
+                assertTrue(error.contains("steps[1]."),error);
+                if(code.equals("INVALID_DATE"))assertTrue(error.contains("第 3 列"));
+                if(code.startsWith("FORMULA"))assertTrue(error.contains("calc"));
+                assertFalse(FlowAssistant.trialIssue(error).matches("(?s).*[A-Za-z_].*"));
+            }
         }
     }
 }

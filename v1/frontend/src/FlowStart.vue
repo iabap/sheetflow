@@ -2,6 +2,7 @@
 import MaskingRules from './MaskingRules.vue'
 import {referenceProblem} from './agentWorkspace.js'
 import {requirementHint} from './designConversation.js'
+import {draftSummaryText,formatDraftTime} from './flowDrafts.js'
 import {author} from './platform.js'
 import {computed,inject,nextTick,ref,watch} from 'vue'
 import {api} from './api.js'
@@ -14,8 +15,8 @@ function pickReference(file){
   if(file&&!problem.value)referenceFile.value=file
 }
 const handoff=inject('flowHandoff')
-const props=defineProps({code:String,saved:Array,busy:String})
-const emit=defineEmits(['begin','open','dirty','unauthorized'])
+const props=defineProps({code:String,saved:Array,drafts:Array,busy:String})
+const emit=defineEmits(['begin','open','dirty','unauthorized','resume','delete-draft'])
 const rows=ref([]),goal=ref(''),layout=ref(null),reading=ref(false),problem=ref(''),over=ref(false)
 const sample=ref(false),reuse=ref(false)
 const preview=ref(null),previewDialog=ref(null)
@@ -231,6 +232,19 @@ function begin(ai){
     </div>
   </dialog>
   <aside class="library">
+    <section v-if="drafts.length" class="drafts">
+      <h2>我的草稿</h2>
+      <article v-for="d in drafts" :key="d.id">
+        <strong>{{d.title||'未命名草稿'}}</strong> <small class="draft-tag">草稿</small>
+        <small>{{draftSummaryText(d)}}</small>
+        <p v-if="d.description">{{d.description}}</p>
+        <footer>
+          <small>{{formatDraftTime(d.updatedAt)}}</small>
+          <button class="primary" :disabled="locked" @click="emit('resume',d.id)">继续编辑</button>
+          <button class="link" :disabled="locked" @click="emit('delete-draft',d.id)">删除</button>
+        </footer>
+      </article>
+    </section>
     <h2>从示例开始</h2>
     <div class="featured">
       <small>真实版式 · 已配置规则</small>
@@ -248,6 +262,7 @@ function begin(ai){
       <div class="saved-item" v-for="(s,i) in saved" :key="s.id">
         <div>
           <strong>{{s.name}}</strong> <small>v{{s.revision}} · {{s.hasLayout?'自定义版式':'数据工作簿'}}</small>
+          <small v-if="s.description">{{s.description}}</small>
           <small v-if="s.changeNote">{{s.changeNote}}</small>
           <small>{{author(s)}}</small>
         </div>
@@ -316,6 +331,14 @@ dialog header button{flex:none}
 fieldset>small{display:block;text-align:right;margin-top:10px}
 .library{background:#f9fbfa;padding:var(--inset) clamp(18px,2.1vw,34px);border-left:var(--edge);overflow-wrap:anywhere;min-width:0;border-radius:0 0 12px}
 .sample{margin-top:12px;padding:12px;background:var(--soft);font-size:13px;line-height:1.7;border-radius:8px}
+.drafts{max-height:34vh;overflow:auto;scrollbar-width:thin;margin-bottom:18px}
+.drafts article{border-bottom:var(--edge);padding:12px 0;line-height:1.6}
+.draft-tag{background:var(--soft);color:var(--green);padding:2px 6px;border-radius:5px}
+.drafts article>small+small{display:block;margin-top:4px}
+.drafts article p{font-size:13px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.drafts footer{margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.drafts footer small{margin-right:auto}
+.drafts footer button{height:30px}
 .library>h2{margin-bottom:12px}
 .library button:not(.link,.primary){
   display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;width:100%;height:auto;

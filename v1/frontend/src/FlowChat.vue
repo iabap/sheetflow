@@ -33,7 +33,7 @@ function loadModels(){
     if(closed||loading!==request)return false
     loaded=true
     models.value=list
-    const previous=restored?.modelId
+    const previous=props.context.chatModelId||restored?.modelId
     modelId.value=previous||(list.find(m=>m.isDefault)||list[0])?.id||null
     if(unavailable.value)failure.value=unavailableHint
     return true
@@ -101,8 +101,11 @@ const progress=computed(()=>{
     const {error,attempt}=healHistory.value.at(-1)
     return '试跑发现问题（'+trialMessage(error).slice(0,36)+'），助手正在自动修正（第 '+attempt+' / 2 次）…'
   }
+  const latest=trace.value.at(-1)
+  if(latest?.status==='running')return latest.title+'…'
+  if(latest?.tool==='reflect'||latest?.tool==='backtrack')return (phase.value||latest.title)+'…'
   if(phase.value.includes('空白行'))return phase.value+'…'
-  if(trace.value.at(-1)?.tool==='test_plan'&&trace.value.at(-1).status==='error')
+  if(['test_plan','dry_run_steps'].includes(latest?.tool)&&latest.status==='error')
     return '试算发现问题，助手正在自动修正…'
   return (phase.value||'正在分析表头与模板')+'…'
 })
@@ -129,7 +132,7 @@ if(restored){
   }
   onMounted(()=>showLatest())
 }
-watch([messages,committed,understood,clarification,answers,modelId],()=>{
+watch([messages,committed,understood,clarification,answers,modelId,decisionTurns],()=>{
   if(closed||!messages.value.length&&!understood.value.length&&!clarification.value)return
   // Remember the selected model even if the very first turn failed.
   saveChat(props.context.chatKey,{messages:committed.value,understood:understood.value,clarification:clarification.value,
@@ -213,8 +216,8 @@ watch(failure,value=>{if(value)showLatest()})
 const referenceVersion=ref(0)
 watch(()=>props.context.referenceFile,()=>{referenceVersion.value++;trace.value=[]})
 const previewKey=computed(()=>JSON.stringify([executionKey(props.plan),props.fields,props.context.version,referenceVersion.value]))
-// Keep a verified suggestion in memory only. Follow-ups use its exact plan and
-// columns without changing the editor until the user clicks Apply.
+// The verified trial and workbook stay in memory. A resumed draft rechecks
+// its proposed edits against the restored sources before enabling Apply.
 const verified=ref(null)
 // Collapsing the sidebar only unmounts the UI. Retain the last trial in this
 // editor session, never in web storage or a different project's chat.
@@ -240,6 +243,19 @@ if(memory?.current?.key===previewKey.value){
     columns.value=verified.value.columns
     oneClick.value=verified.value.oneClick
     replace.value=verified.value.replace
+  }
+}else if(props.context.pendingChat){
+  const pending=props.context.pendingChat
+  question.value=pending.question||''
+  mode.value=pending.mode||'auto'
+  advanced.value=pending.advanced||null
+  if(pending.proposal&&!clarification.value){
+    base.value=previewKey.value
+    proposal.value=clone(pending.proposal)
+    replace.value=!!pending.replace
+    oneClick.value=!!pending.oneClick
+    columns.value=projectedFields(props.plan,props.fields,proposal.value)
+    onMounted(()=>verify())
   }
 }
 if(memory)memory.current=null
@@ -723,7 +739,7 @@ async function ask(automatic=false,{manualRetry}={}){
         return
       }
       try{
-        const compiled=res.design?.version===1
+        const compiled=res.design?.version===1||res.fallback===true
         const response=res.namingOnly&&plan.split?
           {...res,split:{...plan.split,pattern:res.split.pattern}}:compiled?res:normalizeProposal(res,plan,fields)
         columns.value=projectedFields(plan,fields,response)
@@ -752,7 +768,7 @@ async function ask(automatic=false,{manualRetry}={}){
       }
       // A compiled design has already been checked on the server. Never send
       // the complete plan back through the old unstructured repair path.
-      const next=res.design?.version===1||check.value?.protected?null:nextRepair(healHistory.value,check.value?.error,false,check.value?.transport)
+      const next=res.design?.version===1||res.fallback||check.value?.protected?null:nextRepair(healHistory.value,check.value?.error,false,check.value?.transport)
       if(!next){
         if(check.value&&!check.value.error){commit();rememberVerified(run);onlyEdit.value=null}
         else displayMessages(a.messages)
@@ -784,6 +800,20 @@ function accept(){
   emit('apply',{...patch.value,...metadata,instructions:understood.value.join('；').slice(0,2000)})
   proposal.value=null
 }
+// Persist only the proposal and conversation. Trial rows, previews and temporary
+// server handles are rebuilt from the draft files.
+watch([()=>busy.value||checking.value,committed,understood,clarification,answers,decisionTurns,question,modelId,mode,advanced,proposal,replace],
+  ([running],[wasRunning])=>{
+    if(closed)return
+    const finished=wasRunning&&!running
+    const candidate=!outdated.value&&(verified.value?.proposal||proposal.value)
+    props.context.chatChanged({
+      modelId:modelId.value,mode:mode.value,advanced:advanced.value,
+      question:question.value||(busy.value?activeRun?.attempt?.typed:failedAttempt.value?.typed)||'',
+      proposal:candidate&&hasEdits(candidate)?clone(candidate):null,
+      replace:replace.value,oneClick:oneClick.value
+    },finished)
+  },{deep:true,flush:'post'})
 watch(()=>props.requestId,id=>{
   if(!id||busy.value||checking.value)return
   if(clarification.value){showLatest();return}

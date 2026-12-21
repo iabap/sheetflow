@@ -12,7 +12,9 @@ import org.springframework.stereotype.Component;
 @Component
 class AgentTools {
     static final Map<String,String> TITLES=Map.of("profile_sources","探查源表结构与关联",
-            "inspect_layout_and_reference","分析模板与历史成品","test_plan","试算方案","compare_reference","对比成品差异");
+            "inspect_layout_and_reference","分析模板与历史成品","test_plan","试算方案","compare_reference","对比成品差异",
+            "inspect_column_profile","检查列类型与空值","inspect_key_relationship","核对关联键匹配率",
+            "dry_run_steps","试算加工步骤","inspect_template_sheet","检查模板工作表");
     private final ObjectMapper json;
     private final SerialService serials;
     AgentTools(ObjectMapper json,SerialService serials){this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,DeserializationFeature.FAIL_ON_TRAILING_TOKENS);this.serials=serials;}
@@ -27,8 +29,32 @@ class AgentTools {
                 properties.put("stepOrder",Map.of("type","array","items",Map.of("type","string"),"description","明确调序时提供修改后全部步骤名"));
                 properties.put("split",Map.of("type","object","description","拆分主表 input、字段 field 和各表 keys 映射，随完整补丁提交，不传 sources"));
             }
+            var required=new ArrayList<String>();
+            var source=Map.of("anyOf",List.of(Map.of("type","integer","minimum",1),Map.of("type","string","minLength",1)));
+            var keys=Map.of("type","array","items",Map.of("type","string"),"minItems",1,"maxItems",8);
+            switch(name){
+                case "inspect_column_profile" -> {
+                    properties.put("source",source);
+                    properties.put("columns",Map.of("type","array","items",Map.of("type","string"),"minItems",1,"maxItems",32));
+                    required.add("source");
+                }
+                case "inspect_key_relationship" -> {
+                    for(String side:List.of("left","right")){
+                        properties.put(side+"Source",source);
+                        properties.put(side+"Keys",keys);
+                    }
+                    required.addAll(properties.keySet());
+                }
+                case "inspect_template_sheet" -> {properties.put("sheet",source);required.add("sheet");}
+                case "dry_run_steps" -> {
+                    properties.put("steps",Map.of("type","array","items",Map.of("type","object"),"maxItems",40));
+                    properties.put("remove",Map.of("type","object","properties",Map.of("steps",Map.of("type","array","items",Map.of("type","string"))),"additionalProperties",false));
+                    properties.put("stepOrder",Map.of("type","array","items",Map.of("type","string")));
+                    required.add("steps");
+                }
+            }
             tools.add(Map.of("type","function","function",Map.of("name",name,"description",title,
-                    "parameters",Map.of("type","object","properties",properties,"additionalProperties",false))));
+                    "parameters",Map.of("type","object","properties",properties,"required",required,"additionalProperties",false))));
         });
         return tools;
     }
@@ -80,7 +106,7 @@ class AgentTools {
         return result;
     }
     private String safeError(String toolName,Exception e,JsonNode patch){
-        if(!"test_plan".equals(toolName))return "INVALID_WORKBOOK";
+        if(!Set.of("test_plan","dry_run_steps").contains(toolName))return "INVALID_WORKBOOK";
         String msg=Objects.toString(e.getMessage(),"");
         if("invalid_reconcile".equals(msg))return "INVALID_RECONCILE: 请指定流水来源 input 和含分组与合同的另一张表 right，keys 取自流水的 7 列，match 必须逐字选取 fields[right] 的客户代码、合同、分组 3 列。保留原有排序和流水计算，将新步骤接在它们之前";
         if("invalid_template_edit".equals(msg))return "INVALID_EDIT: 请核对要移除的项目和步骤顺序，不能同时移除和修改同一项，也不能循环引用";
@@ -104,18 +130,22 @@ class AgentTools {
     record BestCandidate(JsonNode patch,Plan plan,int bindingCount,int coveredSheets,int emptyDetails,int actionableCount,boolean overallMatch,JsonNode comparison,List<String> notes){
         boolean atLeastAsGoodAs(BestCandidate other){
             if(other==null)return true;
-            if(coveredSheets<other.coveredSheets)return false;
+            if(comparison==null&&other.comparison!=null)return false;
+            if(comparison!=null&&other.comparison==null)return true;
             if(comparison!=null&&other.comparison!=null){
                 if(actionableCount!=other.actionableCount)return actionableCount<other.actionableCount;
                 if(overallMatch!=other.overallMatch)return overallMatch;
             }
-            if(coveredSheets>other.coveredSheets)return true;
+            if(emptyDetails!=other.emptyDetails)return emptyDetails<other.emptyDetails;
+            if(coveredSheets!=other.coveredSheets)return coveredSheets>other.coveredSheets;
             if(notes.size()!=other.notes.size())return notes.size()<other.notes.size();
             if(bindingCount!=other.bindingCount)return bindingCount>other.bindingCount;
-            return comparison!=null||other.comparison==null;
+            return true;
         }
     }
     private record Run(Plan plan,FlowEngine engine,Preview preview){}
+    // Local comparison only. Do not serialize the plan or operands in tool feedback.
+    record NumericAttempt(List<Step> steps,FlowLayout.Binding binding,FlowBatch.Split split){}
     private record FailedFormula(List<Step> prefix,String error){
         boolean unchanged(Plan plan){
             return plan.steps().size()>=prefix.size()&&prefix.equals(plan.steps().subList(0,prefix.size()));
@@ -126,6 +156,7 @@ class AgentTools {
         preview.stages().forEach(s->counts.put(s.name(),s.count()));
         var fed=new HashSet<String>();
         plan.steps().forEach(s->{fed.add(s.input());fed.add(s.right());});
+        plan.outputs().forEach(o->fed.add(o.input()));
         plan.bindings().stream().filter(b->"rows".equals(b.mode())).forEach(b->fed.add(b.input()));
         return plan.steps().stream().anyMatch(s->"filter".equals(s.op())&&s.constant()&&
                 Set.of("eq","ne","in","notIn","contains").contains(s.fn())&&fed.contains(s.name())&&
@@ -144,11 +175,18 @@ class AgentTools {
         BestCandidate bestVerified;
         private BestCandidate priorBest;
         String lastError;
+        // Private snapshots are never part of model feedback. Indices refer to the merged plan.
+        Plan attempted;
+        ObjectNode attemptedPatch;
+        JsonNode trialFailure;
+        final Set<String> deferredCells=new HashSet<>();
+        boolean blocked;
         JsonNode locks,onlyEdit,referenceInference;
         JsonNode lastSplitIssue;
         ObjectNode lastSplitPatch;
-        boolean analyzeEdit;
+        boolean analyzeEdit,confirmedFirst,confirmedRepeat;
         private FailedFormula failedFormula;
+        NumericAttempt numericAttempt;
         final Map<String,List<String>> missingSplitFields=new LinkedHashMap<>();
         boolean complete;
         private int emptyDetails;
@@ -177,7 +215,7 @@ class AgentTools {
         }
         Session(AgentWorkspaceService.Workspace ws,JsonNode hints,boolean fullLayout,boolean imported,List<String> onlyOutputs,String userRequest){
             this.ws=ws;this.hints=hints;this.fullLayout=fullLayout;this.imported=imported;this.onlyOutputs=onlyOutputs;
-            this.userRequest=userRequest;
+            this.userRequest=userRequest;disclosures(json.createObjectNode());
         }
         SourceProfiler.Profile profile()throws IOException{
             if(profile==null)profile=SourceProfiler.profile(ws.basePlan(),ws.inputs());
@@ -199,21 +237,32 @@ class AgentTools {
         }
         // Check independent binding errors together, even when another step
         // failed. A missing downstream stage is unknowable until its step runs.
-        private List<String> bindingProblems(JsonNode patch,Plan plan,Preview preview)throws IOException{
-            if(ws.layout()==null||patch.path("bindings").isEmpty()||preview.stages().size()<plan.sources().size())return List.of();
+        private record BindingProblems(List<String> messages,Integer failed){}
+        private BindingProblems bindingProblems(JsonNode patch,Plan plan,Preview preview)throws IOException{
+            if(ws.layout()==null||patch.path("bindings").isEmpty()||preview.stages().size()<plan.sources().size())
+                return new BindingProblems(List.of(),null);
             survey(preview.stages().stream().limit(plan.sources().size()).flatMap(s->s.fields().stream()).toList());
             var existing=Objects.requireNonNullElse(ws.basePlan().bindings(),List.<FlowLayout.Binding>of());
             // Use the same selectable cells as the editor. POI can create new
             // rows beyond this area, but those cannot be reviewed or applied.
             var unseen=new HashSet<String>();
-            for(var b:plan.bindings())if(!existing.contains(b))unseen.add(b.sheet()+"!"+b.cell());
+            var merged=new HashMap<String,Integer>();
+            for(int i=0;i<plan.bindings().size();i++){
+                var b=plan.bindings().get(i);
+                String at=b.sheet()+"!"+b.cell();
+                merged.put(at,i);
+                if(!existing.contains(b))unseen.add(at);
+            }
+            Integer failed=null;
             var protectedTargets=new ArrayList<String>();
             int page=0;
             for(var sheet:view.sheets()){
                 page++;
                 for(var line:sheet.lines())for(var cell:line.cells())
-                    if(unseen.remove(sheet.name()+"!"+cell.address())&&!TemplateDesign.writable(cell.text())&&protectedTargets.size()<20)
+                    if(unseen.remove(sheet.name()+"!"+cell.address())&&!TemplateDesign.writable(cell.text())&&protectedTargets.size()<20){
+                        if(failed==null)failed=merged.get(sheet.name()+"!"+cell.address());
                         protectedTargets.add("第 "+page+" 张表 "+cell.address());
+                    }
             }
             var issues=new ArrayList<String>();
             if(!protectedTargets.isEmpty())issues.add("INCOMPLETE_PLAN: "+String.join("、",protectedTargets)+" 是固定内容或公式，请保留");
@@ -222,15 +271,26 @@ class AgentTools {
             var bindings=patch.path("bindings");
             for(int i=0;i<bindings.size()&&issues.size()<24;i++){
                 var mark=bindings.path(i);
-                if(unseen.contains(mark.path("sheet").asText()+"!"+mark.path("cell").asText()))
+                String at=mark.path("sheet").asText()+"!"+mark.path("cell").asText();
+                Integer index=merged.get(at);
+                int before=issues.size();
+                if(unseen.contains(at))
                     issues.add("LAYOUT_INVALID: bindings["+i+"] 不在可标注范围内，核对页名、行列上限和合并区域左上角，不可添加模板中没有的区域");
-                var stage=indexes.get(mark.path("input").asText());
+                // Compare resolved source aliases and remember the merged index, not the patch index.
+                var binding=index==null?null:plan.bindings().get(index);
+                var stage=indexes.get(binding==null?mark.path("input").asText():binding.input());
+                String field=binding==null?mark.path("field").asText():binding.field();
                 if(stage==null){
                     if(preview.error()==null)issues.add("INPUT_NOT_FOUND: 找不到输入表，请核对 bindings["+i+"].input");
-                }else if(!preview.stages().get(stage).fields().contains(mark.path("field").asText()))
+                }else if(!preview.stages().get(stage).fields().contains(field))
                     issues.add("FIELD_NOT_FOUND: bindings["+i+"].field 在 stage"+(stage+1)+" 中不存在，请核对实际列名");
+                if(before==0&&!issues.isEmpty())failed=index;
             }
-            return issues;
+            return new BindingProblems(issues,failed);
+        }
+        boolean required(String sheet,String cell){
+            for(var hint:hints)if(sheet.equals(hint.path("sheet").asText())&&"fill".equals(hint.path("directives").path(cell).asText()))return true;
+            return false;
         }
         private String coverageProblem(Plan plan,Preview preview,FlowEngine engine)throws IOException{
             if(ws.layout()==null)return null;
@@ -255,7 +315,7 @@ class AgentTools {
                         keptCells.add(sheet+"!"+at);
                     }
                     if("fill".equals(directive.getValue().asText())){
-                        if(b==null)return "漏填用户指定的第 "+(i+1)+" 张表 "+at+"，请按原要求补充该格并保留其余标注";
+                        if(b==null&&!deferredCells.contains(sheet+"!"+at))return "漏填用户指定的第 "+(i+1)+" 张表 "+at+"，请按原要求补充该格并保留其余标注";
                     }
                 }
             }
@@ -328,6 +388,16 @@ class AgentTools {
             }
             return null;
         }
+        ObjectNode qualityFindings(){
+            var issues=json.createObjectNode();
+            if(!complete)return issues;
+            if(emptyDetails>0)issues.put("filesWithEmptyDetails",emptyDetails);
+            var important=notes.stream().filter(n->!confirmedFirst||!n.contains("多个不同值")).filter(n->n.matches(".*(全部为空|多个不同值|重复计算|取到空值|数值会完全相同|关联后|重复计入|同时计入|单值格 .* 为空).*")).limit(12).toList();
+            if(!important.isEmpty())issues.set("reviewNotes",json.valueToTree(important));
+            if(comparison!=null&&!comparison.path("actionableIssues").isEmpty())
+                issues.set("actionableIssues",comparison.get("actionableIssues"));
+            return issues;
+        }
         boolean verified(JsonNode proposal){
             try{return tested!=null&&tested.equals(merge(ws.basePlan(),proposal,imported));}
             catch(Exception e){return false;}
@@ -338,17 +408,242 @@ class AgentTools {
             }
             return template;
         }
+        // The engine and its rows remain local. Never serialize a Run or Sample.
+        private Run inspection;
+        private Run stages(Plan plan)throws IOException{
+            var engine=new FlowEngine(()->Thread.currentThread().isInterrupted());
+            // FlowEngine requires a destination. Use an identity projection as in
+            // DesignCompiler.work, without evaluating any delivery configuration.
+            var check=new Output("check",plan.sources().get(0).name(),List.of());
+            var local=new Plan(plan.sources(),plan.steps(),List.of(check),null,List.of());
+            return new Run(local,engine,engine.run(local,ws.inputs()));
+        }
+        private Sample stage(JsonNode id)throws IOException{
+            if(inspection==null)inspection=stages(ws.basePlan());
+            var list=inspection.preview.stages();
+            if(id.isTextual())for(var stage:list)if(stage.name().equals(id.asText()))return stage;
+            String index=id.asText().replaceFirst("^(stage|S)","");
+            if(!index.matches("[1-9][0-9]?"))throw new IOException();
+            return list.get(Integer.parseInt(index)-1);
+        }
+        private List<String> names(JsonNode list,int limit)throws IOException{
+            if(!list.isArray()||list.isEmpty()||list.size()>limit)throw new IOException();
+            var result=new ArrayList<String>();
+            for(var field:list){
+                if(!field.isTextual()||field.asText().isBlank())throw new IOException();
+                result.add(field.asText());
+            }
+            return result;
+        }
+        private Object columns(JsonNode args)throws IOException{
+            var source=stage(args.path("source"));
+            if(ws.basePlan().sources().stream().noneMatch(s->s.name().equals(source.name())))throw new IOException();
+            var fields=args.has("columns")?names(args.path("columns"),32):source.fields().stream().limit(32).toList();
+            return Map.of("columns",SourceProfiler.columns(inspection.engine,source,fields),"totalRows",source.count());
+        }
+        private Object relationship(JsonNode args)throws IOException{
+            var left=stage(args.path("leftSource"));
+            var right=stage(args.path("rightSource"));
+            var a=names(args.path("leftKeys"),8);
+            var b=names(args.path("rightKeys"),8);
+            if(a.size()!=b.size())throw new IOException();
+            return SourceProfiler.relationship(inspection.engine,left,a,right,b);
+        }
+        private Object dryRun(JsonNode patch)throws IOException{
+            if(!patch.path("steps").isArray()||patch.has("sources")||patch.has("outputs")||patch.has("bindings")||patch.has("split")
+                    ||patch.path("remove").size()>(patch.path("remove").has("steps")?1:0))throw new IOException("invalid_template_edit");
+            var plan=merge(ws.basePlan(),patch,false);
+            String blocked=RuleProtection.problem(ws.basePlan(),plan,locks,onlyEdit);
+            if(blocked!=null)return Map.of("ok",false,"protected",true,"error",blocked,"errorCode",RepairPrompt.errorCode(blocked),"failedStep",0);
+            inspection=stages(plan);
+            var preview=inspection.preview;
+            var result=json.createObjectNode().put("ok",preview.error()==null);
+            var list=result.putArray("stages");
+            var counts=new HashMap<String,Integer>();
+            int index=0;
+            for(var stage:preview.stages()){
+                int n=index++-plan.sources().size();
+                var step=n<0?null:plan.steps().get(n);
+                int before=step==null?stage.count():counts.getOrDefault(step.input(),0);
+                counts.put(stage.name(),stage.count());
+                var item=list.addObject().put("name","stage"+index).put("rowCount",stage.count()).put("inputRowCount",before)
+                        .put("rowDeltaRatio",before==0?0:(double)(stage.count()-before)/before);
+                item.set("fields",json.valueToTree(stage.fields()));
+                var warnings=item.putArray("warnings");
+                if(step!=null&&"filter".equals(step.op())&&stage.count()==0)warnings.add("EMPTY_FILTER_0_ROWS");
+                if(step!=null&&"join".equals(step.op())&&stage.count()>1.2*before)warnings.add("JOIN_ROW_AMPLIFICATION");
+            }
+            if(preview.error()!=null){
+                int failed=index-plan.sources().size();
+                if(inspection.engine.failedNumber()!=null)result.setAll(stepNumberFailure(inspection,failed));
+                else{
+                    String error=stepError(plan,preview,failed,patch);
+                    result.put("failedStep",Math.max(0,failed+1)).put("error",error).put("errorCode",RepairPrompt.errorCode(error));
+                }
+            }
+            return result;
+        }
+        private String stepError(Plan plan,Preview preview,int failed,JsonNode patch){
+            if(failed>=0&&failed<plan.steps().size()){
+                var issue=RepairPrompt.stepIssue(plan,preview,failed);
+                if(issue!=null)return issue;
+            }
+            ObjectNode schema=patch instanceof ObjectNode o?o:json.createObjectNode();
+            if(failed>=0&&failed<plan.steps().size()&&preview.error().contains("找不到列「")){
+                // A merged plan may have unchanged steps before the patch. Match only the failed step.
+                schema=json.createObjectNode();
+                var steps=schema.putArray("steps");
+                for(int i=0;i<failed;i++)steps.addNull();
+                steps.add(json.valueToTree(plan.steps().get(failed)));
+            }
+            return RepairPrompt.description(preview.error(),schema);
+        }
+        private ObjectNode stepNumberFailure(Run run,int failed){
+            numericAttempt=new NumericAttempt(run.plan.steps().subList(0,failed+1),null,null);
+            return RepairPrompt.numberFailure(run.engine,run.preview,failed);
+        }
+        private ObjectNode sumFailure(Run run,InvalidSum invalid){
+            numericAttempt=new NumericAttempt(run.plan.steps(),invalid.binding,run.plan.split());
+            return RepairPrompt.sumFailure(run.plan,run.preview,invalid);
+        }
+        private Object sheet(JsonNode id)throws IOException{
+            var pages=structure().sheets();
+            int index=id.asInt()-1;
+            if(id.isTextual())for(int i=0;i<pages.size();i++)if(pages.get(i).name().equals(id.asText()))index=i;
+            var page=pages.get(index);
+            var hint=hints.path(index);
+            if(!page.name().equals(hint.path("sheet").asText())){
+                hint=json.createObjectNode();
+                for(var candidate:hints)if(page.name().equals(candidate.path("sheet").asText())){hint=candidate;break;}
+            }
+            var result=json.createObjectNode().put("sheet",index+1).put("rows",page.lines().size()).put("columns",page.widths().size());
+            var labels=result.putObject("labels");
+            var directives=result.putObject("directives");
+            var detail=result.putArray("detailTargets");
+            var values=result.putArray("valueTargets");
+            var fixed=result.putArray("fixedCells");
+            var formulas=result.putArray("formulaCells");
+            var merged=result.putArray("mergedRegions");
+            var targets=new HashMap<String,Boolean>();
+            for(var region:survey().regions())if(region.page()==index+1)
+                region.targets().keySet().forEach(at->targets.put(at,region.detail()));
+            var known=new HashSet<String>();
+            for(var source:profile().sources())for(var col:source.columns())known.add(col.name());
+            for(var line:page.lines())for(var cell:line.cells()){
+                String at=cell.address(),text=cell.text().strip();
+                if(cell.across()>1||cell.down()>1)merged.addObject().put("cell",at).put("rows",cell.down()).put("columns",cell.across());
+                String directive=hint.path("directives").path(at).asText();
+                if(Set.of("fill","keep").contains(directive))directives.put(at,directive);
+                if(!TemplateDesign.writable(text)){
+                    fixed.add(at);
+                    if(text.startsWith("="))formulas.add(at);
+                    else if(known.contains(text)||text.matches("合计|小计|总计"))labels.put(at,text);
+                }else if(!"keep".equals(directive)){
+                    if(hint.path("detailTargets").has(at)||Boolean.TRUE.equals(targets.get(at)))detail.add(at);
+                    else if(hint.path("valueTargets").has(at)||targets.containsKey(at)||"fill".equals(directive))values.add(at);
+                }
+            }
+            return result;
+        }
+
+        private final Map<String,String> privatePrefixes=new LinkedHashMap<>();
+        void disclosures(JsonNode state){
+            privatePrefixes.clear();
+            int i=0;
+            for(var source:ws.basePlan().sources()){
+                if(!source.name().equals(state.at("/plan/sources/"+i+"/name").asText()))
+                    privatePrefixes.put(source.name()+".","S"+(i+1)+".");
+                i++;
+            }
+        }
+        // The browser normally supplies all source names. For partial contexts
+        // keep local names out of the final SSE patch as well as trial feedback.
+        JsonNode publicPatch(JsonNode patch)throws IOException{
+            if(privatePrefixes.isEmpty())return patch;
+            var aliases=new LinkedHashMap<String,String>();
+            int index=0;
+            for(var source:ws.basePlan().sources()){
+                String alias=SourceReferences.alias(++index);
+                if(!privatePrefixes.containsKey(source.name()+"."))continue;
+                if(ws.basePlan().sources().stream().anyMatch(s->s.name().equals(alias))
+                        ||ws.basePlan().steps().stream().anyMatch(s->s.name().equals(alias)))throw new IOException("alias_conflict");
+                for(var step:patch.path("steps"))if(alias.equals(step.path("name").asText()))throw new IOException("alias_conflict");
+                aliases.put(source.name(),alias);
+            }
+            return visible(patch,aliases,"");
+        }
+        JsonNode delivery(JsonNode patch)throws IOException{
+            var result=publicPatch(patch);
+            if(result!=patch&&bestVerified!=null&&"propose".equals(patch.path("mode").asText())
+                    &&!bestVerified.plan().equals(merge(ws.basePlan(),result,imported)))throw new IOException("alias_conflict");
+            return result;
+        }
+        private JsonNode safeFields(JsonNode data){
+            var result=privatePrefixes.isEmpty()?data:visible(data,Map.of(),"");
+            // Preserve column positions without echoing a sensitive header via the stage list.
+            if(numericAttempt!=null||result.has("error"))for(var stage:result.path("stages")){
+                if(stage.path("fields") instanceof com.fasterxml.jackson.databind.node.ArrayNode fields)
+                    for(int i=0;i<fields.size();i++){
+                        String field=fields.get(i).asText();
+                        if(!field.equals(RepairPrompt.safeName(field)))fields.set(i,json.nullNode());
+                    }
+            }
+            return result;
+        }
+        private JsonNode visible(JsonNode data,Map<String,String> aliases,String key){
+            if(data.isTextual()){
+                String text=data.asText();
+                if("input".equals(key)||"right".equals(key))text=aliases.getOrDefault(text,text);
+                if(aliases.isEmpty()){
+                    var entries=privatePrefixes.entrySet().stream()
+                            .sorted(Comparator.<Map.Entry<String,String>>comparingInt(e->e.getKey().length()).reversed()).toList();
+                    for(var e:entries)text=text.replace(e.getKey(),e.getValue());
+                }else{
+                    var entries=aliases.entrySet().stream()
+                            .sorted(Comparator.<Map.Entry<String,String>>comparingInt(e->e.getKey().length()).reversed()).toList();
+                    for(var e:entries)text=text.replace(e.getKey()+".",e.getValue()+".");
+                }
+                return json.getNodeFactory().textNode(text);
+            }
+            if(data.isObject()){
+                var result=json.createObjectNode();
+                data.fields().forEachRemaining(e->{
+                    var k="keys".equals(key)?aliases.getOrDefault(e.getKey(),e.getKey()):e.getKey();
+                    result.set(k,visible(e.getValue(),aliases,e.getKey()));
+                });
+                return result;
+            }
+            if(data.isArray()){
+                var result=json.createArrayNode();
+                data.forEach(item->result.add(visible(item,aliases,key)));
+                return result;
+            }
+            return data;
+        }
         JsonNode execute(String name,String arguments){
+            numericAttempt=null;
             JsonNode parsedArgs=null;
             try{
                 Object result=switch(name){
                     case "profile_sources"->profile();
+                    case "inspect_column_profile"->columns(unpack(arguments));
+                    case "inspect_key_relationship"->relationship(unpack(arguments));
+                    case "inspect_template_sheet"->sheet(unpack(arguments).path("sheet"));
+                    case "dry_run_steps"->{parsedArgs=unpack(arguments);yield dryRun(parsedArgs);}
                     case "inspect_layout_and_reference"->{
                         var template=layout();
                         if(template!=null&&layoutInfo==null)layoutInfo=ReferenceComparator.layout(template);
                         var info=new LinkedHashMap<String,Object>();
                         info.put("sheets",template==null?List.of():layoutInfo);
                         if(ws.reference()!=null)info.put("reference",ReferenceComparator.inspectReference(ws.referenceFilename(),ws.referenceBytes(),template));
+                        if(ws.reference()!=null&&template!=null){
+                            if(referenceInference==null)try{
+                                referenceInference=ReferenceInference.infer(ws,profile(),survey(),hints);
+                            }catch(IOException|IllegalArgumentException unavailable){
+                                referenceInference=json.createObjectNode().put("partial",true);
+                            }
+                            info.put("referenceInference",referenceInference);
+                        }
                         yield info;
                     }
                     case "test_plan"->{
@@ -372,16 +667,23 @@ class AgentTools {
                     default->Map.of("ok",false,"error","UNKNOWN_TOOL");
                 };
                 JsonNode data=json.valueToTree(result);
+                if(data.path("protected").asBoolean())blocked=true;
                 if("test_plan".equals(name)){
                     lastError=data.path("error").asText(null);
                     if(lastError!=null)((ObjectNode)data).put("errorCode",RepairPrompt.errorCode(lastError));
+                    if(!data.path("repeatedFailure").asBoolean())trialFailure=lastError==null?null:data;
                 }
-                return data;
+                return safeFields(data);
             }catch(Exception e){
                 // Parser, POI and engine errors can include raw values, paths and filenames.
                 String error=safeError(name,e,parsedArgs);
-                if("test_plan".equals(name))lastError=error;
-                return json.createObjectNode().put("ok",false).put("error",error).put("errorCode",RepairPrompt.errorCode(error));
+                if("test_plan".equals(name)){
+                    lastError=error;
+                    if("DO_NOT_MODIFY_SOURCES".equals(RepairPrompt.errorCode(error)))blocked=true;
+                }
+                var failure=json.createObjectNode().put("ok",false).put("error",error).put("errorCode",RepairPrompt.errorCode(error));
+                if("dry_run_steps".equals(name))failure.put("failedStep",0);
+                return safeFields(failure);
             }
         }
         private Run run(Plan plan,JsonNode patch,List<List<Upload>> inputs,Map<String,Object> result)throws IOException{
@@ -435,6 +737,7 @@ class AgentTools {
             if(failedFormula!=null&&failedFormula.unchanged(candidate))
                 return Map.of("ok",false,"repeatedFailure",true,"failedStep",failedFormula.prefix().size(),"error",failedFormula.error());
             failedFormula=null;
+            attempted=null;attemptedPatch=null;trialFailure=null;
             var inputs=ws.inputs();
             var result=new LinkedHashMap<String,Object>();
             result.put("ok",false);
@@ -453,6 +756,8 @@ class AgentTools {
                 blocked=RuleProtection.problem(ws.basePlan(),plan,locks,onlyEdit);
                 if(blocked!=null)return Map.of("ok",false,"error",blocked,"protected",true);
             }
+            attempted=plan;
+            attemptedPatch=((ObjectNode)patch).deepCopy();
             var engine=run.engine;
             var preview=run.preview;
             // Imported stage and output names are often derived from business filenames.
@@ -462,13 +767,13 @@ class AgentTools {
             for(var o:preview.outputs())outputs.add(Map.of("sheet",outputs.size()+1,"rowCount",o.count()));
             result.put("stages",stages);
             result.put("outputs",outputs);
-            var issues=bindingProblems(patch,plan,preview);
+            var problems=bindingProblems(patch,plan,preview);
+            var issues=problems.messages();
             if(!issues.isEmpty())result.put("bindingIssues",issues);
             if((preview.error()!=null||!issues.isEmpty())&&plan.split()!=null)
                 result.put("splitChecks",SourceProfiler.splitChecks(engine,plan,preview,ws.layout()!=null));
             if(emptyFilter(plan,preview)){result.put("error","EMPTY_FILTER_0_ROWS");return result;}
             if(preview.error()!=null){
-                var schema=patch instanceof ObjectNode o?o:json.createObjectNode();
                 int failed=preview.stages().size()-plan.sources().size();
                 if(failed>=0&&failed<plan.steps().size()){
                     result.put("failedStep",failed+1);
@@ -478,21 +783,30 @@ class AgentTools {
                         result.put("error",issue);
                         return result;
                     }
-                    // A field may exist upstream and disappear at a join or aggregation.
-                    // Only search the failed step, not a valid earlier use of the same field.
-                    if(preview.error().contains("找不到列「")||preview.error().contains("包含空值或非数字")){
-                        schema=json.createObjectNode();
-                        var steps=schema.putArray("steps");
-                        for(int i=0;i<failed;i++)steps.addNull();
-                        steps.add(json.valueToTree(plan.steps().get(failed)));
+                    if(engine.failedNumber()!=null)return json.<ObjectNode>valueToTree(result).setAll(stepNumberFailure(run,failed));
+                }
+                result.put("error",stepError(plan,preview,failed,patch));
+                return result;
+            }
+            // A model cannot repair a duplicate key by silently authorizing a larger join.
+            // Only the user-confirmed shared-detail projection may introduce this expansion.
+            if(!confirmedRepeat){
+                var rows=new HashMap<String,Integer>();
+                preview.stages().forEach(s->rows.put(s.name(),s.count()));
+                for(int i=0;i<plan.steps().size();i++){
+                    var step=plan.steps().get(i);
+                    if("join".equals(step.op())&&"manyToMany".equals(step.fn())
+                            &&rows.getOrDefault(step.name(),0)>rows.getOrDefault(step.input(),0)&&!ws.basePlan().steps().contains(step)){
+                        result.put("failedStep",i+1);
+                        result.put("error","JOIN_CONFIRMATION: 多对多关联会重复明细，需确认分配规则，不能直接放宽关联方式");
+                        return result;
                     }
                 }
-                result.put("error",RepairPrompt.description(preview.error(),schema));
-                return result;
             }
             if(!issues.isEmpty()){
                 result.put("complete",false);
                 result.put("error",issues.get(0));
+                if(problems.failed()!=null)result.put("failedBinding",problems.failed());
                 return result;
             }
             var template=layout();
@@ -500,6 +814,12 @@ class AgentTools {
             for(int i=0;i<plan.steps().size();i++)if("reconcile".equals(plan.steps().get(i).op()))
                 notes.addAll(preview.stages().get(plan.sources().size()+i).notes());
             if(imported||analyzeEdit)notes.addAll(ExcelAnalysis.review(plan,preview,engine));
+            else {
+                var counts=new HashMap<String,Integer>();
+                for(var stage:preview.stages())counts.put(stage.name(),stage.count());
+                for(var step:plan.steps())if("join".equals(step.op())&&counts.get(step.name())>1.2*counts.get(step.input()))
+                    notes.add("关联后行数增加超过 20%，请核对重复匹配。");
+            }
             String missing=coverageProblem(plan,preview,engine);
             if(missing!=null){
                 result.put("complete",false);
@@ -513,6 +833,8 @@ class AgentTools {
                 FlowBatch batch;
                 try{
                     batch=new FlowBatch(engine,plan,template,n->plan.activeRule()==null?List.of():serials.preview(plan.activeRule(),n));
+                }catch(InvalidSum invalid){
+                    return json.<ObjectNode>valueToTree(result).setAll(sumFailure(run,invalid));
                 }catch(IllegalArgumentException invalid){
                     String issue;
                     if(invalid instanceof SplitIssue.EmptyKey empty){
@@ -566,7 +888,11 @@ class AgentTools {
             }else{
                 if(plan.activeRule()!=null)engine.serial(serials.preview(plan.activeRule(),1).get(0));
                 if(template==null&&!plan.bindings().isEmpty())throw new IllegalArgumentException("请上传标注对应的 Excel 模板");
-                snapshots.add(new WorkbookSnapshot(template==null?engine.export():template.fill(engine,plan.bindings())));
+                try{
+                    snapshots.add(new WorkbookSnapshot(template==null?engine.export():template.fill(engine,plan.bindings())));
+                }catch(InvalidSum invalid){
+                    return json.<ObjectNode>valueToTree(result).setAll(sumFailure(run,invalid));
+                }
             }
             var summary=FlowDataInspector.inspect(plan,template!=null,inputs,engine,trial).summary();
             result.put("diagnosisSummary",Map.of("status",summary.status(),"groups",summary.groups(),

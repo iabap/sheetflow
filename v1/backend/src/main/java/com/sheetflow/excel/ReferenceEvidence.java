@@ -153,6 +153,7 @@ public final class ReferenceEvidence {
         var sequences=new ArrayList<List<String>>();
         for(var group:groups){
             cancelled();
+            if(mode.equals("count")){sequences.add(List.of(String.valueOf(group.size())));continue;}
             var series=new ArrayList<String>();
             BigDecimal sum=BigDecimal.ZERO;
             String first=null;
@@ -174,7 +175,7 @@ public final class ReferenceEvidence {
     public static ObjectNode analyze(byte[] layout,List<WorkbookSnapshot> books,Map<String,Boolean> targets,
                                      Plan base,List<List<Upload>> files,SourceProfiler.Profile profile)throws IOException{
         var result=JSON.objectNode().put("partial",false);
-        long started=System.nanoTime();
+        long deadline=System.nanoTime()+5_000_000_000L;
         var names=new LinkedHashSet<String>();
         var sheetFiles=new HashMap<String,Integer>();
         var filenames=new ArrayList<String>();
@@ -188,11 +189,12 @@ public final class ReferenceEvidence {
         var identifiers=new LinkedHashMap<String,List<List<String>>>();
         headers.keySet().forEach(at->identifiers.put(at,new ArrayList<>()));
         var samples=new LinkedHashMap<String,List<List<String>>>();
+        var kinds=new LinkedHashMap<String,String>();
         slots.forEach(t->samples.put(t.at,new ArrayList<>()));
         int matches=0,budget=250_000;
         for(var file:books){
             cancelled();
-            if(System.nanoTime()-started>5_000_000_000L)return JSON.objectNode().put("partial",true);
+            if(System.nanoTime()>=deadline)return JSON.objectNode().put("partial",true);
             try(var book=ExcelWorkbook.openData(file.bytes())){
                 if(names.stream().noneMatch(name->book.getSheet(name)!=null))continue;
                 matches++;
@@ -220,8 +222,19 @@ public final class ReferenceEvidence {
                     if((budget-=count)<0)return JSON.objectNode().put("partial",true);
                     var seq=new ArrayList<String>();
                     for(int j=0;j<count;j++){
+                        if((j&255)==0){
+                            cancelled();
+                            if(System.nanoTime()>=deadline)return result.put("partial",true);
+                        }
                         var row=sheet.getRow(start+j);
-                        String v=read(row==null?null:row.getCell(t.cell.getColumn()),t.detail);
+                        var cell=row==null?null:row.getCell(t.cell.getColumn());
+                        String v=read(cell,t.detail);
+                        if(v==null||!v.isBlank()){
+                            // A formula we cannot safely reproduce is still a populated target.
+                            String kind=v==null?"mixed":FlowEngine.parseDate(v)!=null?"date":
+                                    v.length()<=500&&NUMBER.matcher(v).matches()?"number":"text";
+                            kinds.merge(t.at,kind,(a,b)->a.equals(b)?a:"mixed");
+                        }
                         if(v==null||v.length()>500){samples.remove(t.at);result.put("partial",true);break;}
                         seq.add(v);
                     }
@@ -241,8 +254,8 @@ public final class ReferenceEvidence {
             var rowCounts=new int[matches];
             for(var t:local){
                 var seq=samples.get(t.at);
+                if(kinds.containsKey(t.at))filled++;
                 if(seq==null)continue;
-                if(seq.stream().anyMatch(a->a.stream().anyMatch(v->!v.isBlank())))filled++;
                 if(t.detail){
                     page.put("detailStart",t.band+1);
                     for(int i=0;i<matches;i++)for(int j=0;j<seq.get(i).size();j++)
@@ -251,13 +264,18 @@ public final class ReferenceEvidence {
             }
             page.put("filledCells",filled);
             if(page.has("detailStart")){
+                // An untouched template row is a zero-row band only when every
+                // detail target on the sheet was readable and empty in that file.
+                if(local.stream().filter(Slot::detail).allMatch(t->samples.containsKey(t.at)))
+                    for(var t:local)if(t.detail)for(int i=0;i<matches;i++)
+                        if(rowCounts[i]==0)samples.get(t.at).set(i,List.of());
                 var counts=Arrays.stream(rowCounts).summaryStatistics();
                 page.put("minRows",counts.getMin()).put("maxRows",counts.getMax());
             }
         }
         var naming=new ReferenceNames(filenames);
         identifiers.putAll(samples);
-        var process=new ReferenceProcesses(samples,targets);
+        var process=new ReferenceProcesses(samples,targets,deadline);
         var index=new HashMap<Signature,List<String>>();
         for(var entry:samples.entrySet()){
             var seq=entry.getValue();
@@ -268,10 +286,16 @@ public final class ReferenceEvidence {
         }
         var groupOut=result.putArray("groupCandidates");
         var mapOut=result.putArray("mappingCandidates");
-        var engine=new FlowEngine(()->Thread.currentThread().isInterrupted());
+        var details=new ReferenceDetails(result,process,deadline,samples,targets);
+        var engine=new FlowEngine(()->Thread.currentThread().isInterrupted()||System.nanoTime()>=deadline);
         var output=new Output("check",base.sources().get(0).name(),List.of());
-        var preview=engine.run(new Plan(base.sources(),List.of(),List.of(output),null,null),files);
-        if(preview.error()!=null)return result.put("partial",true);
+        try{
+            var preview=engine.run(new Plan(base.sources(),List.of(),List.of(output),null,null),files);
+            if(preview.error()!=null)return result.put("partial",true);
+        }catch(java.util.concurrent.CancellationException timeout){
+            cancelled();
+            return result.put("partial",true);
+        }
         long comparisons=0;
         for(var source:profile.sources()){
             String id="S"+source.source();
@@ -282,7 +306,7 @@ public final class ReferenceEvidence {
             else for(var c:source.columns())if(c.distinctCount()==matches)keys.add(c.name());
             for(String key:keys){
                 cancelled();
-                if(groupOut.size()>=16||System.nanoTime()-started>5_000_000_000L)return result.put("partial",true);
+                if(groupOut.size()>=16||System.nanoTime()>=deadline)return result.put("partial",true);
                 var groups=new LinkedHashMap<String,List<Map<String,Object>>>();
                 int blank=0;
                 for(var row:rows){
@@ -295,13 +319,16 @@ public final class ReferenceEvidence {
                 var hits=new ArrayList<Match>();
                 var modes=new ArrayList<>(List.of("first","rows"));
                 if(rows.size()-blank>matches)modes.add("sum");
+                if(rows.size()-blank>matches||matches==1)modes.add("count");
                 // Try the grouping column first so direct key matches can align the other cells.
                 var columns=new LinkedHashSet<String>();
                 if(key!=null)columns.add(key);
                 for(var c:source.columns())columns.add(c.name());
                 for(String column:columns)for(String mode:modes){
                     if(index.isEmpty())break;
-                    if((comparisons+=rows.size())>2_000_000L||hits.size()>128)return result.put("partial",true);
+                    // Count is a property of the bucket, independent of the selected field.
+                    if(mode.equals("count")&&!column.equals(columns.iterator().next()))continue;
+                    if(System.nanoTime()>=deadline||(comparisons+=rows.size())>2_000_000L||hits.size()>128)return result.put("partial",true);
                     var seq=values(buckets,column,mode);
                     if(seq==null)continue;
                     var positions=index.get(signature("rows".equals(mode),seq));
@@ -310,10 +337,10 @@ public final class ReferenceEvidence {
                 var checked=new LinkedHashSet<String>();
                 // If a column uniquely identifies each workbook, all remaining matches must
                 // agree with that pairing, not merely have identical totals in a different file.
-                int[] order=null;
+                int[] order=matches==1?new int[]{0}:null;
                 for(var hit:hits){
                     var actual=samples.get(hit.at);
-                    if(!"sum".equals(hit.mode)&&new HashSet<>(actual).size()==matches){
+                    if(!"sum".equals(hit.mode)&&!"count".equals(hit.mode)&&new HashSet<>(actual).size()==matches){
                         order=new int[matches];
                         for(int i=0;i<matches;i++)order[i]=actual.indexOf(hit.sequences.get(i));
                         break;
@@ -340,15 +367,30 @@ public final class ReferenceEvidence {
                     if(anchor!=null&&targets.containsKey(anchor.at))candidate.putObject("alignment").put("at",anchor.at).put("width",anchor.width)
                             .put("hasPrefix",anchor.prefixed).put("checkedFiles",matches);
                 }
-                if(key!=null&&order!=null&&!checked.isEmpty()){
+                if(order!=null){
                     var aligned=new ArrayList<>(buckets);
                     for(int i=0;i<matches;i++)aligned.set(order[i],buckets.get(i));
-                    process.check(id,key,source,aligned,checked);
+                    String by=Objects.toString(key,"");
+                    process.check(id,by,source,aligned,checked);
+                    details.check(id,by,source,aligned);
                 }
             }
         }
         naming.write(result);
         process.write(result);
+        var explained=new HashSet<String>();
+        for(String field:List.of("mappingCandidates","processCandidates","ambiguousCandidates"))
+            for(var rule:result.path(field))explained.add(rule.path("at").asText());
+        for(var ledger:result.path("ledgerCandidates"))
+            for(String field:List.of("debitAt","creditAt","balanceAt"))explained.add(ledger.path(field).asText());
+        var unknown=result.putArray("unexplainedTargets");
+        for(var entry:kinds.entrySet()){
+            String at=entry.getKey();
+            if(explained.contains(at))continue;
+            if(unknown.size()>=16){result.put("partial",true);break;}
+            unknown.addObject().put("at",at).put("detail",targets.get(at)).put("expectedKind",entry.getValue());
+        }
+        if(System.nanoTime()>=deadline)result.put("partial",true);
         return result;
     }
 }

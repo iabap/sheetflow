@@ -108,12 +108,17 @@ class DesignProtocolTest {
     private final List<JsonNode> formats=new ArrayList<>(),contexts=new ArrayList<>();
     // Only the provider reply is supplied. Use real profiling, compilation, trial, SSE and masking.
     private JsonNode run(AgentWorkspaceService.Workspace ws,ObjectNode req,String... replies)throws Exception{
+        return run(ws,req,replies,null);
+    }
+    private JsonNode run(AgentWorkspaceService.Workspace ws,ObjectNode req,String[] replies,String firstDeliveryCsv)throws Exception{
         formats.clear();contexts.clear();
         var client=new ModelClient(json){
             @Override String structured(Model m,List<Map<String,String>> messages,JsonNode schema)throws IOException{
                 assertTrue(formats.size()<replies.length,"意外调用模型");
                 ReferenceComparatorTest.safe(messages.toString());
                 contexts.add(json.readTree(messages.get(1).get("content")));
+                // Simulate a value changing between the local compiler and the first full test_plan.
+                if(firstDeliveryCsv!=null&&contexts.size()==3)Files.writeString(ws.sources().get(0).get(0).path(),firstDeliveryCsv);
                 formats.add(schema);
                 return replies[formats.size()-1];
             }
@@ -134,6 +139,151 @@ class DesignProtocolTest {
             }
         }
         throw new AssertionError("No proposal");
+    }
+    @Test void missingProjectedOutputIsRecoveredByWorkNotByChangingTheOutput()throws Exception{
+        var ws=workspace(false,FIRST);
+        var incomplete="""
+                {"op":"select","name":"清单","from":"S1","columns":[{"column":"物料"}]}
+                """;
+        var complete=incomplete.replace("物料\"}","物料\"},{\"column\":\"工时\"}");
+        var deliver="""
+                {"version":1,"outputs":[{"sheet":"明细","from":"清单","columns":[{"column":"工时"}]}]}
+                """;
+        var result=run(ws,request(ws),INTENT.replace("subset","rows"),steps(incomplete),deliver,steps(complete),deliver);
+        assertEquals("工时",contexts.get(3).at("/deliveryIssue/missingColumn").asText());
+        assertEquals("工时",result.at("/outputs/0/columns/0/field").asText(),result.toString());
+    }
+    @Test void failedDeliveryRevisesWorkOnceAndRefreshesTables()throws Exception{
+        var ws=workspace(false,FIRST);
+        var empty=steps(FILTER.replace("gt","eq").replace("2","999"),SORT);
+        var result=run(ws,request(ws),INTENT,empty,EXPORT,steps(FILTER,SORT),EXPORT);
+        assertEquals("propose",result.path("mode").asText(),result.toString());
+        assertEquals("EMPTY_FILTER_0_ROWS",contexts.get(3).at("/deliveryIssue/errorCode").asText());
+        assertEquals(contexts.get(1).get("intent"),contexts.get(3).get("intent"));
+        assertEquals(0,contexts.get(2).at("/tables/工时排序/rows").asInt());
+        assertEquals(2,contexts.get(4).at("/tables/工时排序/rows").asInt());
+        assertTrue(result.at("/design/corrections").toString().contains("回退"));
+        var failed=run(ws,request(ws),INTENT,empty,EXPORT,empty);
+        assertTrue(failed.path("fallback").asBoolean(),failed.toString());
+        assertTrue(failed.path("steps").isEmpty());
+        assertEquals("来源1",failed.at("/outputs/0/input").asText());
+        assertTrue(failed.path("reviewNotes").toString().contains("筛选"));
+        assertTrue(tools.new Session(ws).execute("test_plan",failed.toString()).path("ok").asBoolean());
+    }
+    @Test void changedDeliveryFailureCanBacktrackTwice()throws Exception{
+        var ws=workspace(false,FIRST);
+        var empty=steps(FILTER.replace("gt","eq").replace("2","999"),SORT);
+        var selected="""
+                {"op":"select","name":"工时排序","from":"S1","columns":[{"column":"物料"}]}
+                """;
+        var output=EXPORT.replace("工时排序\"","工时排序\",\"columns\":[{\"column\":\"工时\"}]");
+        var result=run(ws,request(ws),INTENT.replace("subset","rows"),empty,output,steps(selected),output,steps(FILTER,SORT),output);
+        assertEquals("EMPTY_FILTER_0_ROWS",contexts.get(3).at("/deliveryIssue/errorCode").asText());
+        assertEquals("FIELD_NOT_FOUND",contexts.get(5).at("/deliveryIssue/errorCode").asText());
+        assertEquals("propose",result.path("mode").asText());
+        assertFalse(result.has("fallback"));
+        assertEquals(2,result.path("steps").size());
+    }
+    @Test void numericSortRepairReceivesOnlyCountsAtCompileAndAtDelivery()throws Exception{
+        var wrong=SORT.replace("\"工时\"","\"备注\"");
+        var ws=workspace(false,FIRST);
+        var repaired=run(ws,request(ws),INTENT,steps(FILTER,wrong),"{\"version\":1,\"step\":"+SORT+"}",EXPORT);
+        assertEquals("工时",repaired.at("/steps/1/field").asText(),repaired.toString());
+        assertEquals("INVALID_NUMBER",contexts.get(2).path("errorCode").asText());
+        assertEquals(2,contexts.get(2).at("/numberIssue/nonNumericRows").asInt());
+
+        ws=workspace(false,FIRST.replace("隐私客户甲","1").replace("个人备注","2"));
+        var revised=run(ws,request(ws),new String[]{INTENT,steps(FILTER,wrong),EXPORT,steps(FILTER,SORT),EXPORT},FIRST);
+        var issue=contexts.get(3).path("deliveryIssue");
+        assertEquals("INVALID_NUMBER",issue.path("errorCode").asText());
+        assertEquals(2,issue.path("failedStep").asInt());
+        assertEquals(2,issue.at("/numberIssue/nonNumericRows").asInt());
+        assertEquals("工时",revised.at("/steps/1/field").asText(),revised.toString());
+        assertEquals("propose",revised.path("mode").asText());
+    }
+    @Test void badSumRetriesOnlyFillsWhenWorkIsAbsentOrUnchanged()throws Exception{
+        var ws=workspace(true,FIRST);
+        for(boolean processed:List.of(false,true)){
+            var marks=processed?MARKS.replace("S1","工时排序"):MARKS;
+            var bad=read(fill(marks));
+            ((ObjectNode)bad.at("/fills/2")).put("column","备注");
+            var fix="{\"version\":1,\"fills\":"+marks+"}";
+            var program=steps(FILTER,SORT);
+            var proposal=processed?run(ws,request(ws),INTENT,program,bad.toString(),program,fix)
+                    :run(ws,request(ws),DIRECT,bad.toString(),fix);
+            var repair=contexts.get(contexts.size()-1);
+            if(processed){
+                assertEquals(repair.get("numberIssue"),contexts.get(3).at("/deliveryIssue/numberIssue"));
+                assertEquals(2,proposal.path("steps").size());
+            }
+            assertEquals(2,repair.path("failedBinding").asInt());
+            assertEquals(processed?2:3,repair.at("/numberIssue/nonNumericRows").asInt());
+            assertFalse(formats.get(formats.size()-1).path("properties").has("outputs"));
+            assertEquals("propose",proposal.path("mode").asText(),proposal.toString());
+            assertEquals("工时",proposal.at("/bindings/2/field").asText());
+            assertEquals("sum",proposal.at("/bindings/2/mode").asText());
+            if(processed){
+                var failed=run(ws,request(ws),INTENT,program,bad.toString(),program,bad.without("outputs").toString());
+                assertTrue(failed.path("fallback").asBoolean(),failed.toString());
+                assertEquals(2,failed.path("bindings").size());
+                assertEquals(2,failed.path("steps").size());
+                assertFalse(failed.has("trialError"));
+                assertTrue(failed.path("reviewNotes").toString().contains("B3"));
+                assertTrue(tools.new Session(ws).execute("test_plan",failed.toString()).path("ok").asBoolean());
+            }
+        }
+    }
+    @Test void modelOmissionOfAFailedSumIsStillReportedAsPartial()throws Exception{
+        var ws=workspace(true,FIRST);
+        var bad=read(fill(MARKS));
+        ((ObjectNode)bad.at("/fills/2")).put("column","备注");
+        ObjectNode partial=bad.deepCopy().without("outputs");
+        partial.withArray("fills").remove(2);
+        var result=run(ws,request(ws),DIRECT,bad.toString(),partial.toString());
+        assertTrue(result.path("fallback").asBoolean(),result.toString());
+        assertTrue(result.path("reviewNotes").toString().contains("B3"));
+        assertEquals(2,result.path("bindings").size());
+    }
+    @Test void secondFillRepairIsAllowedWhenTheFailedColumnChanges()throws Exception{
+        var ws=workspace(true,FIRST);
+        var bad=read(fill(MARKS));
+        ((ObjectNode)bad.at("/fills/2")).put("column","备注");
+        var second=bad.deepCopy().without("outputs");
+        ((ObjectNode)second.at("/fills/2")).put("column","物料");
+        var result=run(ws,request(ws),DIRECT,bad.toString(),second.toString(),read(fill(MARKS)).without("outputs").toString());
+        assertEquals("备注",contexts.get(2).at("/numberIssue/field").asText());
+        assertEquals("物料",contexts.get(3).at("/numberIssue/field").asText());
+        assertEquals("工时",result.at("/bindings/2/field").asText());
+        assertFalse(result.path("fallback").asBoolean());
+    }
+    @Test void requiredUncleanSumIsExplicitlyDeferredWithoutChangingRowsOrRuntimeOptions()throws Exception{
+        var ws=workspace(true,FIRST.replace("K1,3,","K1,￥3元,"));
+        var req=request(ws);
+        ((ObjectNode)req.at("/state/layout/0")).putObject("directives").put("B3","fill");
+        var result=run(ws,req,DIRECT,fill(MARKS),read(fill(MARKS)).without("outputs").toString());
+        ReferenceComparatorTest.safe(result.toString());
+        assertEquals("propose",result.path("mode").asText(),result.toString());
+        assertTrue(result.path("fallback").asBoolean());
+        assertFalse(result.has("trialError")||result.has("overrides"));
+        var notes=result.path("reviewNotes").toString();
+        for(String text:List.of("用户指定位置","B3","暂未填入","数值格式清理"))assertTrue(notes.contains(text),notes);
+        assertEquals(2,result.path("bindings").size());
+        assertTrue(result.at("/design/unfilled").toString().contains("P1!B3"));
+        var trial=tools.new Session(ws).execute("test_plan",result.toString());
+        assertTrue(trial.path("ok").asBoolean(),trial.toString());
+        assertEquals(3,trial.at("/stages/0/rowCount").asInt());
+        assertFalse(tools.new Session(ws,req.at("/state/layout"),false,true).execute("test_plan",result.toString()).path("ok").asBoolean());
+    }
+    @Test void unrepairedNumericSortFallsBackToTestedSourceOutput()throws Exception{
+        var ws=workspace(false,FIRST);
+        var wrong=SORT.replace("\"工时\"","\"备注\"");
+        var p=run(ws,request(ws),INTENT,steps(FILTER,wrong),"{\"version\":1,\"step\":"+wrong+"}");
+        assertTrue(p.path("fallback").asBoolean(),p.toString());
+        assertTrue(p.path("reviewNotes").toString().contains("第 2 步"));
+        assertTrue(p.path("steps").isEmpty());
+        var trial=tools.new Session(ws).execute("test_plan",p.toString());
+        assertTrue(trial.path("ok").asBoolean());
+        assertEquals(3,trial.at("/outputs/0/rowCount").asInt());
     }
     @Test void emptySplitHasALocalVerifiedOptInAndNeverChangesTheKey()throws Exception{
         var ws=workspace(true,"物料,工时,班组\nA,1,甲\nB,2,乙\n合计,3,\n");
@@ -160,7 +310,8 @@ class DesignProtocolTest {
     }
     @Test void repairInstructionsAreNotUserMessages(){
         for(String raw:List.of("SPLIT_EMPTY: 不要将其他表的列名加入本表","SPLIT_KEYS: 请在 split.keys 中配置",
-                "GROUP_INVALID_NUMBER: steps[0].metrics[1].field","SUBTOTAL_COLUMNS: keys、match、field",
+                "GROUP_INVALID_NUMBER: steps[0].metrics[1].field","INVALID_NUMBER: bindings[0] 求和列包含空值或非数字",
+                "SUBTOTAL_COLUMNS: keys、match、field",
                 "invalid_calc_arg: constant:true","SPLIT_UNMATCHED_GROUP: 核对 split.input")){
             var text=FlowAssistant.trialIssue(raw);
             assertFalse(text.matches("(?s).*[A-Za-z_].*")||text.contains("不要将")||text.isBlank(),text);
@@ -370,10 +521,12 @@ class DesignProtocolTest {
         String bad=SORT.replace("有效行","分组");
         var p=run(ws,request(ws),INTENT.replace("subset","reshape"),steps(FILTER,group,bad),
                 "{\"version\":1,\"step\":"+bad+"}");
-        assertEquals("DESIGN_INVALID",p.path("errorCode").asText());
-        var issue=p.path("trialError").asText();
-        assertTrue(issue.contains("第 3 步")&&issue.contains("「分组」")&&issue.contains("「工时」")&&issue.contains("组、合计"),issue);
-        assertFalse(issue.contains("steps[")||p.has("steps"));
+        assertTrue(p.path("fallback").asBoolean(),p.toString());
+        var issue=p.path("reviewNotes").toString();
+        assertTrue(issue.contains("第 3 步")&&issue.contains("引用列不存在"),issue);
+        assertFalse(issue.contains("steps["));
+        assertTrue(p.path("steps").isEmpty());
+        assertEquals("来源1",p.at("/outputs/0/input").asText());
         var actual=contexts.get(2).path("actualInput");
         assertEquals("分组",actual.path("from").asText());
         assertEquals("工时",actual.path("missingColumn").asText());
@@ -761,9 +914,16 @@ class DesignProtocolTest {
         for(var repair:List.of(steps(FILTER,SORT),"{\"version\":1,\"step\":"+SORT.replace("工时排序","替换步骤")+"}",
                 "{\"version\":1,\"step\":"+bad+"}")){
             var p=run(ws,request(ws),INTENT,steps(FILTER,bad),repair);
-            assertEquals("DESIGN_INVALID",p.path("errorCode").asText());
-            assertTrue(p.path("trialError").asText().contains("第 2 步"),p.toString());
-            assertFalse(p.has("steps")||p.has("outputs"));
+            if(repair.contains("缺列")){
+                assertTrue(p.path("fallback").asBoolean(),p.toString());
+                assertTrue(p.path("steps").isEmpty());
+                assertEquals("来源1",p.at("/outputs/0/input").asText());
+                assertTrue(p.path("reviewNotes").toString().contains("第 2 步"));
+            }else{
+                assertEquals("DESIGN_INVALID",p.path("errorCode").asText());
+                assertTrue(p.path("trialError").asText().contains("第 2 步"),p.toString());
+                assertFalse(p.has("steps")||p.has("outputs"));
+            }
         }
     }
     @Test void aSingleOutputCannotBypassTheLastStageAndOnlyItsSourceCanBeRepaired()throws Exception{
@@ -1112,5 +1272,67 @@ class DesignProtocolTest {
         var blocked=run(ws,req,q.toString());
         assertEquals("DESIGN_INVALID",blocked.path("errorCode").asText());
         assertFalse(blocked.has("questions")||blocked.has("bindings"));
+    }
+    @Test void inspectCachesLocalEvidenceAndOpenIntentAsksBeforeExcludingRows()throws Exception{
+        var original=workspace(true,"物料,工时,标记,客户名称\nK1,7,X,隐私客户甲\nK2,58291.73,,HT-X773\nK3,13,X,个人备注\n");
+        var path=root.resolve("秘密文件.xlsx");
+        try(var b=new XSSFWorkbook();var out=Files.newOutputStream(path)){
+            var sheet=b.createSheet("登记");
+            sheet.createRow(0).createCell(0).setCellValue("物料");
+            var a=sheet.createRow(1);a.createCell(0).setCellValue("K1");a.createCell(1).setCellValue(7);
+            var c=sheet.createRow(2);c.createCell(0).setCellValue("K3");c.createCell(1).setCellValue(13);
+            var total=sheet.createRow(3);total.createCell(0).setCellValue("总工时");total.createCell(1).setCellValue(20);
+            b.write(out);
+        }
+        var ws=new AgentWorkspaceService.Workspace("session","actor","A",original.basePlan(),original.sources(),
+                original.layout(),"secret@example.com.xlsx",path,1,Instant.now(),Instant.now());
+        var session=tools.new Session(ws,json.readTree(HINTS),false);
+        assertNull(session.referenceInference);
+        var info=session.execute("inspect_layout_and_reference","{}");
+        ReferenceComparatorTest.safe(info.toString());
+        assertTrue(info.has("reference"));
+        var cached=session.referenceInference;
+        assertEquals("notEmpty",info.at("/referenceInference/filterCandidates/0/fn").asText(),info.toString());
+        assertEquals(info,session.execute("inspect_layout_and_reference","{}"));
+        assertSame(cached,session.referenceInference);
+
+        var req=request(ws);
+        var card=run(ws,req,DIRECT);
+        assertEquals("clarify",card.path("mode").asText(),card.toString());
+        assertTrue(card.path("steps").isEmpty());
+        assertEquals("保留全部数据",card.at("/questions/0/options/0").asText());
+        assertTrue(card.at("/questions/0/recommendedOption").asText().contains("排除 1 行"));
+        assertTrue(card.at("/questions/0/reason").asText().contains("保留 2 行"));
+        assertTrue(card.at("/design/skills").toString().contains("1 条筛选"));
+        assertEquals(cached,contexts.get(0).at("/evidence/referenceInference"));
+
+        req.withArray("messages").addObject().put("role","user").put("content","提交回答");
+        req.withObject("/state").put("forcePropose",true).putObject("decisions").put("supplement","")
+                .putArray("items").addObject().put("question",card.at("/questions/0/question").asText())
+                .put("answer",card.at("/questions/0/recommendedOption").asText());
+        String filter="""
+                {"op":"filter","name":"有效行","from":"S1","column":"标记","test":"notEmpty"}
+                """;
+        var proposal=run(ws,req,INTENT.replace("仅保留工时大于2的行","标记非空").replace("按工时降序导出","筛选后填表"),
+                steps(filter),fill(MARKS.replace("S1","有效行")));
+        assertEquals("propose",proposal.path("mode").asText(),proposal.toString());
+        assertTrue(proposal.path("questions").isEmpty());
+        assertEquals("notEmpty",proposal.at("/steps/0/fn").asText());
+    }
+    @Test void localDiscrepanciesListCompetingFormulasAndOfferBlankWithoutChoosingForUser()throws Exception{
+        var context=read("""
+            {"evidence":{"referenceInference":{"ambiguousCandidates":[{"at":"P1!B2","options":[
+              {"from":"S1","column":"工时","mode":"calc","fn":"sub","arg":"目标","checkedFiles":1},
+              {"from":"S1","column":"工时","mode":"calc","fn":"sub","arg":"预计","checkedFiles":1}]}],
+              "unexplainedTargets":[{"at":"P1!C2","detail":true,"expectedKind":"number"}]}}}
+            """);
+        var intent=read(DIRECT);
+        ExcelSkills.clarifyReference(intent,context);
+        var card=FlowAssistant.validate(json,intent.put("mode","clarify").put("message","请确认").toString());
+        assertTrue(card.at("/questions/0/options/0").asText().contains("减「目标」"));
+        assertTrue(card.at("/questions/0/options/1").asText().contains("减「预计」"));
+        assertFalse(card.at("/questions/0/recommended").asBoolean());
+        assertTrue(card.at("/questions/1/question").asText().contains("P1!C2"));
+        assertEquals("留空",card.at("/questions/1/options/0").asText());
     }
 }

@@ -199,7 +199,7 @@ class AgentToolsAndLoopTest {
             new FlowAssistant(json,client,"test",tools).stream(req,create(),events::append);
             String result=events.toString();
             safe(result);
-            assertEquals(offline?1:2,client.calls);
+            assertEquals(offline?1:3,client.calls);
             assertFalse(result.contains("generatedBy")||result.contains("比对一致")||result.contains("test_plan"),result);
             assertTrue(result.contains("草稿未修改")||result.contains("未能取得有效建议"),result);
         }
@@ -210,7 +210,7 @@ class AgentToolsAndLoopTest {
             @Override String chat(Model m,List<Map<String,String>> messages,boolean test){return patch("E9");}
             ChatTurn call(String name,String args){return new ChatTurn("",List.of(new ToolCall("id"+turn,name,args)),false);}
             @Override ChatTurn chatWithTools(Model model,List<Map<String,Object>> messages,List<Map<String,Object>> definitions){
-                assertEquals(4,definitions.size());
+                assertEquals(8,definitions.size());
                 var last=messages.get(messages.size()-1).get("content").toString();
                 safe(last);
                 return switch(++turn){
@@ -274,10 +274,10 @@ class AgentToolsAndLoopTest {
             }
             @Override ChatTurn chatWithTools(Model model,List<Map<String,Object>> messages,List<Map<String,Object>> definitions){
                 turn++;
-                if(turn<=5)return new ChatTurn("",List.of(new ToolCall("c"+turn,"test_plan","{\"sources\":[{\"name\":\"源\",\"sheet\":\"\",\"header\":2}]}")),false);
-                if(turn==6)return new ChatTurn("",List.of(new ToolCall("c6","test_plan",patch("E9"))),false);
-                // Even if the model tries a 7th tool call after test_plan already passed, return the verified patch!
-                return new ChatTurn("",List.of(new ToolCall("c7","compare_reference","{}")),false);
+                if(turn<=9)return new ChatTurn("",List.of(new ToolCall("c"+turn,"dry_run_steps",
+                        "{\"steps\":[{\"op\":\"sort\",\"name\":\"检查"+turn+"\",\"input\":\"源\",\"field\":\"金额\",\"fn\":\"asc\"}]}")),false);
+                assertEquals(10,turn);
+                return new ChatTurn("",List.of(new ToolCall("c10","test_plan",patch("E9"))),false);
             }
         };
         String events=run(client);
@@ -351,7 +351,7 @@ class AgentToolsAndLoopTest {
             assertTrue(client.chatWithTools(new ModelClient.Model("OLLAMA",base,"legacy",null),List.of(),tools.toolDefinitions()).toolsUnsupported());
             for(var req:requests){
                 assertFalse(req.has("format")||req.has("response_format"));
-                assertEquals(4,req.get("tools").size());
+                assertEquals(8,req.get("tools").size());
             }
         }finally{server.stop(0);}
     }
@@ -406,7 +406,7 @@ class AgentToolsAndLoopTest {
         assertTrue(events.contains("流水号"));
         assertFalse(events.contains("筛选后为 0 行"));
     }
-    @Test void sixthFailedTrialDoesNotCompareOrPublishProbe()throws Exception{
+    @Test void duplicateFailedTrialDoesNotCompareOrPublishProbe()throws Exception{
         for(boolean full:List.of(false,true)){
             var candidate=json.readTree(patch("E9"));
             if(!full)while(candidate.get("bindings").size()>1)
@@ -419,7 +419,7 @@ class AgentToolsAndLoopTest {
                 @Override String chat(Model model,List<Map<String,String>> messages,boolean test){return "invalid";}
             };
             var events=run(client);
-            assertEquals(6,client.turn);
+            assertEquals(4,client.turn);
             assertFalse(events.contains("compare_reference"));
             assertEquals(full,events.contains("\"mode\":\"propose\""),events);
             if(!full)assertTrue(events.contains("EMPTY_FILTER_0_ROWS"),events);

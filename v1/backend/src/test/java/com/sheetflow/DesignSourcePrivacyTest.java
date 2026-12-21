@@ -58,6 +58,7 @@ class DesignSourcePrivacyTest {
         var events=new StringBuilder();
         new FlowAssistant(json,client,"测试",new AgentTools(json,null)).stream(request,ws,events::append);
         assertTrue(replies.isEmpty(),events.toString());
+        if(!disclosed)assertFalse(events.toString().contains(secret));
         for(String line:events.toString().split("\n"))if(line.startsWith("data: ")){
             var p=json.readTree(line.substring(6)).at("/snapshot/proposal");
             if(!p.has("steps"))continue;

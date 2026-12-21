@@ -13,11 +13,13 @@ import java.util.regex.Pattern;
 final class DesignPlanner {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(DesignPlanner.class);
     interface Host {
+        default void backtrack()throws IOException{}
         String generate(String phase,List<Map<String,String>> messages,ObjectNode schema)
                 throws IOException,InterruptedException,ExecutionException;
         DesignCompiler.Work calculate(DesignCompiler compiler,JsonNode work,List<String> operations)
                 throws IOException,InterruptedException,ExecutionException,Invalid;
-        JsonNode trial(ObjectNode patch)throws IOException,InterruptedException,ExecutionException;
+        JsonNode trial(ObjectNode patch,boolean confirmedRepeat)throws IOException,InterruptedException,ExecutionException;
+        ObjectNode recover(String failure)throws IOException,InterruptedException,ExecutionException;
         ObjectNode proposal()throws IOException,InterruptedException,ExecutionException;
     }
     private static final String COMMON="""
@@ -51,7 +53,8 @@ final class DesignPlanner {
         用户已经明确给出了处理步骤、输出和取数规则时直接设计，questions 必须是 []。否则只把影响结果且无法从要求和文件确定的问题集中到一轮，最多四项。每题尽量给出可直接执行、含义不同的 options，选项中不加推荐标记。
         对 questions 中每一题单独检查证据，并在该题内部填写 recommendedOption 和 reason。逐题核对用户原话、列名、非空数与总行数、实测匹配率或参考成品核对结果。如证据支持一个选项，recommendedOption 原样复制完整选项，reason 用一句话说明具体依据和取舍。不要用选项编号或只写 true。没有充分依据的那一题两个字段都填空字符串，继续检查其他题。不能根据惯例替用户决定是否删行、重复或改动金额。
         """;
-    private static final String WORK="""
+    private static final String REVISION="交付核验发现上游问题。根据 deliveryIssue、previousProcessing 和 tables 修正相关步骤，保留其他规则、intent 和 confirmedKey。不要靠跳过步骤或擅自删除记录规避错误。若只有求和标注选错，保持加工不变，交由标注阶段修正。"+RepairPrompt.NUMBER_GUIDE;
+    private static final String WORK=ExcelSkills.REFERENCE_RULES+"""
         阶段二，仅编写加工步骤。每步 name 为唯一的简短业务名称，from 和 right 使用 S1 等来源编号或前面步骤的完整 name，不得引用输出表。按先后依赖排列，分支从正确的上游分别开始。逐条落实用户指定的步骤、名称、条件和顺序，不能自行增加转换。
         填格、取首行、明细逐行展示、合计格求和、分文件、修改输出名称都在交付阶段完成。各表独立展示时不关联，保留原始粒度。用户明确要筛除的记录必须先 filter，再做其他运算。涉及多表的筛选需逐表实现。
         若有 referenceInference.processCandidates，只有符合用户要求和分组依据时才可参考。group 是按 groupBy 汇总，filteredSum 是按 where 列空或非空筛选后汇总，calc 是逐行运算。不得直接复制候选对象为步骤。
@@ -91,7 +94,7 @@ final class DesignPlanner {
     private JsonNode selectedKey;
     private boolean shareDetails(){return selectedKey!=null&&selectedKey.has("repeat");}
     private final List<String> corrections=new ArrayList<>();
-    private boolean retriedIntent;
+    private boolean retriedIntent,failedTrial;
     private final Set<String> manualOnly=new HashSet<>();
     DesignPlanner(ObjectMapper json,DesignCompiler compiler,Host host,ObjectNode context,boolean answered,boolean singleHeader,GroupingDecision grouping){
         this.json=json;this.compiler=compiler;this.host=host;this.context=context;this.answered=answered;
@@ -174,7 +177,7 @@ final class DesignPlanner {
             if(allowProjection&&facts.path("sources").size()>1)instruction+="analysis 只列出实测候选。多对多时不能根据键名自行拼表。";
             else facts.withObject("/evidence").remove("analysis");
         }
-        if(facts.at("/evidence/referenceInference").isObject())instruction+="referenceInference 是本地成品比对结果。verifiedCells 为零只代表份数一致。优先使用多份已核对的取值证据，不得覆盖用户要求。";
+        if(facts.at("/evidence/referenceInference").isObject())instruction+=ExcelSkills.REFERENCE_RULES+(closed?"":ExcelSkills.REFERENCE_QUESTIONS);
         facts.withObject("/evidence").remove(List.of("possibleJoins","candidateRegions"));
         var result=readIntent("理解输出目标和取数规则",instruction,providerSchema,schema,facts);
         if(grouping.hasCorrection()){
@@ -187,10 +190,13 @@ final class DesignPlanner {
         if(specified&&!answered&&"unknown".equals(result.path("scope").asText())){
             schema=DesignProtocol.intent(false);
             facts.set("known",result);
-            result=readIntent("核对尚未明确的条件",scope+INTENT_QUESTIONS+"仅针对影响结果的缺失条件提问。",
+            result=readIntent("核对尚未明确的条件",scope+INTENT_QUESTIONS+ExcelSkills.REFERENCE_QUESTIONS+"仅针对影响结果的缺失条件提问。",
                     DesignProtocol.providerIntent(false,allowProjection),schema,facts);
         }
-        if(!closed)ExcelSkills.clarifyGrouping(result,groupConflict);
+        if(!closed){
+            ExcelSkills.clarifyGrouping(result,groupConflict);
+            ExcelSkills.clarifyReference(result,context);
+        }
         return result;
     }
     private ObjectNode design(JsonNode result,String error){
@@ -305,6 +311,7 @@ final class DesignPlanner {
             }
             var targets=projectionTargets();
             if(targets!=null)instructions+="每个条件列必须用 at 列出所有对应的目标，包括该分类的明细格和合计格。单值按该分类求和。take 必须按目标完整语义选择，区分原始总额与扣除已完成部分后的余额。不得把无关格或用户指定留空的格列入。";
+            if(!backtracks.isEmpty())instructions+=REVISION;
             var format=DesignProtocol.projection(ids,split&&!shareDetails()&&!lockedLink,options,targets);
             var spec=ask("按表编写取值条件",instructions,format,facts);
             DesignProtocol.check(spec,format,"$");
@@ -359,24 +366,26 @@ final class DesignPlanner {
         String guide=WORK+(ops.contains("reconcile")?RECONCILIATION:"");
         String instructions=guide+"本轮允许的操作为 "+String.join("、",ops)+"。每步 op 只能从允许列表中选择。分文件、输出表和标注都不是操作，不要放进 steps。";
         if(ops.contains("group"))instructions+="同表多项分类合计还可用 conditional_sum，group_by 为分组列，rules 每项用 when 的 column、test、values 判断本行，sum 指定求和列，as 为新列名。";
+        if(!backtracks.isEmpty())instructions+=REVISION;
         var spec=ask("编写加工步骤",instructions,DesignProtocol.program(ops),facts);
         ExcelProgram.expand(spec,ops);
-        // At most one edit to each of two failing instructions. The model
-        // cannot replace a preceding step, the user intent, or the source list.
-        var fixed=new HashSet<Integer>();
+        var fixed=new Repairs();
         for(;;){
             try{return host.calculate(compiler,spec,ops);}
             catch(Invalid problem){
                 var match=STEP.matcher(problem.path);
-                if(!match.find()||fixed.size()>=2)throw problem;
+                if(!match.find())throw problem;
                 int n=Integer.parseInt(match.group(1));
-                if(!fixed.add(n)||n>=spec.path("steps").size())throw problem;
+                if(n>=spec.path("steps").size()||!fixed.allow(String.valueOf(n),problem,null))throw problem;
                 String location="第 "+(n+1)+" 步";
                 var previous=spec.path("steps").path(n);
                 boolean invalidOp=problem.path.endsWith(".op");
                 var repair=facts.deepCopy();
                 repair.set("steps",spec.get("steps"));
                 repair.put("problem",problem.getMessage()).put("index",n);
+                if(problem instanceof DesignCompiler.NumericStep numeric){
+                    for(String k:List.of("errorCode","error","numberIssue"))if(numeric.feedback.has(k))repair.set(k,numeric.feedback.get(k));
+                }
                 if(invalidOp){
                     repair.set("allowedOps",json.valueToTree(ops));
                     repair.remove("evidence");
@@ -390,7 +399,8 @@ final class DesignPlanner {
                 var schema=DesignProtocol.repairStep(problem instanceof DesignFields.Missing&&!"join".equals(previous.path("op").asText())
                         ?List.of(previous.path("op").asText()):ops,lockedName);
                 repair.set("failedStep",previous);
-                var reply=ask("只修正"+location,(invalidOp?"仅能使用 allowedOps 中的单一操作，按下面列出的合法格式改写，不要交付整份程序。":guide)+"只返回修正后的 failedStep，放在 step 中。保持已有合法步骤名，不能修改其他步骤。actualInput 为本地执行到此步时的真实输入，引用该表只能选 columns 中的列。不能跳过已确认的加工或用含义不同的列替代。",schema,repair);
+                String guidance=problem instanceof DesignCompiler.NumericStep?guide+RepairPrompt.NUMBER_GUIDE:guide;
+                var reply=ask("只修正"+location,(invalidOp?"仅能使用 allowedOps 中的单一操作，按下面列出的合法格式改写，不要交付整份程序。":guidance)+"只返回修正后的 failedStep，放在 step 中。保持已有合法步骤名，不能修改其他步骤。actualInput 为本地执行到此步时的真实输入，引用该表只能选 columns 中的列。不能跳过已确认的加工或用含义不同的列替代。",schema,repair);
                 if(invalidOp)reply=ExcelProgram.localEdit(reply,spec.get("steps"),n,ops);
                 try{DesignProtocol.check(reply,schema,"$");}
                 catch(Invalid ignored){
@@ -416,11 +426,61 @@ final class DesignPlanner {
     private static Invalid trialIssue(JsonNode trial){
         String code=trial.path("errorCode").asText("");
         String key=code.startsWith("SPLIT_")?"split":code.startsWith("OUTPUT_")?"outputs":
-                code.startsWith("LAYOUT_")||"INCOMPLETE_PLAN".equals(code)?"fills":"";
+                code.startsWith("LAYOUT_")||"INCOMPLETE_PLAN".equals(code)||trial.path("failedBinding").isInt()?"fills":"";
         String raw=trial.path("error").asText("试算未通过");
         return new Invalid(key.isEmpty()?"$.trial":"$."+key,FlowAssistant.trialIssue(raw)){
             @Override public String getMessage(){return path+" · "+raw;}
         };
+    }
+    // Retry only when the cause or location changed. Share the delivery budget across backtracks.
+    private static final class Repairs {
+        private final Map<String,Set<List<Object>>> seen=new HashMap<>();
+        private int used;
+        boolean allow(String section,Invalid problem,JsonNode trial){
+            var prior=seen.computeIfAbsent(section,k->new HashSet<>());
+            var issue=trial==null?MissingNode.getInstance():trial;
+            if(used>=4||prior.size()>=2||!prior.add(List.of(problem.path,problem.reason,problem.affected,
+                    issue.path("errorCode"),issue.path("failedStep"),issue.path("failedBinding"),issue.path("numberIssue"))))return false;
+            used++;
+            return true;
+        }
+    }
+    private final Repairs deliveryRepairs=new Repairs();
+    private final Set<JsonNode> backtracks=new HashSet<>();
+    private ObjectNode upstream(Invalid problem,JsonNode trial){
+        if(backtracks.size()>=2||work.steps().isEmpty()||problem instanceof DesignProtocol.ReplyFormat)return null;
+        String code=trial==null?"":trial.path("errorCode").asText();
+        if(selectedKey!=null&&(problem.path.startsWith("$.split")||code.startsWith("SPLIT_")))return null;
+        var issue=json.createObjectNode();
+        if(problem instanceof DesignFields.Missing missing){
+            if(!work.terminals().contains(missing.input)||work.tables().values().stream()
+                    .noneMatch(t->t.model().columns().contains(missing.field)))return null;
+            issue.put("from",missing.input).put("missingColumn",missing.field);
+            code="FIELD_NOT_FOUND";
+        }else if(problem.reason.equals("明细的取值表为 0 行")&&work.instructions().isArray()){
+            for(var step:work.instructions())if("filter".equals(step.path("op").asText())){
+                var table=work.tables().get(step.path("name").asText());
+                if(table!=null&&table.count()==0)code="EMPTY_FILTER_0_ROWS";
+            }
+        }
+        if(!Set.of("EMPTY_FILTER_0_ROWS","FIELD_NOT_FOUND","LEDGER_EMPTY_KEY","GROUP_INVALID_NUMBER","INVALID_NUMBER","SPLIT_UNMATCHED_GROUP").contains(code))return null;
+        if(trial!=null)for(String key:List.of("failedStep","failedBinding","numberIssue"))
+            if(trial.has(key))issue.set(key,trial.get(key));
+        issue.put("errorCode",code);
+        return backtracks.contains(issue)?null:issue;
+    }
+    private ObjectNode deliveryFacts(JsonNode pairs){
+        var facts=context.deepCopy();
+        facts.remove(List.of("fieldEnums","evidence"));
+        facts.set("intent",intent);
+        facts.set("tables",compiler.tableCatalog(work));
+        facts.set("processing",work.instructions());
+        if(selectedKey!=null)facts.set("confirmedKey",selectedKey);
+        if(context.at("/evidence/referenceInference").isObject())
+            facts.set("referenceInference",context.at("/evidence/referenceInference"));
+        if("split".equals(intent.path("scope").asText())&&!pairs.isEmpty())facts.set("possibleSplitKeys",pairs);
+        if(!work.steps().isEmpty())facts.set("terminalSteps",json.valueToTree(work.terminals()));
+        return facts;
     }
     // Only steps that append a column preserve all existing values and row positions.
     // Equal counts or matching headers on separate branches are insufficient.
@@ -493,7 +553,9 @@ final class DesignPlanner {
             corrections.add(cells.get(0).at()+" 所在明细行统一取自「"+from+"」");
         });
     }
-    private ObjectNode deliver(ObjectNode facts,boolean split)throws IOException,InterruptedException,ExecutionException,Invalid{
+    private ObjectNode deliver(JsonNode pairs,boolean split,ObjectNode calculation,List<String> operations)
+            throws IOException,InterruptedException,ExecutionException,Invalid{
+        var facts=deliveryFacts(pairs);
         var allowed=projection==null?work.tables().keySet():projection.results().values();
         var schema=DesignProtocol.delivery(allowed,compiler.hasLayout(),split&&projection==null);
         String instructionText=DELIVERY;
@@ -530,15 +592,26 @@ final class DesignPlanner {
             DesignProtocol.check(spec,schema,"$");
             spec.set("split",projection.split());
         }
-        var fixed=new HashSet<String>();
         JsonNode trial=null;
         for(;;){
             try{
+                trial=null;
                 var patch=compiler.delivery(work,spec,split);
                 if(selectedKey!=null&&!selectedKey.path("column").asText().equals(patch.at("/split/field").asText()))
                     throw new Invalid("$.split","分组字段与已选择的「"+selectedKey.path("column").asText()+"」不一致，不能改用其他列");
-                trial=host.trial(patch);
-                if(!trial.path("ok").asBoolean()){
+                trial=host.trial(patch,projection!=null&&shareDetails());
+                if(trial.path("protected").asBoolean())throw new Invalid("$.protected","本次修改超出允许范围或影响了已锁定规则，请核对编辑范围");
+                failedTrial=!trial.path("ok").asBoolean();
+                if(failedTrial){
+                    int failed=trial.path("failedBinding").asInt(-1);
+                    if(failed>=0&&failed<patch.path("bindings").size()){
+                        var binding=patch.path("bindings").get(failed);
+                        String key=binding.path("sheet").asText()+"!"+binding.path("cell").asText();
+                        String at=spec.path("fills").path(failed).path("at").asText().strip().replace("$","").toUpperCase(Locale.ROOT);
+                        if(at.matches("P[1-9][0-9]*![A-Z]{1,2}[1-9][0-9]{0,2}"))
+                            deferred.put(key,"第 "+at.substring(1,at.indexOf('!'))+" 张表 "+binding.path("cell").asText()
+                                    +" 暂未填入新值，保留原样。"+VerifiedFallback.reason(trial)+"。");
+                    }
                     // Changing just the grouping key cannot resolve empty source
                     // values. Keep the user's split and offer a separately tested option.
                     if(trial.hasNonNull("splitIssue")&&"SPLIT_EMPTY".equals(trial.path("errorCode").asText())){
@@ -560,24 +633,27 @@ final class DesignPlanner {
                     }
                     throw issue;
                 }
-                var result=host.proposal();
-                if(projection!=null){
-                    projection.notes().forEach(result.withArray("reviewNotes")::add);
-                    for(var entry:projection.results().entrySet()){
-                        String filtered=shareDetails()?entry.getKey()+" · 分组键非空":entry.getValue();
-                        int excluded=work.tables().get(entry.getKey()).count()-work.tables().get(filtered).count();
-                        if(excluded>0)result.withArray("reviewNotes").add(entry.getKey()+" 有 "+excluded+" 行分组键为空，建议排除，请核对。");
-                    }
-                }
-                var details=design(result,null);
-                if(compiler.hasLayout())details.set("unfilled",compiler.unfilled(result));
-                result.set("design",details);
-                result.put("message",projection!=null&&compiler.hasLayout()?"本次试算只验证了模板工作簿。请核对各页取值和未填位置，额外文件未在此处生成。":
-                        intent.path("goal").asText().replaceFirst("[。.!！]+$","")+"。已用本次文件试算，请核对建议。");
-                return result;
+                return finish(host.proposal());
             }catch(Invalid problem){
+                var revision=upstream(problem,trial);
+                if(revision!=null&&!operations.isEmpty()){
+                    backtracks.add(revision.deepCopy());
+                    host.backtrack();
+                    calculation.set("deliveryIssue",revision);
+                    calculation.set("previousProcessing",work.instructions());
+                    calculation.set("tables",compiler.tableCatalog(work));
+                    var previous=work.instructions();
+                    work=calculate(calculation,operations);
+                    if(!previous.equals(work.instructions())){
+                        corrections.add("交付核验后回退修正加工步骤");
+                        return deliver(pairs,split,calculation,operations);
+                    }
+                    // The processing was already correct. Keep the failed fills, evidence
+                    // and repair budget in this iteration instead of restarting delivery.
+                    if(!revision.has("failedBinding"))throw problem;
+                }
                 var key=section(problem);
-                if(key==null||!schema.path("properties").has(key)||fixed.size()>=2||!fixed.add(key))throw problem;
+                if(key==null||!schema.path("properties").has(key)||!deliveryRepairs.allow(key,problem,trial))throw problem;
                 if(problem instanceof DesignCompiler.RowConflict conflict){
                     repairRows(conflict,facts,spec);
                     continue;
@@ -585,7 +661,7 @@ final class DesignPlanner {
                 var repair=facts.deepCopy();
                 repair.set("previous",spec);
                 repair.put("problem",problem.getMessage());
-                if(trial!=null)for(String k:List.of("bindingIssues","splitChecks","reviewNotes"))if(trial.has(k))repair.set(k,trial.get(k));
+                if(trial!=null)for(String k:List.of("bindingIssues","splitChecks","reviewNotes","numberIssue","failedBinding","errorCode"))if(trial.has(k))repair.set(k,trial.get(k));
                 var affected=problem.affected;
                 if(problem.path.equals("$.split.keys")&&!affected.isEmpty()){
                     // Never replace the chosen split, filename or existing pairs
@@ -619,6 +695,8 @@ final class DesignPlanner {
                         targeted?DesignProtocol.repairFills(schema,affected):DesignProtocol.part(schema,key);
                 String label=switch(key){case "split"->"分文件规则";case "outputs"->"输出表";default->"单元格标注";};
                 String instruction="只返回修正后的 "+key+" 部分，其他部分已锁定。";
+                if(repair.has("failedBinding"))
+                    instruction+=RepairPrompt.NUMBER_GUIDE+"failedBinding 从 0 开始，核对对应标注的来源、列和模式。仅在目标确实不是求和时更改模式。";
                 if(fromOnly){
                     label="输出表的取值来源";
                     instruction="只返回单张输出表的正确 from。输出表名、列和加工步骤已锁定。";
@@ -653,6 +731,39 @@ final class DesignPlanner {
             }
         }
     }
+    private final Map<String,String> deferred=new LinkedHashMap<>();
+    private ObjectNode finish(ObjectNode result){
+        if(projection!=null&&work!=null){
+            projection.notes().forEach(result.withArray("reviewNotes")::add);
+            for(var entry:projection.results().entrySet()){
+                String filtered=shareDetails()?entry.getKey()+" · 分组键非空":entry.getValue();
+                int excluded=work.tables().get(entry.getKey()).count()-work.tables().get(filtered).count();
+                if(excluded>0)result.withArray("reviewNotes").add(entry.getKey()+" 有 "+excluded+" 行分组键为空，建议排除，请核对。");
+            }
+        }
+        var pending=new ArrayList<String>();
+        deferred.forEach((at,note)->{
+            for(var binding:result.path("bindings"))
+                if(at.equals(binding.path("sheet").asText()+"!"+binding.path("cell").asText()))return;
+            for(var prior:result.path("reviewNotes"))if(prior.asText().endsWith(note))return;
+            pending.add(note);
+        });
+        boolean fallback=result.path("fallback").asBoolean()||!pending.isEmpty();
+        if(fallback)VerifiedFallback.mark(result,pending);
+        var details=design(result,null);
+        if(compiler.hasLayout())details.set("unfilled",compiler.unfilled(result));
+        result.set("design",details);
+        if(!fallback)result.put("message",projection!=null&&compiler.hasLayout()?"本次试算只验证了模板工作簿。请核对各页取值和未填位置，额外文件未在此处生成。":
+                intent.path("goal").asText().replaceFirst("[。.!！]+$","")+"。已用本次文件试算，请核对建议。");
+        return result;
+    }
+    private ObjectNode recover(String failure)throws IOException,InterruptedException,ExecutionException{
+        var result=host.recover(failure);
+        if(result==null)return null;
+        // Do not describe discarded processing as part of the recovered output.
+        if(work!=null&&work.steps().size()!=result.path("steps").size())work=null;
+        return finish(result);
+    }
     ObjectNode run()throws IOException,InterruptedException,ExecutionException{
         try{
             intent=describe();
@@ -675,19 +786,20 @@ final class DesignPlanner {
                 if("split".equals(intent.path("scope").asText())&&!pairs.isEmpty())calculation.set("possibleSplitKeys",pairs);
             }
             var operations=DesignProtocol.operations(intent.path("process").asText());
-            work=operations.isEmpty()?host.calculate(compiler,json.createObjectNode(),operations):calculate(calculation,operations);
-            var facts=context.deepCopy();
-            facts.remove(List.of("fieldEnums","evidence"));
-            facts.set("intent",intent);
-            facts.set("tables",compiler.tableCatalog(work));
-            facts.set("processing",work.instructions());
-            if(selectedKey!=null)facts.set("confirmedKey",selectedKey);
-            if(context.at("/evidence/referenceInference").isObject())
-                facts.set("referenceInference",context.at("/evidence/referenceInference"));
-            if("split".equals(intent.path("scope").asText())&&!pairs.isEmpty())facts.set("possibleSplitKeys",pairs);
-            if(!work.steps().isEmpty())facts.set("terminalSteps",json.valueToTree(work.terminals()));
-            return deliver(facts,"split".equals(intent.path("scope").asText()));
+            work=operations.isEmpty()?host.calculate(compiler,json.createObjectNode(),operations):calculate(calculation.deepCopy(),operations);
+            boolean split="split".equals(intent.path("scope").asText());
+            return deliver(pairs,split,calculation,operations);
+        }catch(IOException|ExecutionException unavailable){
+            if(failedTrial){
+                var recovered=recover(null);
+                if(recovered!=null)return recovered;
+            }
+            throw unavailable;
         }catch(DesignProtocol.ReplyFormat error){
+            if(failedTrial){
+                var recovered=recover(null);
+                if(recovered!=null)return recovered;
+            }
             LOG.warn("Design reply rejected phase={} kind={} intentRetry={}",
                     intent==null?"intent":work==null?"processing":"delivery",error.kind,retriedIntent);
             var result=json.createObjectNode().put("errorCode","DESIGN_INVALID").put("failureKind","modelReply")
@@ -698,6 +810,18 @@ final class DesignPlanner {
             LOG.warn("Design validation failed phase={} path={} kind={} revisions={}",
                     intent==null?"intent":work==null?"processing":"delivery",error.path,
                     error instanceof DesignFields.Missing?"missing_column":"invalid",corrections.size());
+            var step=STEP.matcher(error.path);
+            String workIssue=null;
+            if((error instanceof DesignCompiler.FailedCalculation||error instanceof DesignFields.Missing)&&step.find()){
+                String advice=error instanceof DesignCompiler.NumericStep numeric?VerifiedFallback.reason(numeric.feedback):
+                        error instanceof DesignFields.Missing?"引用列不存在，请核对上游列名":
+                        Objects.requireNonNullElse(RepairPrompt.stepAdvice(RepairPrompt.errorCode(error.reason)),"计算未通过，请核对输入列和运算规则");
+                workIssue="第 "+(Integer.parseInt(step.group(1))+1)+" 步未完成，"+advice;
+            }
+            if((failedTrial||workIssue!=null)&&!error.path.startsWith("$.split")&&!error.path.equals("$.protected")){
+                var recovered=recover(workIssue);
+                if(recovered!=null)return recovered;
+            }
             String reason=error.display();
             var result=json.createObjectNode().put("message","方案未通过校验，草稿未修改。")
                     .put("trialError",reason).put("errorCode","DESIGN_INVALID");

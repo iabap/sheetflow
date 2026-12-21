@@ -23,6 +23,15 @@ public final class FlowEngine {
     @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown=true)
     public record Plan(List<Source> sources, List<Step> steps, List<Output> outputs, String instructions,
                        List<FlowLayout.Binding> bindings, FlowBatch.Split split, String serialRule) {
+        public Plan {
+            var refs=SourceReferences.forPlan(sources,steps,outputs,bindings,split);
+            if(refs!=null){
+                if(steps!=null)steps=steps.stream().map(refs::step).toList();
+                if(outputs!=null)outputs=outputs.stream().map(refs::output).toList();
+                if(bindings!=null)bindings=bindings.stream().map(refs::binding).toList();
+                split=refs.split(split);
+            }
+        }
         public Plan(List<Source> sources,List<Step> steps,List<Output> outputs,String instructions,List<FlowLayout.Binding> bindings,FlowBatch.Split split){
             this(sources,steps,outputs,instructions,bindings,split,null);
         }
@@ -129,16 +138,39 @@ public final class FlowEngine {
         if(!(v instanceof String))return parseNumber(raw,field);
         if(overrides.cleanNumbers())return parseNumber(cleanNumber(raw),field);
         try{return parseNumber(raw,field);}
-        catch(IllegalArgumentException invalid){
-            try{parseNumber(cleanNumber(raw),field);cleanableNumber=true;}
-            catch(IllegalArgumentException ignored){ /* Never replace missing or invalid data. */ }
+        catch(InvalidNumber invalid){
+            if(numeric(cleanNumber(raw)))cleanableNumber=true;
             throw invalid;
         }
     }
+    private static final java.util.regex.Pattern NUMBER=java.util.regex.Pattern.compile("[-+]?(?:\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.\\d+)?");
+    private static boolean numeric(String value){
+        return value.length()<=48&&NUMBER.matcher(value).matches();
+    }
+    // Keep provenance separate from the human-readable error (which may contain a filename).
+    // A null field denotes a literal operand. Never put the literal itself in a diagnostic.
+    private static final class InvalidNumber extends IllegalArgumentException {
+        final String field;
+        InvalidNumber(String field){
+            super("「"+Objects.toString(field,"比较值")+"」包含空值或非数字，请先筛选或补齐");
+            this.field=field;
+        }
+    }
     private static BigDecimal parseNumber(String s,String field){
-        require(s.length()<=48 && s.matches("[-+]?(?:\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.\\d+)?"),
-                "「"+field+"」包含空值或非数字，请先筛选或补齐");
+        if(!numeric(s))throw new InvalidNumber(field);
         return new BigDecimal(s.replace(",",""));
+    }
+    public record FailedNumber(Step step,String field){}
+    private FailedNumber failedNumber;
+    public FailedNumber failedNumber(){return failedNumber;}
+    public static final class InvalidSum extends IllegalArgumentException {
+        public final FlowLayout.Binding binding;
+        public final NumberIssue counts;
+        private InvalidSum(InvalidNumber error,FlowLayout.Binding binding,NumberIssue counts){
+            super(error.getMessage(),error);
+            this.binding=binding;
+            this.counts=counts;
+        }
     }
     // Scan the full input, including rows beyond the 30-row UI sample.
     Optional<Origin> invalidNumber(String input,String field) {
@@ -148,6 +180,23 @@ public final class FlowEngine {
             catch(IllegalArgumentException invalid){return row.origins.stream().findFirst();}
         }
         return Optional.empty();
+    }
+    /** Before optional cleaning. cleanableRows is a subset of nonNumericRows. */
+    public record NumberIssue(int totalRows,int blankRows,int nonNumericRows,int cleanableRows){}
+    public NumberIssue numberIssue(String input,String field) {
+        var table=data.get(input);
+        if(table==null || !table.fields.contains(field))return new NumberIssue(0,0,0,0);
+        int blank=0,bad=0,cleanable=0;
+        int index=0;
+        for(var row:table.rows){
+            if(index++%256==0)checkCancelled();
+            String raw=display(row.values.get(field));
+            if(numeric(raw))continue;
+            if(raw.codePoints().allMatch(c->Character.isWhitespace(c)||Character.isSpaceChar(c))){blank++;continue;}
+            bad++;
+            if(numeric(cleanNumber(raw)))cleanable++;
+        }
+        return new NumberIssue(table.rows.size(),blank,bad,cleanable);
     }
     private static List<String> distinct(List<String> keys) {
         require(keys!=null && !keys.isEmpty() && keys.size()<=ExcelWorkbook.DATA_MAX_COLS,"请指定 1–"+ExcelWorkbook.DATA_MAX_COLS+" 个字段");
@@ -343,7 +392,7 @@ public final class FlowEngine {
         return items;
     }
     private static final java.util.regex.Pattern DATE_TEXT=java.util.regex.Pattern.compile("([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})");
-    private static java.time.LocalDate parseDate(Object v){
+    static java.time.LocalDate parseDate(Object v){
         String s=display(v).strip();
         if(s.isEmpty()||s.length()>32)return null;
         int sep=s.indexOf(' ');
@@ -355,11 +404,12 @@ public final class FlowEngine {
         try{return java.time.LocalDate.of(Integer.parseInt(m.group(1)),Integer.parseInt(m.group(2)),Integer.parseInt(m.group(3)));}
         catch(java.time.DateTimeException e){return null;}
     }
-    private boolean compare(Object a,String fn,Object b,String field) {
+    private boolean compare(Object a,Step s,Object b) {
+        String fn=s.fn,field=s.field;
         return switch(fn) {
             case "eq","ne" -> {
                 boolean equal=a instanceof BigDecimal x && display(b).matches("[-+]?[0-9]+([.][0-9]+)?")
-                        ? x.compareTo(decimal(b,"比较值"))==0 : display(a).equals(display(b));
+                        ? x.compareTo(decimal(b,s.constant?null:s.arg))==0 : display(a).equals(display(b));
                 yield "eq".equals(fn)==equal;
             }
             case "in","notIn" -> {
@@ -380,7 +430,7 @@ public final class FlowEngine {
                     yield switch(fn){case "gt" -> cmp>0;case "gte" -> cmp>=0;case "lt" -> cmp<0;default -> cmp<=0;};
                 }
                 if(display(a).isBlank()||display(b).isBlank()&&parseDate(a)!=null)yield false;
-                int cmp=decimal(a,field).compareTo(decimal(b,"比较值"));
+                int cmp=decimal(a,field).compareTo(decimal(b,s.constant?null:s.arg));
                 yield switch(fn){case "gt" -> cmp>0;case "gte" -> cmp>=0;case "lt" -> cmp<0;default -> cmp<=0;};
             }
             default -> throw new IllegalArgumentException("请选择有效的比较方式");
@@ -393,7 +443,7 @@ public final class FlowEngine {
             return v;
         }
         if("coalesce".equals(s.fn))return display(a).isEmpty()?b:a;
-        BigDecimal x=decimal(a,s.field),y=decimal(b,s.arg);
+        BigDecimal x=decimal(a,s.field),y=decimal(b,s.constant?null:s.arg);
         return switch(s.fn) {
             case "add" -> x.add(y);
             case "sub" -> x.subtract(y);
@@ -421,17 +471,17 @@ public final class FlowEngine {
             Object a=row.values.get(s.field),b=s.constant?constant:row.values.get(s.arg);
             try {
                 if(filter) {
-                    if(compare(a,s.fn,b,s.field))out.add(row);
+                    if(compare(a,s,b))out.add(row);
                 } else {
                     var values=new LinkedHashMap<>(row.values);
-                    Object v=calc?calculate(s,a,b):compare(a,s.fn,b,s.field)?s.yes:s.no;
+                    Object v=calc?calculate(s,a,b):compare(a,s,b)?s.yes:s.no;
                     require(display(v).length()<=4096,"计算值过长");
                     values.put(s.as,v);
                     out.add(row.withValues(values));
                 }
             } catch(IllegalArgumentException e) {
                 Origin origin=row.origins.get(0);
-                throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行附近 · "+e.getMessage());
+                throw new IllegalArgumentException(origin.file+" 第 "+origin.row+" 行附近 · "+e.getMessage(),e);
             }
         }
         return new Table(fields,out,filter?List.of("筛除 "+(t.rows.size()-out.size())+" 行"):List.of());
@@ -757,7 +807,12 @@ public final class FlowEngine {
                 at=name(step.name);
                 if(resolver!=null)step=resolver.prepare(index,step,List.copyOf(get(step.input).fields),
                         step.right==null||step.right.isBlank()?List.of():List.copyOf(get(step.right).fields));
-                put(data,at,step(step));
+                try{put(data,at,step(step));}
+                catch(IllegalArgumentException ex){
+                    if((ex.getCause()==null?ex:ex.getCause()) instanceof InvalidNumber invalid)
+                        failedNumber=new FailedNumber(step,invalid.field);
+                    throw ex;
+                }
             }
             require(!plan.outputs.isEmpty(),"请添加输出表");
             Set<String> sheetNames=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
@@ -916,8 +971,15 @@ public final class FlowEngine {
         return switch(binding.mode()){
             case "rows" -> table.rows.stream().map(row->row.values.get(field)).toList();
             case "first" -> Collections.singletonList(table.rows.isEmpty()?null:table.rows.get(0).values.get(field));
-            case "sum" -> List.of(table.rows.stream().map(row->decimal(row.values.get(field),field))
-                    .reduce(BigDecimal.ZERO,BigDecimal::add));
+            case "sum" -> {
+                try{
+                    yield List.of(table.rows.stream().map(row->decimal(row.values.get(field),field))
+                            .reduce(BigDecimal.ZERO,BigDecimal::add));
+                }catch(InvalidNumber invalid){
+                    // During a split this engine contains only the failing partition.
+                    throw new InvalidSum(invalid,binding,numberIssue(binding.input(),field));
+                }
+            }
             case "count" -> List.of(BigDecimal.valueOf(table.rows.size()));
             default -> throw new IllegalArgumentException("请选择填入方式");
         };

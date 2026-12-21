@@ -2,6 +2,7 @@
 import {computed, nextTick, ref, shallowRef, watch} from 'vue'
 import CellEditor from './CellEditor.vue'
 import {templateRequest} from './templateProtocol.js'
+import {textExtensions} from './workbookText.js'
 const props = defineProps({profileId:[Number,String], file:File, published:Boolean,
   bindable:Boolean,bindings:Array,activeCell:Object,traces:Map,adapter:Object, result:Object, rows:Number, standard:Boolean, locked:Boolean, invalid:Boolean})
 const emit = defineEmits(['pick','unauthorized','pending','apply','sheet'])
@@ -46,6 +47,12 @@ const editable=computed(()=>!!props.adapter?.editTemplate)
 const changes=ref(new Map())
 const key=c=>index.value+'!'+c.address
 const change=c=>changes.value.get(key(c))
+const extensions=computed(()=>grid.value ? new Map() : textExtensions(page.value.lines,widths.value,
+  c=>bound.value.has(c.address)||traced.value?.has(c.address)||change(c)))
+function displayedText(c){
+  if(props.bindable && bound.value.has(c.address))return '〔'+bound.value.get(c.address)+'〕'
+  return change(c)?.text ?? c.text
+}
 const firstChange=computed(()=>{
   const row=page.value?.lines.find(line=>line.cells.includes(selected.value))
   return row && change(row.cells[0])
@@ -78,7 +85,8 @@ function marked(cell) {
 function cellStyle(c) {
   const borders = [...'trbl'].map(side => c.borders.includes(side) ? '1px' : '0').join(' ')
   return {fontSize: Math.min(26,Math.max(12,c.size*1.25))+'px', fontWeight:c.bold?700:400,
-    textAlign:c.align, borderWidth:borders}
+    textAlign:c.align, borderWidth:borders,
+    '--extra-width':extensions.value.has(c.address)?extensions.value.get(c.address)+'px':undefined}
 }
 watch([() => props.file, () => props.published], () => {
   if(!changes.value.size) index.value=0
@@ -169,17 +177,18 @@ function switchPage(i){
           <colgroup><col v-for="(n,i) in widths" :key="i" :style="{width:100*n/width+'%'}"></colgroup>
           <tbody>
             <tr v-for="(line,i) in page.lines" :key="i" :style="{height:Math.min(200,line.height*1.28)+'px'}">
-              <td v-for="c in line.cells" :key="c.address" :colspan="c.across" :rowspan="c.down" :style="cellStyle(c)">
+              <td v-for="c in line.cells" :key="c.address" :colspan="c.across" :rowspan="c.down" :style="cellStyle(c)"
+                :class="{unwrapped:extensions.has(c.address)}" :title="extensions.has(c.address)?displayedText(c):undefined">
                 <button type="button" v-if="traced?.has(c.address)" class="trace-value"
-                  :aria-label="'追溯 '+page.name+' '+c.address+' '+c.text" :title="c.address+' · 查看取值来源'"
+                  :aria-label="'追溯 '+page.name+' '+c.address+' '+c.text" :title="c.address+' '+c.text+' · 查看取值来源'"
                   :aria-pressed="activeCell?.sheet===page.name&&activeCell?.cell===c.address"
-                  @click="emit('pick',{sheet:page.name,cell:c.address,text:c.text})">{{c.text}}</button>
+                  @click="emit('pick',{sheet:page.name,cell:c.address,text:c.text})"><span>{{c.text}}</span></button>
                 <button type="button" v-else-if="bindable" :aria-label="page.name+' '+c.address"
                   :aria-pressed="activeCell?.sheet===page.name&&activeCell?.cell===c.address" :class="{plain:!bound.has(c.address)}"
-                  :title="c.address+' '+c.text" @click="emit('pick',{sheet:page.name,cell:c.address})">{{bound.has(c.address)?'〔'+bound.get(c.address)+'〕':c.text}}</button>
+                  :title="c.address+' '+displayedText(c)" @click="emit('pick',{sheet:page.name,cell:c.address})"><span>{{displayedText(c)}}</span></button>
                 <button type="button" v-else-if="markup && (editable || marked(c))" :aria-label="c.address+' '+c.text" :aria-pressed="c===selected"
-                  :class="{note:c.note,plain:!marked(c),changed:change(c)}" @click="selected=c">{{change(c)?.text ?? c.text}}</button>
-                <template v-else>{{c.text}}</template>
+                  :class="{note:c.note,plain:!marked(c),changed:change(c)}" @click="selected=c"><span>{{displayedText(c)}}</span></button>
+                <span v-else>{{c.text}}</span>
               </td>
             </tr>
           </tbody>
@@ -233,7 +242,11 @@ td button[aria-pressed=true]{outline:2px solid #2366cb}
 td button.plain{background:transparent;color:inherit}
 td button.changed{background:#fff0c4;color:#7b4400}
 td button:hover,td button.plain:hover{background:#dfeaff}
-td button:empty{min-height:22px}
+td button:has(>span:empty){min-height:22px}
+/* Only the text crosses empty columns. Each cell keeps its own hit target. */
+td.unwrapped span{display:block;position:relative;z-index:1;width:calc(100% + var(--extra-width));white-space:pre;overflow:hidden;text-overflow:ellipsis}
+td.unwrapped button{overflow:visible}
+td.unwrapped button span{pointer-events:none}
 td button.trace-value{padding:0;color:inherit;background:#eff9f3;box-shadow:inset 0 -1px #8abca1}
 td button.trace-value:hover,td button.trace-value[aria-pressed=true]{color:#095f3d;background:#dcf5e6;outline:2px solid var(--green);z-index:1}
 .inspector strong{color:#1849a0}

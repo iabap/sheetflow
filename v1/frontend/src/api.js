@@ -181,6 +181,16 @@ export const api = {
   createAgentWorkspace:body=>post('/api/flows/agent/workspace',body),
   deleteAgentWorkspace:id=>mutate('flows/agent/workspace/'+encodeURIComponent(id),'DELETE'),
   flowTrial: body => post('/api/flows/trial',body),
+  flowDrafts:code=>get('/api/flows/drafts?'+new URLSearchParams({code})),
+  flowDraft:(code,id)=>get('/api/flows/drafts/'+encodeURIComponent(id)+'?'+new URLSearchParams({code})),
+  flowDraftFile:async(code,id,key,name)=>{
+    const path='/api/flows/drafts/'+encodeURIComponent(id)+'/files/'+encodeURIComponent(key)
+    const response=await request(path+'?'+new URLSearchParams({code}),{accept:'application/octet-stream'})
+    return new File([await response.blob()],name)
+  },
+  saveFlowDraft:(body,id)=>post('/api/flows/drafts'+(id?'/'+encodeURIComponent(id):''),body),
+  deleteFlowDraft:(code,id)=>mutate('flows/drafts/'+encodeURIComponent(id)+'?'+new URLSearchParams({code}),'DELETE'),
+  summarizeFlow:data=>post('/api/flows/summarize',JSON.stringify(data)),
   flowSave: body => post('/api/flows/save',body),
   flowExport: async body => {
     const split=!!JSON.parse(body.get('plan')).split

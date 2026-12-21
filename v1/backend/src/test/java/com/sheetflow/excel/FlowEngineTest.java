@@ -37,6 +37,18 @@ class FlowEngineTest {
     private static Upload products() throws IOException {
         return book("货品.xlsx",new Object[]{"货号","成本"},new Object[]{"01",0.1},new Object[]{"02",0.2});
     }
+    @Test void numberIssueCountsRawValuesWithoutApplyingOrChangingOverrides()throws IOException{
+        var source=book("秘密文件.xlsx",new Object[]{"行","金额"},new Object[]{1,null},new Object[]{2,"   "},
+                new Object[]{3,"\u00a0"},new Object[]{4,"1,234.56"},new Object[]{5,"￥1,234 元"},
+                new Object[]{6,"1 23"},new Object[]{7,"-20元"},new Object[]{8,"隐私客户甲"},new Object[]{9,"1,23"});
+        var plan=new Plan(List.of(new Source("表","",1)),List.of(),List.of(new Output("结果","表",List.of())),null,List.of());
+        for(boolean clean:List.of(false,true)){
+            var engine=new FlowEngine(new RuntimeOverrides.Overrides(Map.of(),clean));
+            assertThat(engine.run(plan,List.of(List.of(source))).error()).isNull();
+            assertThat(engine.numberIssue("表","金额")).isEqualTo(new NumberIssue(9,3,5,3));
+            assertThat(engine.hasCleanableNumber()).isFalse();
+        }
+    }
     @Test void detectsHeaderAndAllowsReviewWithoutDiscardingDuplicates() throws IOException {
         var input=book("价格.xlsx",new Object[]{"价目表"},new Object[]{"编号","价格"},new Object[]{"01","10"});
         var hint=FlowEngine.inspect(input,null,null).get(0);

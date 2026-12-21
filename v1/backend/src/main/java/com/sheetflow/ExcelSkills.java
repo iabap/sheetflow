@@ -10,6 +10,13 @@ final class ExcelSkills {
     private static final JsonNodeFactory N=JsonNodeFactory.instance;
     private static final Pattern COUNT=Pattern.compile("(?<![\\d.])([1-9][0-9]{0,3})\\s*(?:封|份|个(?:文件|工作簿)|workbooks?\\b|files?\\b)",Pattern.CASE_INSENSITIVE);
     private ExcelSkills(){}
+    static final String REFERENCE_QUESTIONS="""
+        referenceInference 是本地核对的候选证据。用户未指定行筛选时优先确认 filterCandidates，给出“保留全部数据”和“按参考成品筛选：具体列与条件（排除 X 行）”。唯一吻合时 recommendedOption 照抄该选项，reason 引用 checkedFiles、retainedRows 和 excludedRows。若多种筛选都吻合，列出不同口径，不猜选哪种。
+        对 ambiguousCandidates 按 at 列出 options 中相互竞争的列、公式或汇总方法，询问用哪种。对 unexplainedTargets 中未指定的关键明细或合计，按坐标和标题简问来源或算法，可选留空。合并同类问题，已明确的事项不再问。
+        """;
+    static final String REFERENCE_RULES="""
+        referenceInference 仅为本地证据，verifiedCells 为零只代表份数一致。用户要求和已确认回答优先。仅在符合口径时使用唯一吻合的 mappingCandidates、processCandidates、sortCandidates、ledgerCandidates。按 sortBy 和 order 排序后再逐行计算。ledger 会增加小计，核对 hasSubtotal 和分组键。未经确认不得照搬筛选、filtered 映射、歧义选项或改变行数和金额。无法确认时保留原行，未定位置留空并说明。
+        """;
 
     // An automatic request for a single constant header has no second slot
     // in which to display unrelated source columns or invent a detail band.
@@ -132,6 +139,56 @@ final class ExcelSkills {
         q.put("localEvidence",true);
         questions.insert(0,q);
     }
+    // If the intent pass extracted no business rules, don't silently resolve
+    // discrepancies by accepting a direct mapping. Confirm once, before trial.
+    static void clarifyReference(ObjectNode intent,JsonNode context){
+        var ref=context.at("/evidence/referenceInference");
+        if(ref.isMissingNode()||!intent.path("rules").isEmpty()||!intent.path("questions").isEmpty()
+                ||context.has("instructions")||context.has("已确认口径")||context.has("必须保留的已确认口径"))return;
+        var questions=intent.withArray("questions");
+        if(questions.size()>=4)return;
+        var filters=ref.path("filterCandidates");
+        if(!filters.isEmpty()){
+            var first=filters.get(0);
+            var q=N.objectNode().put("localEvidence",true).put("question","参考成品的明细少于源数据，哪些行需要保留？");
+            var options=q.putArray("options").add("保留全部数据");
+            for(var rule:filters){
+                String by=rule.path("by").asText();
+                String option="按参考成品筛选："+rule.path("from").asText()+(by.isEmpty()?" ":" 按「"+by+"」分组，")+filterCondition(rule);
+                if(rule.has("sortBy"))option+="，再"+sort(rule);
+                if(option.length()<=100&&options.size()<6)options.add(option);
+            }
+            if(options.size()>1){
+                if(filters.size()==1&&!ref.path("partial").asBoolean()){
+                    q.set("recommendedOption",options.get(1));
+                    q.put("reason","本地核对 "+first.path("checkedFiles").asInt()+" 份参考成品，筛选后保留 "
+                            +first.path("retainedRows").asInt()+" 行，各份行数和已核对的明细列均吻合。");
+                }
+                questions.add(q);
+            }
+        }
+        for(var conflict:ref.path("ambiguousCandidates")){
+            if(questions.size()>=4)break;
+            var options=new LinkedHashSet<String>();
+            for(var rule:conflict.path("options")){
+                String base=rule.path("from").asText()+" · "+operation(rule);
+                String withGroup=rule.path("by").asText().isEmpty()?base:base+"（按「"+rule.path("by").asText()+"」分组）";
+                String option=withGroup.length()<=100?withGroup:base;
+                if(option.length()<=100)options.add(option);
+            }
+            if(options.size()<2)continue;
+            var q=questions.addObject().put("localEvidence",true)
+                    .put("question",conflict.path("at").asText()+" 有多种算法与参考结果一致，应使用哪一种？");
+            options.forEach(q.putArray("options")::add);
+        }
+        for(var target:ref.path("unexplainedTargets")){
+            if(questions.size()>=4)break;
+            String at=target.path("at").asText();
+            if(!target.path("detail").asBoolean()&&!context.path("targets").path(at).asText().matches(".*(合计|总计|小计|汇总).*"))continue;
+            questions.addObject().put("localEvidence",true).put("question",at+" 在参考成品中有值，未找到对应规则。请说明来源列或算法，也可留空。")
+                    .putArray("options").add("留空");
+        }
+    }
     private static void item(ArrayNode list,String name,String status,String summary,List<String> details){
         var skill=list.addObject().put("name",name).put("status",status).put("summary",summary);
         var rows=skill.putArray("details");
@@ -185,13 +242,31 @@ final class ExcelSkills {
         if(notes.size()>10)return List.copyOf(notes.subList(0,10));
         return notes;
     }
-    static String describe(JsonNode rule){
+    private static String sort(JsonNode rule){
+        String order=rule.path("order").asText();
+        return "按「"+rule.path("sortBy").asText()+"」"+(order.equals("desc")||order.equals("numDesc")?"降序":"升序");
+    }
+    private static String filterCondition(JsonNode rule){
+        String value=rule.path("value").asText();
+        String test=switch(rule.path("fn").asText()){
+            case "empty"->"为空";case "notEmpty"->"非空";
+            case "eq"->"等于 "+value;case "ne"->"不等于 "+value;
+            case "in"->"属于 "+value;case "notIn"->"不属于 "+value;default->"";
+        };
+        return "「"+rule.path("column").asText()+"」"+test+"，排除 "+rule.path("excludedRows").asInt()+" 行";
+    }
+    private static String operation(JsonNode rule){
         String column="「"+rule.path("column").asText()+"」";
         String action=switch(rule.path("fn").asText()){
             case "sum"->"求和";case "min"->"取最小值";case "max"->"取最大值";
             case "add"->"加";case "sub"->"减";case "mul"->"乘";default->"";
         };
-        String how=switch(rule.path("mode").asText()){
+        String mode=rule.path("mode").asText(rule.has("amount")?"ledger":rule.has("excludedRows")?"filter":rule.has("sortBy")?"sort":"rows");
+        String how=switch(mode){
+            case "sort"->sort(rule);
+            case "filter"->"筛选"+filterCondition(rule);
+            case "ledger"->"按「"+rule.path("amount").asText()+"」拆分借方/贷方/滚动余额"+(rule.path("hasSubtotal").asBoolean()?"，含小计":"");
+            case "count"->"统计行数";
             case "first"->"取组内相同的"+column;
             case "sum"->column+"求和";
             case "group"->"按「"+rule.path("groupBy").asText()+"」分组"+(action.isEmpty()?"":"后对"+column+action);
@@ -200,7 +275,13 @@ final class ExcelSkills {
             case "filteredSum"->"「"+rule.path("where").asText()+"」"+("empty".equals(rule.path("fn").asText())?"为空":"非空")+"时对"+column+"求和";
             default->"逐行取"+column;
         };
-        return rule.path("at").asText()+" ← "+rule.path("from").asText()+" · "+how+"（"+rule.path("checkedFiles").asInt()+" 份）";
+        if(!mode.equals("sort")&&!rule.path("sortBy").asText().isEmpty())how=sort(rule)+"，"+how;
+        if(rule.path("filtered").asBoolean())how="待确认筛选"+filterCondition(rule.path("filter"))+"，"+how;
+        return how;
+    }
+    static String describe(JsonNode rule){
+        return (rule.has("at")?rule.path("at").asText()+" ← ":"")+rule.path("from").asText()+" · "+operation(rule)
+                +"（"+rule.path("checkedFiles").asInt()+" 份）";
     }
     static ArrayNode report(ObjectNode context,ObjectNode intent,DesignCompiler.Work work,JsonNode result,String error){
         var list=N.arrayNode();
@@ -228,14 +309,25 @@ final class ExcelSkills {
             else if(ref.path("matchingFiles").asInt()>1)verified.add("现有证据无法唯一确认文件命名规则。");
             if(ref.path("extraWorkbookCount").asInt()>0)verified.add("另有 "+ref.path("extraWorkbookCount").asInt()+" 份工作簿未匹配模板，未参与推断。");
             if(ref.path("ambiguousProcesses").asInt()>0)verified.add(ref.path("ambiguousProcesses").asInt()+" 处能用多种加工方式得到相同结果，暂不推断。");
+            for(String field:List.of("filterCandidates","sortCandidates","ledgerCandidates"))
+                for(var candidate:ref.path(field))verified.add(describe(candidate));
+            for(var conflict:ref.path("ambiguousCandidates")){
+                var options=new StringJoiner(" 或 ");
+                for(var option:conflict.path("options"))options.add(describe(option));
+                verified.add("请确认 "+options);
+            }
             for(var key:ref.path("groupCandidates"))if(key.path("verifiedCells").asInt()>0)verified.add(key.path("from").asText()+" · "+key.path("by").asText()
                     +" 与份数一致，"+key.path("verifiedCells").asInt()+" 处取值吻合");
             for(var match:ref.path("processCandidates"))verified.add(describe(match));
             for(var match:ref.path("mappingCandidates"))verified.add(describe(match));
-            boolean review=ref.path("partial").asBoolean()||ref.path("mappingCandidates").isEmpty()||ref.has("ambiguousProcesses")
+            boolean review=!ref.path("filterCandidates").isEmpty()||!ref.path("unexplainedTargets").isEmpty()
+                    ||ref.path("sortCandidates").size()>1||ref.path("partial").asBoolean()||ref.path("mappingCandidates").isEmpty()||ref.has("ambiguousProcesses")
                     ||ref.path("matchingFiles").asInt()>1&&!ref.has("filenameCandidate");
             item(list,"参考成品逆向分析",review?"review":"done",ref.path("matchingFiles").asInt()+" 份结构匹配，"
-                    +ref.path("mappingCandidates").size()+" 条取值候选，"+ref.path("processCandidates").size()+" 条加工候选",verified);
+                    +ref.path("mappingCandidates").size()+" 条取值候选，"+ref.path("processCandidates").size()+" 条加工候选，"
+                    +ref.path("sortCandidates").size()+" 条排序，"+ref.path("filterCandidates").size()+" 条筛选，"
+                    +ref.path("ledgerCandidates").size()+" 条流水，"+ref.path("ambiguousProcesses").asInt()+" 处歧义，"
+                    +ref.path("unexplainedTargets").size()+" 处未解释",verified);
         }
         if(intent!=null){
             var rules=strings(intent.path("rules"));

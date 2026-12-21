@@ -230,6 +230,16 @@ final class DesignCompiler {
         stages.put(name,name);
         return step;
     }
+    static class FailedCalculation extends Invalid {
+        FailedCalculation(int index,String reason){super("$.steps["+index+"]",reason);}
+    }
+    static final class NumericStep extends FailedCalculation {
+        final JsonNode feedback;
+        NumericStep(int index,JsonNode feedback){
+            super(index,FlowAssistant.trialIssue(feedback.path("error").asText()));
+            this.feedback=feedback;
+        }
+    }
     Work work(JsonNode instructions,List<String> operations)throws Invalid,IOException{
         joinedColumns.clear();
         var steps=json.createArrayNode();
@@ -265,13 +275,16 @@ final class DesignCompiler {
         if(preview.error()!=null){
             int idx=preview.stages().size()-base.sources().size();
             if(idx<0||idx>=steps.size())throw new Invalid("$.sources","源表读取失败，请核对文件和表头");
+            if(engine.failedNumber()!=null)
+                throw new NumericStep(idx,trialFeedback(RepairPrompt.numberFailure(engine,preview,idx)));
             var failed=json.createObjectNode();
             var one=failed.putArray("steps");
             for(int n=0;n<idx;n++)one.addNull();
             one.add(steps.get(idx));
             var reason=RepairPrompt.description(preview.error(),failed)
                     .replaceFirst("^[A-Z_]+: *","").replaceFirst("^加工步骤 *\\d+ *[：:·] *","");
-            throw new Invalid("$.steps["+idx+"]",diagnostic(reason));
+            var issue=RepairPrompt.stepIssue(executable,preview,idx);
+            throw new FailedCalculation(idx,issue==null?diagnostic(reason):FlowAssistant.trialIssue(issue));
         }
         var tables=new LinkedHashMap<String,Stage>();
         var counts=json.createArrayNode();

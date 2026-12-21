@@ -12,10 +12,16 @@ import org.springframework.stereotype.Component;
 
 @Component
 class ModelClient {
-    record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key,@JsonIgnore ModelMask mask){
+    enum ThinkingMode { DEFAULT, DEEP }
+    record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key,@JsonIgnore ModelMask mask,
+                 @JsonIgnore ThinkingMode thinking){
+        Model(String provider,String baseUrl,String modelName,String key,ModelMask mask){
+            this(provider,baseUrl,modelName,key,mask,ThinkingMode.DEFAULT);
+        }
+        Model thinking(ThinkingMode mode){return new Model(provider,baseUrl,modelName,key,mask,mode);}
         Model(String provider,String baseUrl,String modelName,String key){this(provider,baseUrl,modelName,key,null);}
         Model masked(List<String> terms){
-            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms));
+            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms),thinking);
         }
         String restore(String reply){return mask==null?reply:mask.restore(reply);}
     }
@@ -112,13 +118,14 @@ class ModelClient {
             payload.put("temperature",0);
             payload.put("max_tokens",limit);
             payload.put("response_format",Map.of("type","json_object"));
-            if(m.baseUrl.toLowerCase(Locale.ROOT).contains("aliyuncs.com")||m.modelName.toLowerCase(Locale.ROOT).startsWith("qwen3"))
-                payload.put("enable_thinking",false);
+            if(m.thinking==ThinkingMode.DEEP||m.baseUrl.toLowerCase(Locale.ROOT).contains("aliyuncs.com")||m.modelName.toLowerCase(Locale.ROOT).startsWith("qwen3"))
+                payload.put("enable_thinking",m.thinking==ThinkingMode.DEEP);
         }
         if(!tools.isEmpty()){
             payload.remove("format");
             payload.remove("response_format");
             payload.put("tools",tools);
+            if(!ollama)payload.put("tool_choice","auto");
         }
         if(m.mask()!=null)m.mask().protect(json,payload);
         boolean triedThinkingToggle=false;
@@ -134,16 +141,16 @@ class ModelClient {
                 payload.put("format","json");
                 continue;
             }
+            if(Set.of(400,422).contains(res.statusCode())&&res.body().toLowerCase(Locale.ROOT).contains("tool_choice")&&payload.remove("tool_choice")!=null)continue;
             if(res.statusCode()==400&&res.body().contains("response_format")&&payload.remove("response_format")!=null)continue;
-            if(res.statusCode()==400&&res.body().contains("enable_thinking")&&!triedThinkingToggle){
+            if(Set.of(400,422).contains(res.statusCode())&&res.body().contains("enable_thinking")&&!triedThinkingToggle){
                 triedThinkingToggle=true;
                 if(payload.containsKey("enable_thinking"))payload.remove("enable_thinking");
                 else payload.put("enable_thinking",false);
                 continue;
             }
             if(ollama&&res.statusCode()==400&&res.body().contains("think")&&payload.remove("think")!=null)continue;
-            if(!tools.isEmpty()&&Set.of(400,404,422).contains(res.statusCode())&&
-                    res.body().matches("(?is).*(tools?|tool_choice|function).*"))return new ChatTurn("",List.of(),true);
+            if(!tools.isEmpty()&&Set.of(400,404,422).contains(res.statusCode()))return new ChatTurn("",List.of(),true);
             if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());
             var data=json.readTree(res.body());
             var choice=ollama?data:data.path("choices").path(0);
@@ -154,16 +161,19 @@ class ModelClient {
                 throw new IOException("truncated");
             var content=choice.path("message").path("content");
             var calls=new ArrayList<ToolCall>();
+            var ids=new HashSet<String>();
             if(!tools.isEmpty())for(var call:choice.path("message").path("tool_calls")){
                 var fn=call.path("function");
                 var args=fn.path("arguments");
                 String normalized;
                 try{normalized=arguments(json,args).toString();}
                 catch(IOException malformed){normalized=args.asText(args.toString());}
-                calls.add(new ToolCall(call.path("id").asText(UUID.randomUUID().toString()),fn.path("name").asText(),
-                        m.restore(normalized)));
+                String id=call.path("id").asText("");
+                if(id.isBlank()||!ids.add(id))id=UUID.randomUUID().toString();
+                calls.add(new ToolCall(id,fn.path("name").asText(),m.restore(normalized)));
             }
             if(!calls.isEmpty())return new ChatTurn(m.restore(stripJson(content.asText(""))),calls,false);
+            if(lengthLimit&&(!content.isTextual()||content.asText().isBlank()))throw new IOException("truncated");
             if(!content.isTextual())throw new IOException("empty_content");
             String cleaned=schema==null?stripJson(content.asText()):content.asText().strip();
             if(lengthLimit&&!cleaned.endsWith("}"))
