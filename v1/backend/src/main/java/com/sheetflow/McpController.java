@@ -225,6 +225,7 @@ class McpController {
         var who=owner(actor,code);
         var t=trial(who,parsed.plan(),parts,previewIndex,!preview.equals("none"),validate,reference,result);
         result.put("ok",t.ok());result.put("error",t.error());result.put("audit",t.audit());
+        result.put("namingIssues",McpProtocol.namingIssues(parsed.plan()));
         result.put("planRef",cache.remember(who,parsed.text()));
         result.put("stages",compact?t.stages().stream().map(s->Map.of("name",s.name(),"count",s.count())).toList():t.stages());
         result.put("outputs",compact?t.outputs().stream().map(s->Map.of("sheet",s.sheet(),"count",s.count())).toList():t.outputs());
@@ -270,6 +271,8 @@ class McpController {
         check(Set.of("SHARED","RESTRICTED","PRIVATE").contains(visibility),"可见范围无效");
         var parsed=parse(resolve(actor,code,plan));
         var config=parsed.plan();
+        var issues=McpProtocol.namingIssues(config);
+        check(issues.isEmpty(),"NAMING_REQUIRED 未保存。"+McpProtocol.NAMING+" 需修改："+String.join("、",issues));
         for(var step:config.steps())check(McpProtocol.OPS.containsKey(step.op()),"未知加工步骤 "+step.op());
         var old=draftId==null?null:drafts.get(actor,code,draftId);
         var resolved=new LinkedMultiValueMap<String,MultipartFile>(files);

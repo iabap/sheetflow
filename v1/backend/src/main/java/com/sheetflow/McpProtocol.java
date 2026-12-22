@@ -81,6 +81,7 @@ final class McpProtocol {
         response.put("comparisons",FlowEngine.COMPARISONS);
         response.put("calculations",FlowEngine.CALCULATIONS);
         response.put("aggregations",FlowEngine.AGGREGATIONS);
+        response.put("naming",NAMING);
         response.put("usage","source0 对应 sources[0]，sheet 省略时读取首表，header 从 1 开始。input/right 引用源或之前的步骤名。运行至少需要一个输出，columns 为空时输出所有列。版式非 serial 标注需要 input 和 field。分组时使用 split.serialRule，keys 为表名到分组列的映射。");
         response.put("example",Map.of("sources",List.of(Map.of("name","订单","header",1)),"steps",List.of(),
                 "outputs",List.of(Map.of("sheet","结果","input","订单","columns",List.of()))));
@@ -119,6 +120,31 @@ final class McpProtocol {
             return new Parsed(plan,mapper.writeValueAsString(root));
         }catch(IOException e){throw new IllegalArgumentException("方案 JSON 格式、字段或类型无效");}
     }
+    static final String NAMING="来源、步骤及新增计算列请用中文业务名，如客户明细账（FBL5N）、筛选收款凭证（ZR）、含税金额。避免步骤1、筛选2等占位名。按实际业务改名，更新所有表和列引用，重新试算至 namingIssues 为空再同步。";
+    private static final Set<String> COMPUTED=Set.of("if","calc","formula","reconcile");
+    static List<String> namingIssues(Plan plan){
+        var issues=new ArrayList<String>();
+        for(int i=0;i<plan.sources().size();i++)
+            checkName(issues,"sources["+i+"].name",plan.sources().get(i).name());
+        for(int i=0;i<plan.steps().size();i++){
+            var step=plan.steps().get(i);
+            String path="steps["+i+"]";
+            checkName(issues,path+".name",step.name());
+            if(COMPUTED.contains(step.op()))checkName(issues,path+".as",step.as());
+            if("group".equals(step.op())&&step.metrics()!=null)
+                for(int m=0;m<step.metrics().size();m++)
+                    checkName(issues,path+".metrics["+m+"].as",step.metrics().get(m).as());
+        }
+        return issues;
+    }
+    private static void checkName(List<String> issues,String path,String value){
+        if(value==null||value.isBlank())return; // optional aliases may preserve an existing heading
+        String compact=value.replaceAll("[\\s\\p{Z}_-]","");
+        if(compact.codePoints().noneMatch(c->Character.UnicodeScript.of(c)==Character.UnicodeScript.HAN)
+                ||compact.matches("(步骤|数据源|来源|筛选|过滤|计算|加工|汇总|分组|临时表|中间表|字段|列)[0-9０-９A-Za-z]*"))
+            issues.add(path);
+    }
+
     private static boolean noNulls(List<?> items){return items==null||items.stream().noneMatch(Objects::isNull);}
     private static boolean named(String value){return value!=null&&!value.isBlank()&&value.length()<=80;}
     static void check(boolean ok,String message){if(!ok)throw new IllegalArgumentException(message);}

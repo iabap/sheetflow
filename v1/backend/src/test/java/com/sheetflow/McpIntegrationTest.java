@@ -227,6 +227,21 @@ class McpIntegrationTest extends PlatformTest {
         assertTrue(denied.at("/result/isError").asBoolean());
     }
 
+    @Test void businessNamesCheckOnlyGeneratedFields()throws Exception{
+        var p=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(PLAN);
+        var source=(com.fasterxml.jackson.databind.node.ObjectNode)p.at("/sources/0");
+        source.put("name","fbl5n");
+        var step=p.putArray("steps").addObject().put("name","fA").put("input","fbl5n").put("op","if").put("as","x");
+        assertEquals(List.of("sources[0].name","steps[0].name","steps[0].as"),McpProtocol.namingIssues(McpProtocol.parse(json,p.toString()).plan()));
+        source.put("name","客户明细账（FBL5N）");
+        step.put("input","客户明细账（FBL5N）").put("as","提前开票标记").put("field","ID");
+        for(String bad:List.of("g","r2","fA","step01","筛选 2")){
+            step.put("name",bad);
+            assertEquals(List.of("steps[0].name"),McpProtocol.namingIssues(McpProtocol.parse(json,p.toString()).plan()));
+        }
+        step.put("name","标记提前开票未确认");
+        assertTrue(McpProtocol.namingIssues(McpProtocol.parse(json,p.toString()).plan()).isEmpty());
+    }
     @Test void compactPatchAndCacheIsolation()throws Exception{
         var session=admin();
         String auth=bearer(session);
@@ -247,7 +262,12 @@ class McpIntegrationTest extends PlatformTest {
         assertTrue(cold.path("ok").asBoolean(),cold.toString());
         assertFalse(cold.has("workbook"));
         assertFalse(cold.at("/stages/0").has("sampleRows"));
+        assertEquals(json.readTree("[\"steps[0].name\",\"steps[1].name\"]"),cold.get("namingIssues"));
         var ref=cold.get("planRef").asText();
+        var blocked=call(auth,rpc("tools/call",Map.of("name","sheetflow_sync_draft","arguments",
+                Map.of("code","DEMO","title","不能保存代号","plan",Map.of("baseRef",ref)))));
+        assertTrue(blocked.at("/result/isError").asBoolean());
+        assertTrue(blocked.at("/result/content/0/text").asText().contains("NAMING_REQUIRED"),blocked.toString());
         args.put("plan",Map.of("baseRef",ref,"patch",List.of(Map.of("op","replace","path","/steps/1/fn","value","empty"))));
         var patched=remote(auth,"dry_run",args);
         assertTrue(patched.path("reusedSources").asBoolean());

@@ -66,8 +66,8 @@ class RemoteMcpController {
         tool("validate_formulas","重算成品公式，检查引用和简单合计范围，非完整业务审计","code plan",files+" previewIndex");
         tool("compare_reference","与单份历史 xlsx 的缓存值逐格对比，返回前 100 处差异及总数","code plan",files+" previewIndex referenceFile");
         tool("export_sample","导出一份样本 xlsx 的 base64，最多 2 MiB，不占用正式流水号","code plan",files+" previewIndex");
-        tool("dry_run","推荐 preview=none 精简试算。selectedSheet 需 sheet。validate=true 同时检查公式，compare=true 比较草稿参考文件。返回 planRef","code plan",files+" previewIndex preview sheet rowLimit validate compare referenceFile");
-        tool("sync_draft","保存个人草稿。draftId 更新原稿，copyFromDraftId 复制文件另存，无需重传。核对 verified 并返回 url",
+        tool("dry_run","推荐 preview=none 精简试算。selectedSheet 需 sheet。validate=true 同时检查公式，compare=true 比较草稿参考文件。返回 planRef 和命名问题 namingIssues","code plan",files+" previewIndex preview sheet rowLimit validate compare referenceFile");
+        tool("sync_draft","保存个人草稿。先修正 namingIssues，使用中文业务名并更新引用。draftId 更新原稿，copyFromDraftId 复制文件另存，无需重传。核对 verified 并返回 url",
                 "code title plan",files+" description visibility referenceFile copyFromDraftId");
     }
 
@@ -98,7 +98,7 @@ class RemoteMcpController {
                 String v=params.path("protocolVersion").asText();
                 result=Map.of("protocolVersion",VERSIONS.contains(v)?v:VERSIONS.get(0),
                     "capabilities",Map.of("tools",Map.of()),"serverInfo",Map.of("name","sheetflow","version","1.1.0"),
-                    "instructions","先获取 schema。远程文件使用本人 draftId 或小文件对象，不接受本机路径。仅在用户要求时同步草稿。");
+                    "instructions","先获取 schema。远程文件使用本人 draftId 或小文件对象，不接受本机路径。制单按用户授权同步个人草稿，只分析时不写入。用中文业务名，先修正试算返回的 namingIssues。");
             }
             case "ping" -> result=Map.of();
             case "tools/list" -> result=Map.of("tools",tools.values());
