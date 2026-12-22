@@ -204,7 +204,10 @@ class McpIntegrationTest extends PlatformTest {
         assertTrue(saved.path("url").asText().startsWith("http://localhost/#studio?"));
         String id=saved.get("draftId").asText();
         var ref=Map.of("code","DEMO","draftId",id);
-        assertEquals(plan,remote(auth,"get_draft",ref).get("plan"));
+        var loaded=remote(auth,"get_draft",ref);
+        assertEquals(plan,loaded.get("plan"));
+        assertTrue(remote(auth,"dry_run",Map.of("code","DEMO","draftId",id,"preview","none",
+                "plan",Map.of("baseRef",loaded.get("planRef")))).get("ok").asBoolean());
         assertEquals("示例",remote(auth,"inspect_source",ref).at("/sheets/0/sheet").asText());
         assertTrue(remote(auth,"dry_run",Map.of("code","DEMO","draftId",id,"plan",plan)).path("ok").asBoolean());
         assertTrue(remote(auth,"sync_draft",Map.of("code","DEMO","title","更新","draftId",id,"plan",plan)).path("verified").asBoolean());
@@ -222,5 +225,58 @@ class McpIntegrationTest extends PlatformTest {
         var other=bearer(create(session,"rpc-other","DESIGNER"));
         var denied=call(other,rpc("tools/call",Map.of("name","sheetflow_get_draft","arguments",ref)));
         assertTrue(denied.at("/result/isError").asBoolean());
+    }
+
+    @Test void compactPatchAndCacheIsolation()throws Exception{
+        var session=admin();
+        String auth=bearer(session);
+        var functions=call(auth,get(SCHEMA)).at("/formula/functions");
+        for(String f:List.of("IF","ROUND","SUBSTITUTE","TEXT","RIGHT","DATEVALUE"))assertTrue(functions.toString().contains("\""+f+"\""),f);
+        assertFalse(functions.toString().contains("INDIRECT"));
+        var p=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(PLAN);
+        var steps=p.putArray("steps");
+        for(int i=0;i<2;i++)steps.addObject().put("name","s"+i).put("op","filter").put("input",i==0?"订单":"s0")
+                .put("fn","notEmpty").put("field","客户编号");
+        ((com.fasterxml.jackson.databind.node.ObjectNode)p.at("/outputs/0")).put("input","s1");
+        var source=file(session,"source0");
+        var file=Map.of("name",source.getOriginalFilename(),"base64",Base64.getEncoder().encodeToString(source.getBytes()));
+        var args=new HashMap<String,Object>();
+        args.put("code","DEMO");args.put("sourceFiles",List.of(List.of(file)));args.put("plan",p);
+        args.put("preview","none");
+        var cold=remote(auth,"dry_run",args);
+        assertTrue(cold.path("ok").asBoolean(),cold.toString());
+        assertFalse(cold.has("workbook"));
+        assertFalse(cold.at("/stages/0").has("sampleRows"));
+        var ref=cold.get("planRef").asText();
+        args.put("plan",Map.of("baseRef",ref,"patch",List.of(Map.of("op","replace","path","/steps/1/fn","value","empty"))));
+        var patched=remote(auth,"dry_run",args);
+        assertTrue(patched.path("reusedSources").asBoolean());
+        assertEquals(1,patched.path("reusedSteps").asInt());
+        assertEquals(0,patched.at("/stages/2/count").asInt());
+        args.put("plan",Map.of("baseRef",ref));args.put("preview","selectedSheet");args.put("sheet","结果");args.put("rowLimit",1);
+        var original=remote(auth,"dry_run",args);
+        assertEquals(2,original.at("/stages/2/count").asInt());
+        assertEquals(1,original.at("/workbook/sheets/0/lines").size());
+        assertTrue(original.at("/workbook/sheets/0/truncated").asBoolean());
+        var sample=remote(auth,"export_sample",Map.of("code","DEMO","sourceFiles",args.get("sourceFiles"),"plan",args.get("plan")));
+        args.put("referenceFile",Map.of("name","expected.xlsx","base64",sample.get("base64")));
+        var checked=remote(auth,"dry_run",args);
+        assertTrue(checked.at("/comparison/valuesMatch").asBoolean());
+        assertTrue(checked.has("formulas"));
+        assertEquals(2,checked.get("reusedSteps").asInt());
+        var malformed=new HashMap<>(args);
+        malformed.put("plan",Map.of("baseRef",ref,"patch",List.of(Map.of("op","remove","path","/steps/50"))));
+        assertTrue(call(auth,rpc("tools/call",Map.of("name","sheetflow_dry_run","arguments",malformed))).at("/result/isError").asBoolean());
+        var other=bearer(create(session,"cache-other","DESIGNER"));
+        assertTrue(call(other,rpc("tools/call",Map.of("name","sheetflow_dry_run","arguments",args))).at("/result/isError").asBoolean());
+        args.put("plan",p);
+        assertFalse(remote(other,"dry_run",args).path("reusedSources").asBoolean());
+        args.remove("referenceFile");
+        args.put("sourceFiles",List.of(List.of(Map.of("name",file.get("name"),"base64",Base64.getEncoder().encodeToString(new byte[]{1,2,3})))));
+        var invalid=remote(auth,"dry_run",args);
+        assertFalse(invalid.path("ok").asBoolean());
+        assertFalse(invalid.path("reusedSources").asBoolean());
+        args.put("sourceFiles",List.of(List.of(Map.of("name","other.xlsx","base64",file.get("base64")))));
+        assertFalse(remote(auth,"dry_run",args).path("reusedSources").asBoolean());
     }
 }

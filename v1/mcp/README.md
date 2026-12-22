@@ -82,3 +82,28 @@ SHEETFLOW_SUBJECT = "DEMO"
   {"sheet":"往来明细","cell":"E34","mode":"sum","input":"净额明细","field":"净额","replaceFormula":true}
 ]
 ```
+
+## 大表迭代试算
+
+先读 get_schema 的 limits 和 formula.functions。原有请求默认返回 full。推荐给 sheetflow_dry_run 传 preview="none"，只返回阶段和输出的名称、行数及核对报告。preview="selectedSheet" 需传 sheet 原名，rowLimit 限定每页前 1–100 行，含标题。validate=true 在同一份渲染样本上检查公式。传 referenceFile 可同时比较单份历史成品，远程可用 compare=true 读取草稿中的参考 xlsx。ok、audit.status、formulas.issueCount、comparison.differences 分别代表执行、数据核对、公式风险、值差异。
+
+dry_run 和远程 get_draft 返回临时 planRef。下例在第 4 步更新筛选值，并只看一页。调用仍需 code 和草稿编号或原文件。后续工具可沿用最新返回的引用，无须重复发送完整方案。
+
+```json
+{
+  "code": "DEMO",
+  "draftId": "替换为个人草稿编号",
+  "plan": {
+    "baseRef": "替换为 planRef",
+    "patch": [{"op":"replace","path":"/steps/3/arg","value":"01,11"}]
+  },
+  "preview": "selectedSheet",
+  "sheet": "往来明细",
+  "rowLimit": 34,
+  "validate": true
+}
+```
+
+patch 仅支持 steps、bindings、outputs 的数组、元素和元素字段，最多 64 个 add、replace、remove 顺序操作，索引从 0 开始。引用不包含文件权限，不直接保存草稿。每个服务进程最多保留 128 个引用，10 分钟过期，被淘汰或服务重启后请重传完整方案。
+
+阶段缓存在内存中按账号、主体、日期、来源定义、文件顺序、文件名和内容摘要隔离。命中时复用源表和首个改动步骤之前的连续前缀，重新计算下游、输出、分文件和版式。reusedSources 与 reusedSteps 可用于判断实际命中。至多缓存两组、每组限 250 万个计算单元格，闲置 10 分钟或内存紧张时可被回收。文件仍需读取并校验摘要。

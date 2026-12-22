@@ -10,7 +10,7 @@ const bool = {type:'boolean'}
 const integer = minimum => ({type:'integer',minimum})
 const code = {...text,description:'主体编码，省略时使用 SHEETFLOW_SUBJECT'}
 const inputs = {
-  code, plan:{type:'object',description:'按 sheetflow_get_schema 返回的 planSchema 构造'},
+  code, plan:{type:'object',description:'完整方案或 {baseRef:上次 planRef,patch:可选修改列表}'},
   sourceFiles:{type:'array',maxItems:16,items:{type:'array',items:text},description:'本地文件路径，按 sources 顺序分组，每组可包含多份文件'},
   layoutFile:text
 }
@@ -28,7 +28,9 @@ const tools = [
   tool('validate_formulas','重算样本，检查错误与简单合计漏算风险',{...inputs,previewIndex:integer(0)},['plan']),
   tool('compare_reference','与单份历史 xlsx 逐格比较缓存值，返回前 100 处差异',{...inputs,previewIndex:integer(0),referenceFile:text},['plan','referenceFile']),
   tool('export_sample','导出一份样本 xlsx 的 base64，最多 2 MiB，不占正式流水号',{...inputs,previewIndex:integer(0)},['plan']),
-  tool('dry_run','上传文件试算，查看 ok、error、样本及核对报告，不保存',{...inputs,previewIndex:integer(0)},['plan']),
+  tool('dry_run','推荐 preview=none 精简试算，selectedSheet 需 sheet。validate 同时检查公式，referenceFile 同时比对。返回 planRef，不保存草稿',
+    {...inputs,previewIndex:integer(0),preview:{type:'string',enum:['none','selectedSheet','full']},
+      sheet:text,rowLimit:{...integer(1),maximum:100},validate:bool,referenceFile:text},['plan']),
   tool('sync_draft','新建或更新个人草稿，默认保留未替换的文件并在有数据时试算。返回 Studio 链接',
     {...inputs,title:{...text,minLength:1,maxLength:80},description:{...text,maxLength:400},draftId:text,referenceFile:text,
       visibility:{enum:['SHARED','RESTRICTED','PRIVATE'],type:'string'},verify:bool,retainExisting:bool},['title','plan']),
@@ -95,8 +97,8 @@ async function call(name,args){
     if(bytes>100*MB)throw Error('源文件合计最多 100 MB')
   }
   if(args.layoutFile)await attach(form,'layout',args.layoutFile,'layout')
-  if(name==='sheetflow_dry_run')return api('dry-run',form)
   if(args.referenceFile)await attach(form,'reference',args.referenceFile,'reference')
+  if(name==='sheetflow_dry_run')return api('dry-run',form)
   if(name!=='sheetflow_sync_draft'){
     form.set('action',name.slice('sheetflow_'.length))
     return api('review',form)

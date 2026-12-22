@@ -107,6 +107,33 @@ public final class FlowEngine {
                     notes, includeEnums?codeEnums():Map.of());
         }
     }
+    public static List<String> formulaFunctions(){return FlowFormula.functions();}
+
+    // MCP-only, default overrides. Operators publish complete tables and never
+    // mutate their inputs. Each request still owns its outputs and split state.
+    private Prefix prefix;
+    private int reused;
+    public int reusedSteps(){return reused;}
+    public boolean reusedSources(){return prefix!=null;}
+    public static final class Prefix {
+        private final List<Step> steps;
+        private final Map<String,Table> tables;
+        private final Map<String,TrialAudit.Check> checks;
+        private Prefix(FlowEngine engine,Plan plan){
+            tables=Map.copyOf(engine.data);
+            steps=List.copyOf(plan.steps.subList(0,tables.size()-plan.sources.size()));
+            checks=Map.copyOf(engine.cleanupChecks);
+        }
+    }
+    public Prefix snapshot(Plan plan){
+        if(data.size()<plan.sources.size()||cells>2_500_000)return null;
+        return new Prefix(this,plan);
+    }
+    public Preview resume(Plan plan,List<List<Upload>> files,Prefix previous){
+        prefix=previous;
+        return run(plan,files);
+    }
+
     private final Map<String,Table> data = new LinkedHashMap<>();
     private final Map<String,Table> outputs = new LinkedHashMap<>();
     private long cells;
@@ -898,7 +925,7 @@ public final class FlowEngine {
                 var src=plan.sources.get(i);
                 require(src!=null,"请设置数据源");
                 at=name(src.name);
-                put(data,at,source(src,files.get(i)));
+                put(data,at,prefix==null?source(src,files.get(i)):prefix.tables.get(at));
             }
             processing.run();
             for(int index=0;index<plan.steps.size();index++) {
@@ -908,6 +935,12 @@ public final class FlowEngine {
                 at=name(step.name);
                 if(resolver!=null)step=resolver.prepare(index,step,List.copyOf(get(step.input).fields),
                         step.right==null||step.right.isBlank()?List.of():List.copyOf(get(step.right).fields));
+                if(prefix!=null&&index==reused&&index<prefix.steps.size()&&step.equals(prefix.steps.get(index))){
+                    put(data,at,prefix.tables.get(at));
+                    if(prefix.checks.containsKey(at))cleanupChecks.put(at,prefix.checks.get(at));
+                    reused++;
+                    continue;
+                }
                 try{put(data,at,step(step));}
                 catch(IllegalArgumentException ex){
                     if((ex.getCause()==null?ex:ex.getCause()) instanceof InvalidNumber invalid)

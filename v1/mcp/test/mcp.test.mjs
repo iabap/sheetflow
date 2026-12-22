@@ -69,8 +69,13 @@ test('stdio handshake, all tools, multipart files and recoverable errors',{timeo
   assert.equal(requests.at(-1).data.get('layout').size,5)
   const plan={sources:[{name:'A',header:1},{name:'B',header:1}],steps:[],outputs:[]}
   const files={plan,sourceFiles:[[csv,xlsx],[csv]],layoutFile:xlsx}
-  await success('dry_run',{...files,previewIndex:0})
+  await success('dry_run',{...files,previewIndex:0,preview:'selectedSheet',sheet:'结果',rowLimit:3,validate:true,referenceFile:xlsx})
   const trial=requests.at(-1).data
+  assert.equal(trial.get('preview'),'selectedSheet')
+  assert.equal(trial.get('sheet'),'结果')
+  assert.equal(trial.get('rowLimit'),'3')
+  assert.equal(trial.get('validate'),'true')
+  assert.equal(trial.get('reference').name,'book.xlsx')
   assert.deepEqual(JSON.parse(trial.get('plan')),plan)
   assert.deepEqual(trial.getAll('source0').map(f=>f.name),['data.csv','book.xlsx'])
   assert.equal(trial.get('source1').name,'data.csv')

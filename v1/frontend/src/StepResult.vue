@@ -92,12 +92,12 @@ watch(visibleRows,list=>{if(row.value>=0&&!list.some(entry=>entry.i===row.value)
     </div>
     <div class="data-scroll" ref="table">
       <table aria-label="步骤试算结果">
-        <thead><tr><th>来源</th><th v-for="f in selected.fields" :key="f" :class="{added:added.has(f),marked:field===f}">
+        <thead><tr><th>源表行</th><th v-for="f in selected.fields" :key="f" :class="{added:added.has(f),marked:field===f}">
           {{f}}<small v-if="added.has(f)"> 新增</small>
         </th></tr></thead>
         <tbody>
           <tr v-for="{r,i} in visibleRows" :key="i" :class="{active:row===i}">
-            <td><button class="link" :aria-label="'查看第 '+(i+1)+' 行来源'" @click="pick(i)">{{r.originCount}} 行</button></td>
+            <td><button class="link" :aria-label="'查看第 '+(i+1)+' 行来源'" :title="r.originCount===1&&r.origins?.length?r.origins[0].sheet+' · 第 '+r.origins[0].row+' 行':'点击查看来源'" @click="pick(i)">{{r.originCount===1&&r.origins?.length?'第 '+r.origins[0].row+' 行':'共 '+r.originCount+' 行'}}</button></td>
             <td v-for="(v,j) in r.values" :key="j" :class="{added:added.has(selected.fields[j]),target:row===i&&field===selected.fields[j],
                 changed:prior&&prior.rows[i]?.values[j]!==v}" @click="pick(i,selected.fields[j])"
                 :title="prior?'上次 '+(prior.rows[i]?.values[j]??'无'):v">{{v||'—'}}</td>

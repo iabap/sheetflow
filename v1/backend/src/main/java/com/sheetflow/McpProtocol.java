@@ -62,6 +62,17 @@ final class McpProtocol {
         var response=new LinkedHashMap<String,Object>();
         response.put("limits",Map.of("maxSources",16,"maxSteps",40,"maxOutputs",8,"maxFiles",TabularReader.MAX_FILES,
                 "maxBatchBytes",TabularReader.MAX_BATCH_BYTES,"maxLayoutBytes",5*1024*1024,"maxPlanBytes",MAX_PLAN));
+        response.put("formula",Map.of(
+                "functions",FlowEngine.formulaFunctions(),"maxChars",2048,
+                "syntax","必须引用本行 [列名]，不要使用单元格地址、跨表引用或区域。函数清单表示允许调用，参数仍需满足函数要求。",
+                "dates","源日期通常为 yyyy-MM-dd 文本。写入日期样式格用 DATEVALUE([日期]) 转为数值，空白先判断。已有序列值不要二次转换。",
+                "examples",List.of("IF([日期]=\"\",\"\",DATEVALUE([日期]))","ROUND([税额]*1.13/0.13,0)",
+                        "SUBSTITUTE([摘要],\"（只确认税金应收）\",\"\")","TEXT([编号],\"00\")","RIGHT(\"00\"&[编号],2)")));
+        response.put("dryRun",Map.of("preview",List.of("none","selectedSheet","full"),"rowLimit","工作簿每页 1–100 行",
+                "usage","优先 preview=none。选页需 sheet。validate=true 同时检查公式，referenceFile 或远程 compare=true 同时逐格比对。",
+                "reuse","继续传 code 和 draftId 或文件。plan 可传 {baseRef:上次 planRef,patch:[{op:replace,path:/steps/0/arg,value:新值}]}。引用最多 10 分钟，过期重发完整方案。",
+                "patch","最多 64 项，按顺序对 steps、bindings、outputs 数组、元素或元素字段 add/remove/replace，索引从 0 开始，追加用 /-。"));
+        response.put("bindingNotes","sum 要指定 input 与 field，避开已经含小计的表。数值零和空白不同。subtotalRow 只提供小计样式，不能生成小计。");
         response.put("draftDeepLinkPattern","/#studio?code={code}&draft={draftId}");
         response.put("bindingModes",MODES);
         response.put("splitSchema",split);

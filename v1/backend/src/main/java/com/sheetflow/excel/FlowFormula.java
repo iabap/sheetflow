@@ -13,6 +13,9 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 final class FlowFormula implements Closeable {
     private static final Set<String> FUNCTIONS=new HashSet<>(WorkbookEvaluator.getSupportedFunctionNames());
     private static final Set<String> BLOCKED=Set.of("INDIRECT","OFFSET","HYPERLINK","WEBSERVICE","RTD","CELL","INFO","RAND","RANDBETWEEN","NOW");
+    static List<String> functions(){
+        return FUNCTIONS.stream().filter(f->!BLOCKED.contains(f)).sorted().toList();
+    }
     private static final Pattern CALL=Pattern.compile("([\\p{L}\\d_.]+)\\s*\\(");
     private static final Pattern STRING=Pattern.compile("\"(?:[^\"\\r\\n]|\"\")*\"");
     // A bracket in an Excel string is literal text, including after an escaped quote.

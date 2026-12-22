@@ -29,9 +29,23 @@ class McpController {
     private final FlowDraftService drafts;
     private final SerialService serials;
     private final AuditService audit;
+    private final McpWorkCache cache;
+    private McpWorkCache.Owner owner(Authentication actor,String code){
+        return new McpWorkCache.Owner(access.actorId(actor),code);
+    }
+    String rememberDraft(Authentication actor,String code,JsonNode plan){
+        var text=plan.toString();
+        if(text.getBytes(StandardCharsets.UTF_8).length>McpProtocol.MAX_PLAN)return "";
+        return cache.remember(owner(actor,code),text);
+    }
+    String resolve(Authentication actor,String code,String raw)throws IOException{
+        access.requirePublisher(actor,code);
+        return cache.resolve(owner(actor,code),raw,json);
+    }
 
     McpController(SecurityConfig.SubjectAccess access,JdbcTemplate db,ObjectMapper mapper,FlowDraftService drafts,
-                  SerialService serials,AuditService audit){
+                  SerialService serials,AuditService audit,McpWorkCache cache){
+        this.cache=cache;
         this.access=access;this.db=db;this.drafts=drafts;this.serials=serials;this.audit=audit;
         json=mapper.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -97,11 +111,11 @@ class McpController {
                   @RequestParam(defaultValue="0") int previewIndex,@RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
         access.requirePublisher(actor,code);
         check(previewIndex>=0,"预览文件序号不能为负数");
-        var config=parse(plan).plan();
+        var config=parse(resolve(actor,code,plan)).plan();
         var engine=new FlowEngine();
         var inputs=new LinkedMultiValueMap<String,MultipartFile>(files);
         inputs.remove("reference");
-        var result=engine.run(config,FlowController.uploads(config,inputs));
+        var result=cache.run(owner(actor,code),engine,config,FlowController.uploads(config,inputs));
         check(result.error()==null,result.error());
         var template=FlowController.layout(files,config);
         byte[] bytes;
@@ -143,14 +157,17 @@ class McpController {
     record ResultSheet(String sheet,int count,List<String> fields,List<Line> sampleRows){}
     record Trial(boolean ok,String error,List<Stage> stages,List<ResultSheet> outputs,WorkbookView workbook,
                  List<FlowBatch.FileInfo> files,TrialAudit.Report audit){}
-    private Trial trial(Plan plan,MultiValueMap<String,MultipartFile> parts,int index)throws IOException{
+    private Trial trial(McpWorkCache.Owner owner,Plan plan,MultiValueMap<String,MultipartFile> parts,int index,
+                        boolean show,boolean validate,MultipartFile reference,Map<String,Object> extra)throws IOException{
         var uploads=FlowController.uploads(plan,parts);
         if(parts.containsKey("layout")){
             check(parts.get("layout").size()==1,"请选择一份版式");
             FlowFileStore.validate("layout",parts.getFirst("layout"));
         }
         var engine=new FlowEngine();
-        var full=engine.run(plan,uploads);
+        var full=cache.run(owner,engine,plan,uploads);
+        extra.put("reusedSources",engine.reusedSources());
+        extra.put("reusedSteps",engine.reusedSteps());
         TrialResult result=full;
         FlowBatch batch=null;
         boolean layout=parts.containsKey("layout");
@@ -159,13 +176,23 @@ class McpController {
                 var template=FlowController.layout(parts,plan);
                 if(plan.split()!=null){
                     batch=new FlowBatch(engine,plan,template,n->plan.activeRule()==null?List.of():serials.preview(plan.activeRule(),n));
-                    result=batch.preview(full,index);
-                }else{
-                    if(plan.activeRule()!=null)engine.serial(serials.preview(plan.activeRule(),1).get(0));
-                    // preview calls fill and reopens the rendered workbook.
-                    var book=template==null?engine.outputView():template.preview(engine,plan.bindings());
-                    result=new Preview(full.stages(),full.outputs(),null,book);
-                }
+                    check(index<batch.size(),"请选择有效的预览文件");
+                }else if(plan.activeRule()!=null)engine.serial(serials.preview(plan.activeRule(),1).get(0));
+                WorkbookView view=null;
+                if(validate||reference!=null){
+                    var bytes=batch!=null?batch.workbook(index):template==null?engine.export():template.fill(engine,plan.bindings());
+                    extra.put("formulas",RenderReview.analyze(bytes));
+                    if(reference!=null)extra.put("comparison",RenderReview.compare(bytes,reference.getBytes()));
+                    if(show)view=RenderReview.preview(bytes);
+                }else if(batch!=null){
+                    if(show)result=batch.preview(full,index);
+                    else if(layout)batch.workbook(index);
+                }else if(template!=null){
+                    if(show)view=template.preview(engine,plan.bindings());
+                    else template.fill(engine,plan.bindings());
+                }else if(show)view=engine.outputView();
+                if(batch==null)result=new Preview(full.stages(),full.outputs(),null,view);
+                else if(result==full)result=batch.withView(full,index,view);
             }catch(IllegalArgumentException e){
                 result=new Preview(full.stages(),full.outputs(),Objects.toString(e.getMessage(),"请检查版式和分组"),null);
             }catch(IOException|RuntimeException e){
@@ -182,10 +209,35 @@ class McpController {
     }
     @PostMapping("/dry-run")
     Object dryRun(Authentication actor,@RequestParam String code,@RequestParam String plan,
-                  @RequestParam(defaultValue="0") int previewIndex,@RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
-        access.requirePublisher(actor,code);
+                  @RequestParam(defaultValue="0") int previewIndex,@RequestParam(defaultValue="full") String preview,
+                  @RequestParam(required=false) String sheet,@RequestParam(defaultValue="100") int rowLimit,
+                  @RequestParam(defaultValue="false") boolean validate,@RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
+        var parsed=parse(resolve(actor,code,plan));
         check(previewIndex>=0,"预览文件序号不能为负数");
-        return trial(parse(plan).plan(),files,previewIndex);
+        check(Set.of("none","selectedSheet","full").contains(preview)&&rowLimit>=1&&rowLimit<=100,"请检查 preview 和 rowLimit（1–100）");
+        boolean selected=preview.equals("selectedSheet"),compact=!preview.equals("full");
+        check(!selected||sheet!=null&&!sheet.isBlank(),"selectedSheet 需要 sheet 工作表名称");
+        var parts=new LinkedMultiValueMap<String,MultipartFile>(files);
+        var reference=parts.getFirst("reference");
+        parts.remove("reference");
+        if(reference!=null)check(files.get("reference").size()==1&&reference.getSize()<=20L*1024*1024&&Objects.toString(reference.getOriginalFilename(),"").toLowerCase(Locale.ROOT).endsWith(".xlsx"),"参考文件须为单份 xlsx（最多 20 MB）");
+        var result=new LinkedHashMap<String,Object>();
+        var who=owner(actor,code);
+        var t=trial(who,parsed.plan(),parts,previewIndex,!preview.equals("none"),validate,reference,result);
+        result.put("ok",t.ok());result.put("error",t.error());result.put("audit",t.audit());
+        result.put("planRef",cache.remember(who,parsed.text()));
+        result.put("stages",compact?t.stages().stream().map(s->Map.of("name",s.name(),"count",s.count())).toList():t.stages());
+        result.put("outputs",compact?t.outputs().stream().map(s->Map.of("sheet",s.sheet(),"count",s.count())).toList():t.outputs());
+        result.put("fileCount",parsed.plan().split()==null?(t.ok()?1:0):t.files().size());
+        if(!compact)result.put("files",t.files());
+        if(t.workbook()!=null&&!preview.equals("none")){
+            var pages=t.workbook().sheets().stream().filter(p->!selected||p.name().equals(sheet))
+                    .map(p->new WorkbookView.Page(p.name(),p.widths(),p.lines().stream().limit(rowLimit).toList(),
+                            p.truncated()||p.lines().size()>rowLimit)).toList();
+            check(!pages.isEmpty(),"未找到指定工作表");
+            result.put("workbook",new WorkbookView(pages));
+        }
+        return result;
     }
 
     // Only retained slots are added to the verification input. save receives the original uploads and keys separately.
@@ -216,7 +268,7 @@ class McpController {
         access.requirePublisher(actor,code);
         check(!title.isBlank()&&title.length()<=80&&description.length()<=400,"标题须为 1–80 个字符，简介最多 400 个字符");
         check(Set.of("SHARED","RESTRICTED","PRIVATE").contains(visibility),"可见范围无效");
-        var parsed=parse(plan);
+        var parsed=parse(resolve(actor,code,plan));
         var config=parsed.plan();
         for(var step:config.steps())check(McpProtocol.OPS.containsKey(step.op()),"未知加工步骤 "+step.op());
         var old=draftId==null?null:drafts.get(actor,code,draftId);
@@ -225,7 +277,7 @@ class McpController {
         resolved.remove("reference");
         boolean verified=verify&&resolved.keySet().stream().anyMatch(k->k.startsWith("source"));
         if(verified){
-            var result=trial(config,resolved,0);
+            var result=trial(owner(actor,code),config,resolved,0,false,false,null,new HashMap<>());
             check(result.ok(),result.error());
         }
         String chat=old!=null&&old.chat()!=null?old.chat().toString():json.writeValueAsString(Map.of("ui",Map.of(

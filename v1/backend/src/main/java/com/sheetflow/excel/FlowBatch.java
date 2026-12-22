@@ -165,8 +165,10 @@ public final class FlowBatch {
     public Trial preview(FlowEngine.Preview full,int index) throws IOException {
         check(index>=0&&index<files.size(),"请选择有效的预览文件");
         FlowEngine group=groups.get(index);
-        return new Trial(full.stages(),template==null?group.outputSamples():full.outputs(),null,
-                template==null?group.outputView():template.preview(group,bindings),files,index);
+        return withView(full,index,template==null?group.outputView():template.preview(group,bindings));
+    }
+    public Trial withView(FlowEngine.Preview full,int index,WorkbookView view){
+        return new Trial(full.stages(),template==null?groups.get(index).outputSamples():full.outputs(),null,view,files,index);
     }
     @FunctionalInterface
     public interface ProgressCallback {void update(int done,int total,String currentFile);}
