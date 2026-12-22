@@ -33,6 +33,7 @@ class RemoteMcpController {
                 case "preview" -> Map.of("type","string","enum",List.of("none","selectedSheet","full"));
                 case "rowLimit" -> Map.of("type","integer","minimum",1,"maximum",100);
                 case "validate","compare","includeGrid" -> Map.of("type","boolean");
+                case "copyFromDraftId" -> Map.of("type","string","description","另存新草稿，复制本人同主体草稿的文件，不能与 draftId 同传");
                 case "plan" -> Map.of("type","object","description","完整方案或 {baseRef:上次 planRef,patch:可选修改列表}");
                 case "file","layoutFile","referenceFile" -> FILE;
                 case "sourceFiles" -> Map.of("type","array","maxItems",16,"items",Map.of("type","array","items",FILE));
@@ -66,8 +67,8 @@ class RemoteMcpController {
         tool("compare_reference","与单份历史 xlsx 的缓存值逐格对比，返回前 100 处差异及总数","code plan",files+" previewIndex referenceFile");
         tool("export_sample","导出一份样本 xlsx 的 base64，最多 2 MiB，不占用正式流水号","code plan",files+" previewIndex");
         tool("dry_run","推荐 preview=none 精简试算。selectedSheet 需 sheet。validate=true 同时检查公式，compare=true 比较草稿参考文件。返回 planRef","code plan",files+" previewIndex preview sheet rowLimit validate compare referenceFile");
-        tool("sync_draft","新建个人草稿，传 draftId 则更新本人草稿。保留未替换的文件，有源文件时强制试算。检查 verified",
-                "code title plan",files+" description visibility referenceFile");
+        tool("sync_draft","保存个人草稿。draftId 更新原稿，copyFromDraftId 复制文件另存，无需重传。核对 verified 并返回 url",
+                "code title plan",files+" description visibility referenceFile copyFromDraftId");
     }
 
     @GetMapping
@@ -230,6 +231,17 @@ class RemoteMcpController {
                     a.path("sheet").asText(null),a.path("rowLimit").asInt(100),a.path("validate").asBoolean(),parts);
         }
         check(name.equals("sheetflow_sync_draft"),"未知工具");
+        if(a.has("copyFromDraftId")){
+            check(id==null,"更新和另存不能同时指定");
+            var from=drafts.get(actor,code,a.get("copyFromDraftId").asText());
+            check(from.files().sources().size()==count,"另存时请保持数据源分组顺序和数量");
+            // The normal save path writes independent file keys under the new draft.
+            api.retain(actor,from,count,parts);
+            for(int n=0;n<count;n++)check(parts.containsKey("source"+n),"另存前请补齐每个数据源的文件");
+            var reference=from.files().reference();
+            if(reference!=null&&!parts.containsKey("reference"))
+                parts.add("reference",drafts.lookup(actor,code,from.id()).file("reference","reference",reference.key()));
+        }
         var old=id==null?null:drafts.get(actor,code,id);
         check(old==null||old.files().sources().size()<=count,"减少数据源请新建草稿，避免丢失原文件");
         var saved=api.sync(actor,code,a.get("title").asText(),a.path("description").asText(old==null?"":old.description()),

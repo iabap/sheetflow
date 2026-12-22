@@ -279,4 +279,35 @@ class McpIntegrationTest extends PlatformTest {
         args.put("sourceFiles",List.of(List.of(Map.of("name","other.xlsx","base64",file.get("base64")))));
         assertFalse(remote(auth,"dry_run",args).path("reusedSources").asBoolean());
     }
+
+    @Test void remoteCopyUsesIndependentOwnedFiles()throws Exception{
+        var session=admin();
+        String auth=bearer(session);
+        String bound=PLAN.replaceFirst("\\{","{\"bindings\":[{\"sheet\":\"示例\",\"cell\":\"A2\",\"input\":\"订单\",\"field\":\"商品\",\"mode\":\"first\"}],");
+        var original=call(auth,multipart(MCP+"sync-draft").file(file(session,"source0"))
+                .file(file(session,"layout")).file(file(session,"reference"))
+                .param("code","DEMO").param("title","原稿").param("plan",bound));
+        var id=original.get("draftId").asText();
+        var ref=Map.of("code","DEMO","draftId",id);
+        var before=remote(auth,"get_draft",ref);
+        var args=new HashMap<String,Object>();
+        args.put("code","DEMO");args.put("title","另存");args.put("copyFromDraftId",id);
+        args.put("plan",Map.of("baseRef",before.get("planRef")));
+        var saved=remote(auth,"sync_draft",args);
+        assertTrue(saved.path("verified").asBoolean());
+        assertNotEquals(id,saved.get("draftId").asText());
+        var copy=remote(auth,"get_draft",Map.of("code","DEMO","draftId",saved.get("draftId")));
+        assertEquals("PRIVATE",copy.path("visibility").asText());
+        for(var path:List.of("/files/sources/0/0","/files/layout","/files/reference")){
+            assertTrue(copy.at(path+"/key").isTextual());
+            assertNotEquals(before.at(path+"/key"),copy.at(path+"/key"));
+            assertEquals(before.at(path+"/name"),copy.at(path+"/name"));
+        }
+        assertEquals(before.get("files"),remote(auth,"get_draft",ref).get("files"));
+        args.put("draftId",id);
+        assertTrue(call(auth,rpc("tools/call",Map.of("name","sheetflow_sync_draft","arguments",args))).at("/result/isError").asBoolean());
+        args.remove("draftId");args.put("plan",json.readTree(bound));
+        var other=bearer(create(session,"copy-other","DESIGNER"));
+        assertTrue(call(other,rpc("tools/call",Map.of("name","sheetflow_sync_draft","arguments",args))).at("/result/isError").asBoolean());
+    }
 }

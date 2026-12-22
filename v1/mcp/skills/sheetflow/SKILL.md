@@ -1,17 +1,28 @@
 ---
 name: sheetflow
-description: 使用 SheetFlow MCP 将 Excel 或 CSV 底稿和版式模板转换为可复用的处理步骤，检索已有模板、排查试算错误、核对结果或同步网页草稿。用于用户提到 SheetFlow、工作台制单或同步 SheetFlow 草稿时。
+description: 使用 SheetFlow MCP 将 Excel 或 CSV 底稿和版式模板转换为可复用的处理步骤，检索已有模板、排查试算错误、核对结果或同步网页草稿。用户指定 SheetFlow、工作台制单，或选用本技能并提供底稿与历史成品要求反推取数逻辑时使用。
 ---
 
 # SheetFlow 制单
 
-先按用户目标区分查询、试算和保存。若用户只要求测试连接，仅调用 `sheetflow_get_schema`，报告可用主体，不上传文件。找不到工具时提示启用 SheetFlow 连接器，401 时提示在私有配置中更新 Bearer 令牌或 SHEETFLOW_TOKEN，不在对话中索取令牌。
+## 先判断交付目标
+
+- 用户明确选用 SheetFlow 制单，或选用本技能、提供底稿与模板或历史成品并要求“推导数据逻辑”“按历史成品反推规则”“复刻报表”时，默认交付可打开的个人草稿。开头说明会试算并保存个人草稿。完成推导后主动调用 `sheetflow_sync_draft`，不要停在分析报告或 dry_run，不需要用户再说一次“同步”。不得自动发布正式模板、共享或发给他人。
+- “只分析”“仅试算”“不要保存”“先给我看方案”等明确限制优先。只读查询、解释旧方案、排错和连接测试不创建或修改草稿。只测试连接时仅调用 `sheetflow_get_schema`，不上传文件。未获授权上传的文件留在本地。
+- 开始前核对工具可用性。401 时提示检查连接器里的令牌，不在聊天中索取令牌。不能写入时说明具体障碍，交付可恢复的方案和核验结果，不把工具调用计划当作已保存。
+
+## 选择保存目标
+
+1. 同一会话已明确操作的同一任务草稿，或用户明确指定续做、更新的目标，核对主体、期间、源文件分组与版式后传 draftId 更新。完全复用原附件时省略 sourceFiles、layoutFile、referenceFile。仅名称相似、同一客户或同一批底稿，不足以认定可以覆盖。多份候选无法区分时询问一次。
+2. 用户要求新建、另存或保留原稿时，禁止传目标 draftId。若已授权使用本人现有草稿的文件且 tools/list 中 sync_draft 声明了 copyFromDraftId，传该来源 ID、code、title、description、plan 和 visibility="PRIVATE"，保持来源顺序和数量。文件由服务端复制，不重传 Base64。核对返回的新 ID 与原 ID 不同。
+3. 首次新建时用获准的完整文件和 visibility="PRIVATE"。若服务未提供另存参数，且远程大文件超限，优先用已配置的本地连接器；无法访问文件时说明需要网页预存或本地连接。不要为了避开限制覆盖未授权的原稿或创建空壳。
+4. 如果原稿已完全包含本轮规则、文件和简介且用户没有要求新副本，直接给出已核实的原稿链接并注明“复用，未写入”。仅试算或尚未保存的修改不能冒充已交付。不能确定目标时不要猜测。
 
 ## 选择连接方式
 
 以 tools/list 的实际参数为准。不要把两种连接器的参数混用。
 
-- 远程 Streamable HTTP 提供 `sheetflow_list_drafts` 和 `sheetflow_get_draft`。先按用户指定的草稿定位文件。探查时用 code、draftId，源表可指定从 0 开始的 sourceIndex、fileIndex。试算时传同一 draftId、code、plan 即可复用文件。同步时 draftId 表示覆盖该草稿，只有用户要求更新才填写。
+- 远程 Streamable HTTP 提供 `sheetflow_list_drafts` 和 `sheetflow_get_draft`。先按用户指定的草稿定位文件。探查时用 code、draftId，源表可指定从 0 开始的 sourceIndex、fileIndex。试算时传同一 draftId、code、plan 即可复用文件。试算时用于读取文件的 draftId 不自动成为写入目标，按上面的保存目标选择参数。
 - 远程也能传小文件，探查的 file、试算和同步的 sourceFiles 内每个文件及 layoutFile 均为 {"name":"文件名.xlsx","base64":"文件内容的标准 Base64"}。总请求上限 4 MiB。切勿编造内容、传路径或 URL。大文件建议先在网页存为草稿，或改用本地连接器。
 - 本地 stdio 探查使用 filePath，试算与同步使用本机绝对路径。只在本地模式传 verify=true。远程有源文件会自动试算，verified=false 表示只保存了未验证方案，不能报告试算成功。
 
@@ -38,8 +49,8 @@ description: 使用 SheetFlow MCP 将 Excel 或 CSV 底稿和版式模板转换�
 
 1. 按协议构造声明式 plan。sourceFiles 与 plan.sources 顺序一致，例如 [[客商一月路径, 客商二月路径], [余额路径]] 表示两个来源。版式用 layoutFile。不要把本机脚本写入规则。
 2. 用 `sheetflow_dry_run` 检查 ok、错误与核对报告。核对行数、金额、未匹配项及拆分份数。局部修正后重新试算，同一错误无进展时说明卡点并询问。只要求试算时到此为止。
-3. 用户要求同步且试算通过后，用相同的 code、plan、文件或已授权更新的草稿编号调用 `sheetflow_sync_draft`。提供 title 和 400 字内的 description，总结业务用途、来源、关键计算和输出。新建省略 draftId，明确更新时使用目标 draftId，同一来源的文件需要整组替换。写入超时先核实，避免重复创建。
-4. 返回工具给出的 url、核对结论和待确认项。说明这是个人草稿，用户在网页预览后可保存为模板。不要声称已发布。
+3. 制单任务试算通过后即按选定目标同步。提供 title 和 400 字以内的 AI 总结 description，写明用途、来源、核心口径、输出和待补项。若仅缺少不影响金额的展示字段（如型号规格），允许留空并把坐标写入简介，仍保存为待补个人草稿。涉及金额、借贷方向、主体或拆分范围的重大未决差异须先澄清。禁止用历史数据硬填。写入超时先查 list_drafts/get_draft，避免重复创建。
+4. 回复第一段给出“已新建 / 已更新 / 已另存 / 未同步”、工具返回的可点击 url、draftId 和 verified。核对更新返回原 ID、另存返回新 ID。verified=true 仅表示服务端重新试算成功；单列核对差异及待补项。verified=false 明示未验证。没有同步回执不能声称已写入，不能将个人草稿称为正式发布。
 
 ## 复用含占位行的原模板
 

@@ -10,6 +10,8 @@
 
 此端点通过 POST 收发 JSON-RPC，通知返回 202，不提供独立 GET 事件流。调用 sheetflow_get_schema 检查主体。通过 sheetflow_list_drafts 和 sheetflow_get_draft 选取本人的草稿，再向探查、试算工具传 code 和 draftId。试算还需 plan。同步时传 draftId 会更新原草稿，未替换的文件保留。新建默认 PRIVATE，检查返回的 verified 后再使用。
 
+若要用本人已上传的附件另存个人草稿，先确认 tools/list 的 sheetflow_sync_draft 支持 copyFromDraftId。传 code、title、description、plan 和 copyFromDraftId，省略 draftId，保持源分组顺序和数量。默认复制底稿、版式与参考文件，按新 ID 独立存储，不复制对话。不需要将已有附件编码进请求。该选项仅适用于远程 MCP。首次上传仍受请求大小限制。
+
 远程不能直接读取电脑路径。可传小文件对象 `{"name":"data.csv","base64":"..."}`，整个 JSON 请求最多 4 MiB。探查使用 file，试算和同步使用按来源分组的 sourceFiles 和可选 layoutFile。大文件建议在网页上传并保存草稿或使用本地脚本。只对授权文件进行探查，样本会返回客户端。
 
 ## 本地接入（stdio）
