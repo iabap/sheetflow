@@ -82,6 +82,20 @@ public final class ReferenceComparator {
             return bands;
         }
     }
+    public static BigDecimal numericCell(byte[] bytes,int sheet,String address)throws IOException{
+        var ref=new CellReference(address);
+        try(var book=ExcelWorkbook.openData(bytes)){
+            if(sheet<1||sheet>book.getNumberOfSheets())return null;
+            var row=book.getSheetAt(sheet-1).getRow(ref.getRow());
+            var cell=row==null?null:row.getCell(ref.getCol());
+            if(cell==null||DateUtil.isCellDateFormatted(cell))return null;
+            if(cell.getCellType()==CellType.NUMERIC)return BigDecimal.valueOf(cell.getNumericCellValue());
+            if(cell.getCellType()!=CellType.FORMULA||!FlowLayout.allowed(cell.getCellFormula()))return null;
+            var value=book.getCreationHelper().createFormulaEvaluator().evaluate(cell);
+            return value!=null&&value.getCellType()==CellType.NUMERIC?BigDecimal.valueOf(value.getNumberValue()):null;
+        }
+    }
+
     private static Map<String,Grid> grid(byte[] bytes)throws IOException{
         var result=new LinkedHashMap<String,Grid>();
         if(bytes==null)return result;

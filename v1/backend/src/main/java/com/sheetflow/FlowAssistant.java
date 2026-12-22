@@ -610,6 +610,10 @@ class FlowAssistant {
                     default->!data.path("reviewNotes").isEmpty()||data.at("/splitSummary/filesWithEmptyDetails").asInt()>0
                             ?"已试算，有待核对项":data.path("alignedReferences").asBoolean()?"已按实际字段修正并试算通过":"试算通过";
                 };
+        if(data.has("pythonComparison")){
+            String comparison=data.path("pythonComparison").asText();
+            summary+="；Python 独立核算"+comparison;
+        }
         trace.set(trace.size()-1,new Trace(id,tool,title,summary,failed?"error":"done",AgentOrchestrator.phase(tool),round));
         snapshot(sink,round==0?"匹配源表字段与模板位置":"核对试算结果",round,trace);
         return data;
@@ -911,12 +915,67 @@ class FlowAssistant {
             report.put("message","模型未完成额外复核，已保留本地试算结果。").put("incomplete",true);
         }
     }
+    private void analyzePython(AgentTools.Session session,ModelClient.Model model,ObjectNode facts,String goal,JsonNode state,
+                               Sink sink,List<Trace> trace,long deadline)throws IOException,InterruptedException{
+        var messages=new ArrayList<Map<String,String>>();
+        messages.add(Map.of("role","system","content",PythonAnalysis.GUIDE));
+        var context=json.createObjectNode().put("goal",goal);
+        context.set("facts",facts);
+        context.set("confirmed",json.valueToTree(strings(state.path("confirmed"),20,240)));
+        context.set("lockedNotes",json.valueToTree(strings(state.path("lockedNotes"),20,240)));
+        context.set("fieldEnums",sanitizeEnums(state.path("fieldEnums")));
+        messages.add(Map.of("role","user","content",context.toString()));
+        for(int attempt=1;attempt<=3;attempt++){
+            String title="Python 独立核算";
+            String summary="未完成，继续用标准步骤试算";
+            String status="error";
+            boolean retry=false;
+            long end=Math.min(deadline-TimeUnit.SECONDS.toNanos(20),System.nanoTime()+TimeUnit.SECONDS.toNanos(40));
+            if(end-System.nanoTime()<TimeUnit.SECONDS.toNanos(3))break;
+            snapshot(sink,"正在验证取数口径 · 第 "+attempt+" 次",attempt,trace);
+            try{
+                String reply=await(()->client.structured(model,messages,PythonAnalysis.schema(json)),sink,end);
+                JsonNode spec=json.readTree(reply);
+                if(spec==null||spec.path("code").asText().isBlank())summary="缺少可靠假设，跳过独立核算";
+                else{
+                    var finding=await(()->PythonAnalysis.evaluate(json,session.ws,model.mask(),spec,PythonAnalysis.socket()),sink,end);
+                    var evidence=finding.evidence();
+                    boolean mismatch="差异".equals(evidence.path("历史成品").asText());
+                    String error=evidence.path("error").asText();
+                    if(error.isEmpty()){
+                        if(!mismatch){
+                            facts.set("pythonAnalysis",evidence);
+                            session.pythonCheck=finding.check();
+                        }
+                        summary=finding.check()==null?"已计算一个候选指标，未指定成品核对格":
+                                "核对第 "+finding.check().sheet()+" 表 "+finding.check().cell();
+                        if(evidence.has("历史成品"))summary+="，与历史成品"+evidence.path("历史成品").asText();
+                        status=mismatch?"error":"done";
+                    }else summary="脚本未完成（"+error+"，第 "+evidence.path("line").asInt()+" 行）";
+                    retry=mismatch||(!error.isEmpty()&&!Set.of("BUSY","LIMIT","SIZE","TIMEOUT").contains(error));
+                    if(retry){
+                        messages.add(Map.of("role","assistant","content",reply));
+                        messages.add(Map.of("role","user","content",evidence+" 请修正假设或脚本，不能解释时停止。"));
+                    }
+                }
+            }catch(ExecutionException|IOException|IllegalArgumentException unavailable){
+                if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+            }
+            trace.add(new Trace(UUID.randomUUID().toString(),"python_analysis",title,summary,status,AgentOrchestrator.Phase.EXPLORE,attempt));
+            snapshot(sink,summary,attempt,trace);
+            if(!retry)break;
+        }
+        if(!facts.has("pythonAnalysis"))session.pythonUnverified=true;
+    }
+
     private JsonNode planResponse(JsonNode request,AgentWorkspaceService.Workspace ws,ModelClient.Model active,Sink sink,
                                   List<Trace> trace,long deadline,AgentTools.Session session,JsonNode state,
                                   String userRequest,boolean imported,boolean force)
             throws IOException,InterruptedException,ExecutionException{
         ObjectNode facts=null;
-        if(imported||ws.reference()!=null){
+        boolean python=state.path("pythonAnalysis").asBoolean()&&active.allowSampleRows()&&PythonAnalysis.enabled()
+                &&!state.hasNonNull("reviewQuestions")&&!state.hasNonNull("checkpoint");
+        if(imported||ws.reference()!=null||python){
             var profile=execute(session,"profile_sources","{}",trace,0,sink,deadline);
             if(!profile.has("sources"))return json.createObjectNode().put("message","无法检查源表，请核对文件与表头行。草稿未修改。");
             var survey=ws.layout()==null?null:await(session::survey,sink,deadline);
@@ -935,8 +994,9 @@ class FlowAssistant {
                     if(session.referenceInference!=null)facts.set("referenceInference",session.referenceInference);
                     else facts.putObject("referenceInference").put("partial",true);
                 }
-                if(imported&&state.hasNonNull("designVersion"))return design(request,active,session,facts,survey,sink,trace,deadline);
             }
+            if(python)analyzePython(session,active,facts,userRequest,state,sink,trace,deadline);
+            if(imported&&state.hasNonNull("designVersion"))return design(request,active,session,facts,survey,sink,trace,deadline);
         }
         var initial=prompt(request,facts);
         boolean editing=!imported&&(!state.at("/plan/steps").isEmpty()||!state.at("/plan/bindings").isEmpty());

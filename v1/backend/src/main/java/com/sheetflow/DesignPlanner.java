@@ -524,6 +524,8 @@ final class DesignPlanner {
     private ObjectNode deliveryFacts(JsonNode pairs){
         var facts=context.deepCopy();
         facts.remove(List.of("fieldEnums","evidence"));
+        if(context.at("/evidence/pythonAnalysis").isObject())
+            facts.set("pythonAnalysis",context.at("/evidence/pythonAnalysis"));
         facts.set("intent",intent);
         facts.set("tables",compiler.tableCatalog(work));
         facts.set("processing",work.instructions());

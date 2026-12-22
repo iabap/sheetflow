@@ -53,6 +53,28 @@ public final class SourceProfiler {
         if(samples.size()!=inputs.size())throw new IllegalArgumentException();
         return samples;
     }
+    /** Stream only displayed values; never include filenames, paths or lineage. */
+    public static void writeAnalysis(com.fasterxml.jackson.core.JsonGenerator out,Plan plan,List<List<Upload>> inputs,
+                                     java.util.function.UnaryOperator<String> hide)throws java.io.IOException{
+        var engine=new FlowEngine(()->Thread.currentThread().isInterrupted());
+        int index=0;
+        for(var sample:readSources(engine,plan,inputs)){
+            out.writeObjectFieldStart("S"+(++index));
+            out.writeArrayFieldStart("fields");
+            for(String field:sample.fields())out.writeString(hide.apply(field));
+            out.writeEndArray();
+            out.writeArrayFieldStart("rows");
+            for(var row:engine.profileRows(sample.name())){
+                engine.checkCancelled();
+                out.writeStartArray();
+                for(String field:sample.fields())out.writeString(hide.apply(display(row.get(field))));
+                out.writeEndArray();
+            }
+            out.writeEndArray();
+            out.writeEndObject();
+        }
+    }
+
     // Measure the proposed mapping using all rows, not rounded join rates.
     // Reject a recommendation if any retained detail is unmatched or a group
     // corresponds to more than one linking value. No key values leave here.

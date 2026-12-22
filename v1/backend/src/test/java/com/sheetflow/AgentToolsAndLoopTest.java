@@ -31,6 +31,64 @@ class AgentToolsAndLoopTest {
         var csv="客户名称,合同号,金额,电话,备注,邮箱\n隐私客户甲,HT-X773,58291.73,13912345678,个人备注,secret@example.com";
         return service.create(actor,"A",plan,List.of(List.of(new Upload("秘密文件.csv",csv.getBytes()))),book(-1,4,false),"秘密文件.xlsx",book(1,4,true));
     }
+    @Test void pythonProbeProjectsMaskedDataAndChecksOnlyNumbers()throws Exception{
+        var ws=create();
+        var file=Files.createTempFile(Path.of("/tmp"),"sf-probe",".sock");
+        Files.delete(file);
+        try(var listener=java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX)){
+            listener.bind(java.net.UnixDomainSocketAddress.of(file));
+            var captured=java.util.concurrent.CompletableFuture.supplyAsync(()->{
+                try(var peer=listener.accept()){
+                    byte[] data=java.nio.channels.Channels.newInputStream(peer).readAllBytes();
+                    java.nio.channels.Channels.newOutputStream(peer).write("{\"value\":\"58291.73\",\"other\":\"ignored\"}".getBytes());
+                    return json.readTree(data);
+                }catch(IOException e){throw new UncheckedIOException(e);}
+            });
+            var spec=json.createObjectNode().put("sheet",1).put("cell","E9").put("rule","按金额合计")
+                    .put("code","result=sum(Decimal(x) for x in S1['金额'])");
+            var probe=PythonAnalysis.evaluate(json,ws,new ModelMask(List.of("隐私客户甲","HT-X773","个人备注","13912345678","secret@example.com")),spec,file.toString());
+            var data=captured.get(2,java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(data.at("/tables/S1/rows/0/0").asText().startsWith("SF_"));
+            assertFalse(data.toString().contains("秘密文件"));
+            assertFalse(probe.evidence().has("other"));
+            assertEquals("一致",probe.evidence().path("历史成品").asText());
+            var session=tools.new Session(ws);
+            session.pythonCheck=probe.check();
+            assertEquals("一致",session.execute("test_plan",patch("E9")).path("pythonComparison").asText());
+            assertFalse(session.bestVerified.patch().toString().contains("Decimal"));
+            session.pythonCheck=new PythonAnalysis.Check(1,"E9",java.math.BigDecimal.ZERO);
+            assertEquals("差异",session.execute("test_plan",patch("E9")).path("pythonComparison").asText());
+        }finally{Files.deleteIfExists(file);}
+    }
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="SHEETFLOW_TEST_ANALYSIS",matches="true")
+    void liveSandboxRepairsScriptAndHandsOnlyEvidenceToPlanner()throws Exception{
+        assertTrue(PythonAnalysis.enabled());
+        var client=new ModelClient(json){
+            int attempts;
+            @Override Model active(long id,String fallback){
+                return new Model("OLLAMA","http://localhost",fallback,null,new ModelMask(List.of("隐私客户甲")),ThinkingMode.DEFAULT,true);
+            }
+            @Override String structured(Model m,List<Map<String,String>> messages,JsonNode schema){
+                if(++attempts==2)assertTrue(messages.toString().contains("KeyError"));
+                return json.createObjectNode().put("sheet",1).put("cell","E9").put("rule","按金额合计")
+                        .put("code",attempts==1?"result=S1['未知列'].sum()":"result=sum(Decimal(x) for x in S1['金额'])").toString();
+            }
+            @Override ChatTurn chatWithTools(Model m,List<Map<String,Object>> messages,List<Map<String,Object>> tools){
+                String prompt=messages.toString();
+                assertTrue(prompt.contains("pythonAnalysis")&&prompt.contains("58291.73"));
+                assertFalse(prompt.contains("Decimal("));
+                return new ChatTurn(patch("E9"),List.of(),false);
+            }
+        };
+        var events=new StringBuilder();
+        new FlowAssistant(json,client,"test",tools).stream(json.readTree("""
+                {"state":{"pythonAnalysis":true},"messages":[{"role":"user","content":"核对金额合计"}]}
+                """),create(),events::append);
+        assertEquals(2,client.attempts,events.toString());
+        assertTrue(events.toString().contains("Python 独立核算一致"),events.toString());
+        assertFalse(events.toString().contains("Decimal("));
+    }
     @Test void isolationAndExpiry()throws Exception{
         var ws=create();
         var other=new UsernamePasswordAuthenticationToken("other",null);

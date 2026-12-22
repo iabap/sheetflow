@@ -218,6 +218,8 @@ class AgentTools {
                     comparison!=null&&comparison.path("overallMatch").asBoolean(),comparison,List.copyOf(notes));
             bestVerified=candidate.atLeastAsGoodAs(priorBest)?candidate:priorBest;
         }
+        PythonAnalysis.Check pythonCheck;
+        boolean pythonUnverified;
         JsonNode lastValidPatch;
         JsonNode comparison;
         Session(AgentWorkspaceService.Workspace ws){this(ws,json.createArrayNode(),false);}
@@ -995,6 +997,16 @@ class AgentTools {
                     snapshots.add(new WorkbookSnapshot(template==null?engine.export():template.fill(engine,plan.bindings())));
                 }catch(InvalidSum invalid){
                     return json.<ObjectNode>valueToTree(result).setAll(sumFailure(run,invalid));
+                }
+            }
+            if(pythonUnverified)notes.add(0,"Python 未得到可用的独立核算结果，请复核标准步骤的取数口径。");
+            if(pythonCheck!=null){
+                String comparison=plan.split()==null&&snapshots.size()==1?
+                        pythonCheck.compare(snapshots.get(0).bytes()):"不可核对";
+                result.put("pythonComparison",comparison);
+                if(!"一致".equals(comparison)){
+                    String warning="Python 独立核算与第 "+pythonCheck.sheet()+" 表 "+pythonCheck.cell()+" "+comparison+"，请复核口径";
+                    notes.add(0,warning);
                 }
             }
             var summary=FlowDataInspector.inspect(plan,template!=null,inputs,engine,trial).summary();

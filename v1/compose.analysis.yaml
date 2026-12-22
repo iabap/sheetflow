@@ -1,0 +1,32 @@
+services:
+  app:
+    environment:
+      SHEETFLOW_ANALYSIS_SOCKET: /run/analysis/probe.sock
+    volumes:
+      - analysis-socket:/run/analysis:ro
+    depends_on:
+      analysis:
+        condition: service_healthy
+  analysis:
+    build: ./analysis
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m
+    volumes:
+      - analysis-socket:/run/analysis
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/analysis/probe.sock"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+volumes:
+  analysis-socket:

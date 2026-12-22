@@ -67,6 +67,11 @@ const columns=ref({}),oneClick=ref(false)
 const check=ref(null),checking=ref(false),replace=ref(false)
 const thread=ref(null),candidate=ref(null)
 const tab=ref('chat'),mode=ref('auto'),advanced=ref(null),route=ref(null),onlyEdit=ref(null)
+const pythonAnalysis=ref(false)
+const supportsAnalysis=id=>!!models.value.find(m=>m.id===id)?.pythonAnalysis
+const analysisAvailable=computed(()=>mode.value==='auto'
+  ?supportsAnalysis(modelId.value)||supportsAnalysis(advanced.value)
+  :supportsAnalysis(mode.value==='deep'&&advanced.value?advanced.value:modelId.value))
 const sampleAccess=computed(()=>{
   const allowed=id=>!!models.value.find(m=>m.id===id)?.allowSampleRows
   if(busy.value&&route.value)return allowed(route.value.modelId)
@@ -700,6 +705,7 @@ async function ask(automatic=false,{manualRetry}={}){
       a.setMessages(clone(conversation))
       // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
       a.setState(clone({workspaceId:repair?undefined:workspaceId,fullLayout,imported,
+        pythonAnalysis:pythonAnalysis.value&&!repair&&supportsAnalysis(route.value.modelId),
         allowCheckpoints:true,checkpoint:card?.checkpoint,
         designVersion:newDesign&&!repair?1:undefined,
         reviewMissing:(newDesign&&!repair&&!forcePropose)||undefined,decisions,
@@ -891,6 +897,10 @@ watch(()=>props.requestId,id=>{
     <span v-if="context.referenceFile" :title="context.referenceFile.name">{{context.referenceFile.name}}</span>
     <button v-if="context.referenceFile" class="link" :disabled="busy||checking" aria-label="清除参考成品" @click="context.setReferenceFile(null)">×</button>
   </div>
+  <label v-if="tab==='chat'&&analysisAvailable" class="tools">
+    <input type="checkbox" v-model="pythonAnalysis" :disabled="busy||checking"/>
+    Python 辅助核算（仅支持的模型执行，沙箱读取全表，仅替换脱敏词，模型可见核算数值）
+  </label>
   <small v-show="tab==='chat'">模型可见配置、表头、短标签、统计、部分代码值及对话，{{sampleAccess?'当前模型可读取脱敏样本':'不发送源表数据行'}}。<template v-if="!busy&&mode==='auto'&&advanced&&advanced!==modelId">复杂任务模型{{models.find(m=>m.id===advanced)?.allowSampleRows?'可读取脱敏样本':'不读取样本'}}。</template> <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/></small>
   <details v-show="tab==='chat'"><summary>长期规则与核对设置</summary>
     <label v-if="models.length>1||advanced">复杂任务模型

@@ -5,6 +5,7 @@ AI 辅助的 Excel 数据加工与文档生成工作台。内测请只使用合�
 - [技术交付文档](docs/01-技术交付文档.md)：业务规则、模板限制、数据与接口、权限及验收。
 - [Docker 部署教程](docs/02-Docker部署教程.md)：由企业 IT 配置测试域名与统一登录后，在测试服务器部署。
 - [Compose 配置](docker-compose.yml)：固定镜像、MySQL、应用、数据和日志挂载。
+- [可选 Python 辅助核算](analysis/README.md) 用于设计阶段的独立计算与试算核对。
 
 ### 已有账号的 HTTPS 部署
 

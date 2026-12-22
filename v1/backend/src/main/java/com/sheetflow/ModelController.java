@@ -24,7 +24,7 @@ class ModelController {
         this.db=db;this.client=client;this.access=access;
     }
     record View(long id,String name,String provider,String baseUrl,String modelName,boolean hasApiKey,String apiKeyMask,
-                boolean isDefault,boolean enabled,String createdBy,Instant createdAt,boolean allowSampleRows){}
+                boolean isDefault,boolean enabled,String createdBy,Instant createdAt,boolean allowSampleRows,boolean pythonAnalysis){}
     record Edit(String name,String provider,String baseUrl,String modelName,String apiKey,boolean clearApiKey,
                 boolean isDefault,Boolean enabled,boolean allowSampleRows){}
     @GetMapping Object list(Authentication actor,@RequestParam(defaultValue="false") boolean all){
@@ -33,7 +33,7 @@ class ModelController {
         return db.query("SELECT id,name,provider,base_url,model_name,api_key IS NOT NULL,is_default,enabled,created_by,created_at,allow_sample_rows FROM ai_model_config"
                 +filter+" ORDER BY is_default DESC,id",(r,i)->new View(r.getLong(1),r.getString(2),r.getString(3),admin?r.getString(4):"",
                 r.getString(5),r.getBoolean(6),r.getBoolean(6)?"••••••••":"",r.getBoolean(7),r.getBoolean(8),admin?r.getString(9):"",
-                r.getTimestamp(10).toInstant(),r.getBoolean(11)));
+                r.getTimestamp(10).toInstant(),r.getBoolean(11),r.getBoolean(11)&&PythonAnalysis.enabled()));
     }
     @Transactional
     @PostMapping public Object create(Authentication actor,@RequestBody Edit e){return save(actor,null,e);}
