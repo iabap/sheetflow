@@ -1,5 +1,19 @@
 # SheetFlow MCP
 
+## 远程接入（Streamable HTTP）
+
+从「系统设置 → 个人账号 → MCP 访问令牌」复制远程地址和配置。无需 Node.js，使用 HTTPS 和个人令牌。示例中的域名和令牌需替换。
+
+```json
+{"mcpServers":{"sheetflow":{"url":"https://example.com/api/mcp/rpc","headers":{"Authorization":"Bearer YOUR_TOKEN"}}}}
+```
+
+此端点通过 POST 收发 JSON-RPC，通知返回 202，不提供独立 GET 事件流。调用 sheetflow_get_schema 检查主体。通过 sheetflow_list_drafts 和 sheetflow_get_draft 选取本人的草稿，再向探查、试算工具传 code 和 draftId。试算还需 plan。同步时传 draftId 会更新原草稿，未替换的文件保留。新建默认 PRIVATE，检查返回的 verified 后再使用。
+
+远程不能直接读取电脑路径。可传小文件对象 `{"name":"data.csv","base64":"..."}`，整个 JSON 请求最多 4 MiB。探查使用 file，试算和同步使用按来源分组的 sourceFiles 和可选 layoutFile。大文件建议在网页上传并保存草稿或使用本地脚本。只对授权文件进行探查，样本会返回客户端。
+
+## 本地接入（stdio）
+
 本地 stdio 服务需要 Node.js 18 或更高版本，无需安装 npm 依赖。先在 SheetFlow 的「系统设置 → 个人账号 → MCP 访问令牌」创建令牌。令牌只展示一次，请保存在本地私有配置中，勿提交到仓库。远程服务使用 HTTPS。
 
 ## Codex
@@ -40,3 +54,9 @@ SHEETFLOW_SUBJECT = "DEMO"
 重启客户端并调用 `sheetflow_get_schema` 查看可用主体及方案示例。默认地址为本机 8080 端口。默认主体可省略，此时在每次调用中指定 code。
 
 检查源文件和版式会上传本机文件并将样本返回给客户端，请只选择允许共享的文件。试算和同步使用按数据源顺序排列的 `sourceFiles`，例如 `[["/data/订单.csv"],["/data/客户.xlsx"]]`。同步只保存个人草稿。更新时传入 draftId，未重新上传的槽位默认保留，同一槽位新上传的文件替换整组。打开返回的链接，用令牌所属账号核对后再发布。
+
+## WorkBuddy 技能
+
+本地模式下工作台地址只填到 `SHEETFLOW_URL`，不要附加 `/login` 或 `/api/mcp`。连接器选择本地 stdio，使用 Node 运行下载的脚本。远程模式请使用上方的专用端点。
+
+在个人账号页下载 SheetFlow Skill，在 WorkBuddy「技能 → 添加技能 → 上传技能」导入 ZIP。源码位于 [SKILL.md](skills/sheetflow/SKILL.md)。连接器和技能需要分别配置。先发送“调用 sheetflow_get_schema，列出可用主体，不上传文件”，再用获准上传的样例试算。若只希望核对结果，请明确说“仅试算，不保存草稿”。

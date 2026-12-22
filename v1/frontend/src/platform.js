@@ -68,3 +68,7 @@ export function mcpConfig(origin,script,token,code){
   if(code)env.SHEETFLOW_SUBJECT=code
   return JSON.stringify({mcpServers:{sheetflow:{command:'node',args:[script],env}}},null,2)
 }
+
+export function remoteMcpConfig(url,token){
+  return JSON.stringify({mcpServers:{sheetflow:{url,headers:{Authorization:'Bearer '+token}}}},null,2)
+}

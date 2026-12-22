@@ -6,6 +6,8 @@ FROM ${NODE_IMAGE} AS frontend-build
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
+COPY mcp/sheetflow-mcp.mjs /build/mcp/
+COPY mcp/skills/sheetflow/SKILL.md /build/mcp/skills/sheetflow/
 COPY frontend/ ./
 RUN npm run build && test -s dist/index.html
 

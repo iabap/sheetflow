@@ -165,4 +165,51 @@ class McpIntegrationTest extends PlatformTest {
         db.update("INSERT INTO flow_template_grant(subject_id,template_name,username,permission,granted_by) SELECT id,'RESTRICTED','mcp-templates','USE','trial' FROM subject WHERE code='DEMO'");
         call(auth,get(MCP+"templates/"+id+"?code=DEMO"));
     }
+
+    private MockHttpServletRequestBuilder rpc(String method,Object params)throws Exception{
+        return post(MCP+"rpc").contentType("application/json").accept("application/json","text/event-stream")
+                .content(json.writeValueAsBytes(Map.of("jsonrpc","2.0","id","a","method",method,"params",params)));
+    }
+    private JsonNode remote(String auth,String name,Object args)throws Exception{
+        var response=call(auth,rpc("tools/call",Map.of("name","sheetflow_"+name,"arguments",args)));
+        assertFalse(response.at("/result/isError").asBoolean(true),response.toString());
+        return json.readTree(response.at("/result/content/0/text").asText());
+    }
+    @Test void streamableHttpProtocolAndBoundaries()throws Exception{
+        var session=admin();
+        String auth=bearer(session);
+        mvc.perform(rpc("ping",Map.of()).session(session)).andExpect(status().isUnauthorized());
+        mvc.perform(rpc("ping",Map.of()).header("Authorization",auth).header("Origin","https://other.example"))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(MCP+"rpc").header("Authorization",auth)).andExpect(status().isMethodNotAllowed());
+        mvc.perform(rpc("ping",Map.of()).header("Authorization",auth).header("MCP-Protocol-Version","bad")).andExpect(status().isBadRequest());
+        var init=call(auth,rpc("initialize",Map.of("protocolVersion","2025-06-18")).header("Origin","http://localhost"));
+        assertEquals("2025-06-18",init.at("/result/protocolVersion").asText());
+        mvc.perform(post(MCP+"rpc").header("Authorization",auth).contentType("application/json")
+                .content(json.writeValueAsBytes(Map.of("jsonrpc","2.0","method","notifications/initialized"))))
+                .andExpect(status().isAccepted()).andExpect(content().string(""));
+        assertEquals(9,call(auth,rpc("tools/list",Map.of())).at("/result/tools").size());
+        assertEquals(17,remote(auth,"get_schema",Map.of()).path("operators").size());
+        assertEquals(-32602,call(auth,rpc("tools/call",Map.of("name","sheetflow_inspect_source",
+                "arguments",Map.of("code","DEMO","filePath","/local.xlsx")))).at("/error/code").asInt());
+    }
+    @Test void remoteDraftRoundTrip()throws Exception{
+        var session=admin();
+        String auth=bearer(session);
+        var source=file(session,"source0");
+        var inline=Map.of("name",source.getOriginalFilename(),"base64",Base64.getEncoder().encodeToString(source.getBytes()));
+        var plan=json.readTree(PLAN);
+        var saved=remote(auth,"sync_draft",Map.of("code","DEMO","title","远程","sourceFiles",List.of(List.of(inline)),"plan",plan));
+        assertTrue(saved.path("verified").asBoolean());
+        assertTrue(saved.path("url").asText().startsWith("http://localhost/#studio?"));
+        String id=saved.get("draftId").asText();
+        var ref=Map.of("code","DEMO","draftId",id);
+        assertEquals(plan,remote(auth,"get_draft",ref).get("plan"));
+        assertEquals("示例",remote(auth,"inspect_source",ref).at("/sheets/0/sheet").asText());
+        assertTrue(remote(auth,"dry_run",Map.of("code","DEMO","draftId",id,"plan",plan)).path("ok").asBoolean());
+        assertTrue(remote(auth,"sync_draft",Map.of("code","DEMO","title","更新","draftId",id,"plan",plan)).path("verified").asBoolean());
+        var other=bearer(create(session,"rpc-other","DESIGNER"));
+        var denied=call(other,rpc("tools/call",Map.of("name","sheetflow_get_draft","arguments",ref)));
+        assertTrue(denied.at("/result/isError").asBoolean());
+    }
 }

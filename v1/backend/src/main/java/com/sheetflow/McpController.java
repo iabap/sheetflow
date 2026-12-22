@@ -143,7 +143,7 @@ class McpController {
     }
 
     // Only retained slots are added to the verification input. save receives the original uploads and keys separately.
-    private String retain(Authentication actor,FlowDraftService.Draft old,int count,MultiValueMap<String,MultipartFile> resolved)throws IOException{
+    String retain(Authentication actor,FlowDraftService.Draft old,int count,MultiValueMap<String,MultipartFile> resolved)throws IOException{
         var lookup=drafts.lookup(actor,old.code(),old.id());
         var keys=new LinkedHashMap<String,Object>();
         var manifest=old.files();

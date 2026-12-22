@@ -40,6 +40,25 @@ public class SecurityConfig {
                             org.springframework.beans.factory.ObjectProvider<ApiTokenService> tokens) throws Exception {
         org.springframework.security.web.util.matcher.RequestMatcher bearer=req->
                 req.getRequestURI().startsWith("/api/mcp/")&&Objects.toString(req.getHeader("Authorization"),"").startsWith("Bearer ");
+        http.addFilterBefore(new OncePerRequestFilter() {
+            @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)
+                    throws java.io.IOException, ServletException {
+                if("/api/mcp/rpc".equals(req.getServletPath())||"/api/mcp/rpc".equals(req.getRequestURI())){
+                    String origin=req.getHeader("Origin");
+                    if(origin!=null&&!origin.equals(org.springframework.web.servlet.support.ServletUriComponentsBuilder
+                            .fromRequestUri(req).replacePath(null).build().toUriString())){
+                        res.setStatus(403);
+                        return;
+                    }
+                    if(!bearer.matches(req)){
+                        res.setHeader("WWW-Authenticate","Bearer");
+                        res.setStatus(401);
+                        return;
+                    }
+                }
+                chain.doFilter(req,res);
+            }
+        }, CsrfFilter.class);
         http.csrf(c->c.ignoringRequestMatchers(bearer));
         http.addFilterBefore(new OncePerRequestFilter() {
             @Override protected boolean shouldNotFilter(HttpServletRequest req){return !bearer.matches(req);}

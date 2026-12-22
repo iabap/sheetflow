@@ -31,3 +31,10 @@ test('token management uses browser credentials and fresh CSRF for each mutation
   assert.deepEqual(fetch.mock.calls.map(({arguments:[path,options]})=>options.method+' '+path),
     ['GET /api/me/tokens','GET /api/csrf','POST /api/me/tokens','GET /api/csrf','DELETE /api/me/tokens/5'])
 })
+
+test('remote connector sends credentials only in the bearer header',async()=>{
+  const {remoteMcpConfig}=await import('../src/platform.js')
+  const url='https://demo:28766/api/mcp/rpc'
+  assert.deepEqual(JSON.parse(remoteMcpConfig(url,'secret')).mcpServers.sheetflow,
+    {url,headers:{Authorization:'Bearer secret'}})
+})

@@ -1,5 +1,10 @@
 # 构建上下文只接收前端源码与后端 POM、源码树。
 **
+!mcp/
+!mcp/sheetflow-mcp.mjs
+!mcp/skills/
+!mcp/skills/sheetflow/
+!mcp/skills/sheetflow/SKILL.md
 !frontend/
 !frontend/**
 !backend/
