@@ -33,10 +33,10 @@ final class DesignPlanner {
         process 表示用户允许的数据变化，按实际要求选择能完成任务的最小范围。分文件、原行逐行展示、取首行、在合计格求和或计数、修改文件名都不属于加工。
         """;
     private static final String PROJECTION_SCOPE="""
-        逐行展示明细必须保留原行。判断某列为空、文本或编码属于哪些值，进而分列、分别合计本行已有数值，选“各表独立按条件分列或分类合计”。需一般公式、其他筛选或补列时选一般逐行计算。仅用户明确要求把多条明细变成一条新记录、去重、一对多关联、逐笔余额、按凭证组清理流水并按合同归属分组或插入小计行才选最后一项。分文件或往合计格填入总数无需改变行数。
+        逐行展示明细必须保留原行。判断某列为空、文本或编码属于哪些值，进而分列、分别合计本行已有数值，选“各表独立按条件分列或分类合计”。需向下填充、一般公式、其他筛选或补列时选一般逐行计算。仅用户明确要求透视、逆透视、把多条明细变成一条新记录、去重、一对多关联、逐笔余额、按凭证组清理流水并按合同归属分组或插入小计行才选最后一项。分文件或往合计格填入总数无需改变行数。
         """;
     private static final String GENERAL_SCOPE="""
-        direct 表示不加工。subset 表示只筛选、排除行或排序，保留原字段和行粒度。rows 表示还需逐行计算、选列、分类、纵向追加或一行补一行的关联。reshape 仅用于明确要求分组汇总为新表、去重、插入小计、逐笔滚动余额、按凭证组清理流水并按合同归属分组或展开一对多关联。
+        direct 表示不加工。subset 表示只筛选、排除行或排序，保留原字段和行粒度。rows 表示还需向下填充、逐行计算、选列、分类、纵向追加或一行补一行的关联。reshape 仅用于明确要求透视、逆透视、分组汇总为新表、去重、插入小计、逐笔滚动余额、按凭证组清理流水并按合同归属分组或展开一对多关联。
         每组一份文件不要求合并明细行。表头出现计算项但用户未给算法时，不得擅自汇总。判断依据是实际选择和用户的补充说明，问题中列举的其他选项不属于用户要求。
         """;
     private static final String SOURCE_RULES="""
@@ -60,6 +60,7 @@ final class DesignPlanner {
         若有 referenceInference.processCandidates，只有符合用户要求和分组依据时才可参考。group 是按 groupBy 汇总，filteredSum 是按 where 列空或非空筛选后汇总，calc 是逐行运算。不得直接复制候选对象为步骤。
         分文件时，各页用各自的表，交付阶段用 split.keys 按分组匹配。只有同一行需要另一表的列才可 join。分组键必须非空，检查 sourceFacts 的非空数和行数，若有无分组的尾部汇总行需明确写出分组键 notEmpty 筛选，不能用无关列过滤。
         filter 筛选，sort 排序，dedup 去重，group 汇总，join 横向补列，append 纵向追加，select 选列或改名，calc 算术或拼接，classify 条件分类，formula 行公式。
+        ffill 对 by 列向下填充，anchor 非空值变化时重置。pivot 按 by 分组，pivotColumn 的值变成列，除 count 外须指定 valueColumn。unpivot 保留 by 标识列，columns 展开为项目和数值，默认跳过空白。
         逐字使用真实列名。column 是输入列。固定值用字符串 value，同表另一列用 otherColumn，只能二选一。empty、notEmpty 不需右边值。in、notIn 的 value 用逗号分隔。classify 的 yes、no 为文字结果。formula 的 expression 是本行 Excel 公式，用 [列名] 引用。
         按条件分开求合计，分别从相同上游 filter 后交给下一阶段 sum。按条件将本行数值分到不同列，逐列用 formula 和 IF、OR，保留带前导零的文本编码，不能把列名写成 classify 的固定文本。仅用户明确要求按符号分列并滚动计算时才用 ledger。
         group 的 by 和 measures 决定汇总后仅剩的列，aggregate=first 是首个非空值，未改名可省略 as。join 是左关联，on 每项配一对键，relation 指左右基数，不擅自多对多。sort 数值用 numAsc/numDesc，日期和文字用 asc/desc。
@@ -84,6 +85,9 @@ final class DesignPlanner {
     private final Host host;
     private final ObjectNode context;
     private final boolean answered,singleHeader;
+    private final MidflightCheckpoint checkpoint;
+    private ObjectNode processing,partialDelivery;
+    private JsonNode trialFeedback;
     private ObjectNode intent;
     private DesignCompiler.Work work;
     private DesignProjection projection;
@@ -96,7 +100,9 @@ final class DesignPlanner {
     private final List<String> corrections=new ArrayList<>();
     private boolean retriedIntent,failedTrial;
     private final Set<String> manualOnly=new HashSet<>();
-    DesignPlanner(ObjectMapper json,DesignCompiler compiler,Host host,ObjectNode context,boolean answered,boolean singleHeader,GroupingDecision grouping){
+    DesignPlanner(ObjectMapper json,DesignCompiler compiler,Host host,ObjectNode context,boolean answered,boolean singleHeader,
+                  GroupingDecision grouping,MidflightCheckpoint checkpoint){
+        this.checkpoint=checkpoint;
         this.json=json;this.compiler=compiler;this.host=host;this.context=context;this.answered=answered;
         this.singleHeader=singleHeader;
         this.grouping=grouping;
@@ -226,6 +232,42 @@ final class DesignPlanner {
             case "保留一般加工" -> {if("reshape".equals(process))intent.put("process","rows");}
         }
     }
+    private ObjectNode clarifyScope()throws IOException{
+        var card=json.createObjectNode().put("mode","clarify").put("message","请确认输出文件范围，选择后即可继续生成方案。");
+        var question=card.putArray("questions").addObject().put("id","q_scope").put("multi",false)
+                .put("question","需要生成一个总工作簿，还是按某个字段分别导出多份文件？");
+        var options=question.putArray("options").add("全部合并到一个 Excel 工作簿");
+        var candidates=new LinkedHashSet<String>();
+        var fallback=new LinkedHashSet<String>();
+        var verified=new LinkedHashSet<String>();
+        for(var key:context.at("/evidence/referenceInference/groupCandidates"))
+            if(key.path("verifiedCells").asInt()>0)verified.add(key.path("by").asText());
+        String best=verified.size()==1?verified.iterator().next():"";
+        String reason="参考成品的分组与该列的取值吻合。";
+        if(groupConflict!=null){
+            var match=groupConflict.path("countMatch");
+            best=match.path("column").asText();
+            reason="该列可分为 "+match.path("groups").asInt()+" 组，与目标文件数一致。";
+        }
+        if(!best.isBlank())candidates.add(best);
+        for(var source:context.at("/evidence/sourceFacts"))for(var col:source.path("columns")){
+            String field=col.path(0).asText();
+            if(field.isBlank()||col.path(2).asInt()==0)continue;
+            int count=col.path(3).asInt();
+            if(count>1&&count<source.path("rowCount").asInt())candidates.add(field);
+            else if(!"number".equals(col.path(1).asText()))fallback.add(field);
+        }
+        candidates.addAll(fallback);
+        for(String field:candidates){
+            String option="按「"+field+"」每组单独生成一份文件";
+            options.add(option);
+            if(field.equals(best))new QuestionRecommendation(option,reason).write(question);
+            if(options.size()==5)break;
+        }
+        var result=(ObjectNode)FlowAssistant.validate(json,card.toString());
+        result.set("design",design(null,null));
+        return result;
+    }
     private ObjectNode clarify()throws IOException{
         var card=json.createObjectNode().put("mode","clarify").put("message","请确认会影响结果的取数规则。");
         card.set("questions",intent.get("questions"));
@@ -281,6 +323,8 @@ final class DesignPlanner {
     }
     private DesignCompiler.Work calculate(ObjectNode facts,List<String> ops)
             throws IOException,InterruptedException,ExecutionException,Invalid{
+        partialDelivery=null;
+        trialFeedback=null;
         if("independent".equals(intent.path("process").asText())){
             var ids=new LinkedHashSet<String>();
             facts.path("sources").fieldNames().forEachRemaining(ids::add);
@@ -313,7 +357,8 @@ final class DesignPlanner {
             if(targets!=null)instructions+="每个条件列必须用 at 列出所有对应的目标，包括该分类的明细格和合计格。单值按该分类求和。take 必须按目标完整语义选择，区分原始总额与扣除已完成部分后的余额。不得把无关格或用户指定留空的格列入。";
             if(!backtracks.isEmpty())instructions+=REVISION;
             var format=DesignProtocol.projection(ids,split&&!shareDetails()&&!lockedLink,options,targets);
-            var spec=ask("按表编写取值条件",instructions,format,facts);
+            var spec=ask("按表编写取值条件",instructions+resumeGuide(facts),format,facts);
+            processing=spec;
             DesignProtocol.check(spec,format,"$");
             if(shareDetails())DesignProjection.applySharedKeys(spec,selectedKey);
             if("custom".equals(spec.path("group").asText())&&spec.path("tables").size()==2
@@ -349,25 +394,14 @@ final class DesignPlanner {
                     corrections.add(missing.input+" 的取值列");
                 }
             }
-            if(targets!=null)projection.pairConditionCells(targets);
-            if(shareDetails()){
-                projection.shareDetails(selectedKey,facts.get("sources"));
-                ops=List.of("filter","formula","select","dedup","group","join");
-            }
-            if(selectedKey!=null){
-                String source=selectedKey.get("source").asText(),column=selectedKey.get("column").asText();
-                if(!projection.split().path("from").asText().equals(projection.results().get(source))
-                        ||!column.equals(projection.split().path("by").asText()))
-                    throw new Invalid("$.split","已选择 "+source+" 的「"+column+"」，其他分组方式不能代替。请说明另一张表的每行明细如何对应这一列");
-            }
-            var program=projection.program();
-            return host.calculate(compiler,program,program.path("steps").isEmpty()?List.of():ops);
+            return calculateProjection(targets,ops);
         }
         String guide=WORK+(ops.contains("reconcile")?RECONCILIATION:"");
         String instructions=guide+"本轮允许的操作为 "+String.join("、",ops)+"。每步 op 只能从允许列表中选择。分文件、输出表和标注都不是操作，不要放进 steps。";
         if(ops.contains("group"))instructions+="同表多项分类合计还可用 conditional_sum，group_by 为分组列，rules 每项用 when 的 column、test、values 判断本行，sum 指定求和列，as 为新列名。";
         if(!backtracks.isEmpty())instructions+=REVISION;
-        var spec=ask("编写加工步骤",instructions,DesignProtocol.program(ops),facts);
+        var spec=ask("编写加工步骤",instructions+resumeGuide(facts),DesignProtocol.program(ops),facts);
+        processing=spec;
         ExcelProgram.expand(spec,ops);
         var fixed=new Repairs();
         for(;;){
@@ -409,15 +443,33 @@ final class DesignPlanner {
                         if(op.length()>40)op=op.substring(0,40);
                         throw new Invalid(problem.path,"模型给出的操作「"+op+"」不适用于这次加工。请补充这一步要保留哪些行、计算哪一列，或说明是否需要合并明细行");
                     }
-                    if(problem instanceof DesignProtocol.ReplyFormat)throw problem;
+                    if(problem instanceof DesignProtocol.ReplyFormat||checkpoint.canPause()&&problem instanceof DesignFields.Missing)throw problem;
                     throw new Invalid(problem.path,"局部修正无效，原问题为"+problem.reason);
                 }
-                if(problem instanceof DesignFields.Missing missing&&!missing.onlyReference(previous,reply.get("step")))
+                if(problem instanceof DesignFields.Missing missing&&!missing.onlyReference(previous,reply.get("step"))){
+                    if(checkpoint.canPause())throw problem;
                     throw new Invalid(problem.path,"修正改动了列名以外的规则，已拦截。"+problem.reason);
+                }
                 spec.withArray("steps").set(n,reply.get("step"));
                 corrections.add(location);
             }
         }
+    }
+    private DesignCompiler.Work calculateProjection(JsonNode targets,List<String> ops)
+            throws IOException,InterruptedException,ExecutionException,Invalid{
+        if(targets!=null)projection.pairConditionCells(targets);
+        if(shareDetails()){
+            projection.shareDetails(selectedKey,context.get("sources"));
+            ops=List.of("filter","formula","select","dedup","group","join");
+        }
+        if(selectedKey!=null){
+            String source=selectedKey.get("source").asText(),column=selectedKey.get("column").asText();
+            if(!projection.split().path("from").asText().equals(projection.results().get(source))
+                    ||!column.equals(projection.split().path("by").asText()))
+                throw new Invalid("$.split","已选择 "+source+" 的「"+column+"」，其他分组方式不能代替。请说明另一张表的每行明细如何对应这一列");
+        }
+        var program=projection.program();
+        return host.calculate(compiler,program,program.path("steps").isEmpty()?List.of():ops);
     }
     private static String section(Invalid problem){
         for(String k:List.of("fills","outputs","split"))if(problem.path.startsWith("$."+k))return k;
@@ -553,7 +605,7 @@ final class DesignPlanner {
             corrections.add(cells.get(0).at()+" 所在明细行统一取自「"+from+"」");
         });
     }
-    private ObjectNode deliver(JsonNode pairs,boolean split,ObjectNode calculation,List<String> operations)
+    private ObjectNode deliver(JsonNode pairs,boolean split,ObjectNode calculation,List<String> operations,JsonNode previousDelivery)
             throws IOException,InterruptedException,ExecutionException,Invalid{
         var facts=deliveryFacts(pairs);
         var allowed=projection==null?work.tables().keySet():projection.results().values();
@@ -569,6 +621,13 @@ final class DesignPlanner {
             if(split)facts.set("grouping",projection.split());
             instructionText+="sourceResults 是来源编号到最终结果的对应表。只使用对应的最终表，按条件合计用对应条件列 sum。分文件已指定，不返回 split。";
         }
+        String resume="";
+        if(previousDelivery.isObject()){
+            // A changed scope may invalidate the old split. Treat this as a draft, never a trial.
+            DesignProtocol.check(previousDelivery,DesignProtocol.delivery(work.tables().keySet(),compiler.hasLayout(),previousDelivery.has("split")),"$");
+            facts.set("previousDelivery",previousDelivery);
+            resume="previousDelivery 是上一轮已配好的输出、标注与拆分草稿。请保留其中不冲突的配置，仅根据用户最新回答与已确认口径修正或补全之前卡住的部分。";
+        }
         ObjectNode spec;
         if(projection!=null&&projectionTargets()!=null){
             var inputs=facts.deepCopy();
@@ -581,25 +640,28 @@ final class DesignPlanner {
                 阶段三，按 targets 的实际标签逐格选取 tables 中的列。fills 每个位置都要回答。from 为表编号，column 为对应 columns 中的真实列名。优先使用与目标含义一致的列。
                 明细使用 rows，同一行必须来自同一张表。日期对应日期，摘要对应描述，数值对应数值。留意标题的完整含义和明细与合计的区别，不能把后面的金额列挪到前面的日期列。
                 仅文本抬头或明确要求取第一条时用 first。分类金额、分组金额和合计格均用 sum。用户要求留空或没有对应列时填 mode=keep 并省略 from 和 column，不能编造新列。只做本模板的填格，不返回 outputs 或 split。
-                """,mapping,inputs);
+                """+resume,mapping,inputs);
             DesignProtocol.check(spec,mapping,"$");
             projection.expand(spec,facts.get("targets"),work);
         }else{
-            spec=ask("匹配试算结果和输出位置",instructionText,schema,facts);
+            spec=ask("匹配试算结果和输出位置",instructionText+resume,schema,facts);
             if(singleHeader)DesignProtocol.check(spec,schema,"$");
         }
         if(projection!=null&&split){
             DesignProtocol.check(spec,schema,"$");
             spec.set("split",projection.split());
         }
+        partialDelivery=spec;
         JsonNode trial=null;
         for(;;){
             try{
                 trial=null;
+                trialFeedback=null;
                 var patch=compiler.delivery(work,spec,split);
                 if(selectedKey!=null&&!selectedKey.path("column").asText().equals(patch.at("/split/field").asText()))
                     throw new Invalid("$.split","分组字段与已选择的「"+selectedKey.path("column").asText()+"」不一致，不能改用其他列");
                 trial=host.trial(patch,projection!=null&&shareDetails());
+                trialFeedback=trial;
                 if(trial.path("protected").asBoolean())throw new Invalid("$.protected","本次修改超出允许范围或影响了已锁定规则，请核对编辑范围");
                 failedTrial=!trial.path("ok").asBoolean();
                 if(failedTrial){
@@ -625,7 +687,7 @@ final class DesignPlanner {
                     var issue=trialIssue(trial);
                     if(selectedKey!=null&&projection!=null&&"$.split".equals(issue.path)){
                         String column=selectedKey.get("column").asText();
-                        if(selectedKey.equals(groupConflict.get("countMatch"))&&trial.path("errorCode").asText().equals("SPLIT_UNMATCHED_GROUP")){
+                        if(groupConflict!=null&&selectedKey.equals(groupConflict.get("countMatch"))&&trial.path("errorCode").asText().equals("SPLIT_UNMATCHED_GROUP")){
                             String other=groupConflict.at("/sharedKey/column").asText();
                             throw new Invalid(issue.path,"按「"+column+"」有 "+selectedKey.get("groups").asInt()+" 组，部分明细找不到对应分组。请说明同一个「"+other+"」对应多个「"+column+"」时，明细按什么字段分配，或提供对应表。未改用其他分组");
                         }
@@ -646,8 +708,10 @@ final class DesignPlanner {
                     work=calculate(calculation,operations);
                     if(!previous.equals(work.instructions())){
                         corrections.add("交付核验后回退修正加工步骤");
-                        return deliver(pairs,split,calculation,operations);
+                        return deliver(pairs,split,calculation,operations,MissingNode.getInstance());
                     }
+                    partialDelivery=spec;
+                    trialFeedback=trial;
                     // The processing was already correct. Keep the failed fills, evidence
                     // and repair budget in this iteration instead of restarting delivery.
                     if(!revision.has("failedBinding"))throw problem;
@@ -713,7 +777,7 @@ final class DesignPlanner {
                 var reply=ask("只修正"+label,instructionText+instruction,part,repair);
                 try{DesignProtocol.check(reply,part,"$");}
                 catch(Invalid ignored){
-                    if(problem instanceof DesignProtocol.ReplyFormat)throw problem;
+                    if(problem instanceof DesignProtocol.ReplyFormat||checkpoint.canPause()&&problem instanceof DesignFields.Missing)throw problem;
                     throw new Invalid(problem.path,"局部修正无效，原问题为"+problem.reason);
                 }
                 if(fromOnly){
@@ -764,17 +828,195 @@ final class DesignPlanner {
         if(work!=null&&work.steps().size()!=result.path("steps").size())work=null;
         return finish(result);
     }
+    private boolean restoreIntent(JsonNode saved)throws Invalid{
+        if(!(saved.get("intent") instanceof ObjectNode prior)||!saved.path("instructions").isObject()
+                ||!Set.of("processing","delivery").contains(saved.path("stage").asText()))return false;
+        var restored=prior.deepCopy();
+        DesignProtocol.check(restored,DesignProtocol.intent(true),"$");
+        if("unknown".equals(restored.path("scope").asText()))return false;
+        intent=restored;
+        // Rebuild the key from current evidence, never from client counts or a claimed repeat permission.
+        if(groupConflict!=null){
+            String kind=saved.path("groupKind").asText();
+            if(groupKind.isEmpty()){
+                if(Set.of("countMatch","sharedKey").contains(kind))groupKind=kind;
+                if("repeat".equals(kind)&&groupConflict.has("repeat")){
+                    String accepted=ExcelSkills.question(groupConflict)+" "+groupConflict.at("/repeat/option").asText();
+                    for(var rule:context.path("已确认口径"))if(accepted.equals(rule.asText()))groupKind=kind;
+                }
+                var key=grouping.key(groupKind);
+                if(key!=null&&(!key.path("source").equals(saved.at("/selectedKey/source"))
+                        ||!key.path("column").equals(saved.at("/selectedKey/column"))))groupKind="";
+            }
+            selectedKey=grouping.key(groupKind);
+        }else if(saved.path("selectedKey").isObject()){
+            String source=saved.at("/selectedKey/source").asText();
+            String column=saved.at("/selectedKey/column").asText();
+            for(var actual:context.path("sources").path(source).path("columns")){
+                if(column.equals(actual.asText()))selectedKey=json.createObjectNode().put("source",source).put("column",column);
+            }
+        }
+        if("custom".equals(saved.path("groupKind").asText())&&"single".equals(restored.path("scope").asText())&&!grouping.hasCorrection()){
+            groupKind="custom";
+            selectedKey=null;
+        }
+        if(selectedKey!=null)intent.put("scope","split");
+        for(var decision:context.path("已确认口径")){
+            String answer=decision.path("answer").asText();
+            String rule=decision.isTextual()?decision.asText():"";
+            if(answer.startsWith(MidflightCheckpoint.SINGLE)||answer.equals("全部合并到一个 Excel 工作簿")
+                    ||answer.equals("取消拆分")||answer.equals("不分文件")
+                    ||rule.contains(MidflightCheckpoint.SINGLE)||rule.endsWith(" 全部合并到一个 Excel 工作簿")){
+                intent.put("scope","single");
+                groupKind="custom";
+                selectedKey=null;
+            }
+        }
+        return true;
+    }
+    private static String resumeGuide(JsonNode facts){
+        if(!facts.has("previousProcessing")||facts.has("deliveryIssue"))return "";
+        if(!facts.has("failedStepIndex"))return "请依据用户最新回答修正 previousProcessing 中未通过核验的条件，保留其余取值规则。";
+        return "confirmedPrefix 是已经试算通过的前序步骤，请完整保留它们，依据用户最新回答修正第 "
+                +(facts.path("failedStepIndex").asInt()+1)+" 步并补齐后续加工步骤。";
+    }
+    private ObjectNode prefix(JsonNode program,int count){
+        var result=json.createObjectNode().put("version",DesignProtocol.VERSION);
+        var steps=result.putArray("steps");
+        for(int i=0;i<count;i++)steps.add(program.path("steps").get(i));
+        return result;
+    }
+    private ObjectNode projectionSchema(boolean split){
+        var ids=new LinkedHashSet<String>();
+        context.path("sources").fieldNames().forEachRemaining(ids::add);
+        return DesignProtocol.projection(ids,split,json.createObjectNode(),projectionTargets());
+    }
+    private void resumeProcessing(ObjectNode facts,JsonNode saved,List<String> ops)
+            throws IOException,InterruptedException,ExecutionException,Invalid{
+        var program=saved.path("instructions");
+        if("independent".equals(intent.path("process").asText())){
+            try{DesignProtocol.check(program,projectionSchema(program.has("primary")),"$");}
+            catch(Invalid stale){return;}
+            facts.set("previousProcessing",program);
+            return;
+        }
+        var steps=program.path("steps");
+        try{DesignProtocol.check(program,DesignProtocol.work(ops),"$");}
+        catch(Invalid stale){return;}
+        int index=saved.path("failedStepIndex").asInt(0);
+        if(index<0||index>steps.size())index=0;
+        var confirmed=prefix(program,index);
+        if(index>0){
+            try{host.calculate(compiler,confirmed,ops);}
+            catch(Invalid stale){
+                // The files or the instructions changed. No part of a stale prefix is confirmed.
+                index=0;
+                confirmed=prefix(program,0);
+            }
+        }
+        facts.set("confirmedPrefix",confirmed.get("steps"));
+        facts.put("failedStepIndex",index);
+        facts.set("previousProcessing",prefix(program,steps.size()));
+    }
+    private int failedStep(Invalid error,String code){
+        var match=STEP.matcher(error.path);
+        if(match.find())return Integer.parseInt(match.group(1));
+        if("EMPTY_FILTER_0_ROWS".equals(code)&&work!=null){
+            int i=0;
+            for(var step:work.instructions()){
+                var table=work.tables().get(step.path("name").asText());
+                if("filter".equals(step.path("op").asText())&&table!=null&&table.count()==0)return i;
+                i++;
+            }
+        }
+        return trialFeedback==null?-1:trialFeedback.path("failedStep").asInt(0)-1;
+    }
+    private String failureCode(Invalid error){
+        if(trialFeedback!=null)return trialFeedback.path("errorCode").asText();
+        if(error instanceof DesignCompiler.NumericStep)return "INVALID_NUMBER";
+        if("明细的取值表为 0 行".equals(error.reason)&&failedStep(error,"EMPTY_FILTER_0_ROWS")>=0)return "EMPTY_FILTER_0_ROWS";
+        return RepairPrompt.errorCode(error.reason);
+    }
+    private Set<String> numericColumns(String id){
+        var columns=new HashSet<String>();
+        int i=0;
+        for(var source:context.at("/evidence/sourceFacts")){
+            if(!id.equals("S"+(++i)))continue;
+            for(var col:source.path("columns"))if("number".equals(col.path(1).asText()))columns.add(col.path(0).asText());
+        }
+        return columns;
+    }
+    private ObjectNode clarifyBlocked(Invalid error,String code)throws IOException,InterruptedException,ExecutionException{
+        int index=failedStep(error,code);
+        boolean delivery=partialDelivery!=null&&index<0;
+        var questions=json.createArrayNode();
+        String name=processing.path("steps").path(index).path("name").asText("当前步骤");
+        if(error instanceof DesignCompiler.RowConflict conflict){
+            var row=conflict.rows.entrySet().iterator().next();
+            var at=row.getKey().split("!");
+            String sheet=context.path("pages").path(at[0]).path("sheet").asText(at[0]);
+            var inputs=row.getValue().stream().map(DesignCompiler.DetailCell::from).distinct().toList();
+            var options=MidflightCheckpoint.question(questions,"模板「"+sheet+"」第 "+at[1]+" 行混用了多张表（"
+                    +String.join("、",inputs)+"），该行明细应以哪张表为准？");
+            inputs.stream().limit(5).forEach(options::add);
+            options.add("按关联键将两张表合并后再填这一行");
+        }else if(error.path.equals("$.split.keys")&&!error.affected.isEmpty()){
+            for(String id:error.affected){
+                MidflightCheckpoint.split(questions,id,partialDelivery.at("/split/by").asText(),
+                        work.tables().get(id).model().columns(),numericColumns(id));
+                if(questions.size()==3)break;
+            }
+        }else if(error instanceof DesignFields.Missing missing){
+            MidflightCheckpoint.missing(questions,missing.input,missing.field,missing.columns,delivery);
+        }else MidflightCheckpoint.calculation(questions,code,name);
+        if(questions.isEmpty()){
+            String location=delivery?"交付配置":name;
+            var cell=Pattern.compile("^\\$\\.fills\\[(\\d+)]").matcher(error.path);
+            if(delivery&&cell.find())location=partialDelivery.path("fills").path(Integer.parseInt(cell.group(1))).path("at").asText(location);
+            MidflightCheckpoint.question(questions,"卡在「"+location+"」："+error.reason+"，请确认如何处理？",
+                    delivery?"跳过未匹配的位置继续生成":"调整该步骤逻辑（请在下方补充具体规则）",
+                    delivery?"按下方补充说明调整规则":"跳过此步骤直接继续");
+        }
+        if(!delivery){
+            work=null;
+            if(index>0&&index<processing.path("steps").size()){
+                try{work=host.calculate(compiler,prefix(processing,index),DesignProtocol.operations(intent.path("process").asText()));}
+                catch(Invalid stale){index=0;}
+            }
+        }
+        var result=MidflightCheckpoint.card(json,questions);
+        var details=design(null,null);
+        if(!details.has("stages"))details.putArray("stages");
+        result.set("design",details);
+        var saved=checkpoint.next().put("stage",delivery?"delivery":"processing").put("groupKind",groupKind)
+                .put("failedStepIndex",delivery?-1:Math.max(0,index));
+        saved.set("intent",intent.deepCopy().retain("version","goal","scope","process","rules"));
+        saved.set("selectedKey",selectedKey==null?null:json.createObjectNode()
+                .put("source",selectedKey.path("source").asText()).put("column",selectedKey.path("column").asText()));
+        var program=compiler.checkpointProgram(processing);
+        // An unsupported operation may have arbitrary extra fields. Save only the verified prefix in that case.
+        if(program.has("steps")){
+            try{DesignProtocol.check(program,DesignProtocol.work(DesignProtocol.operations(intent.path("process").asText())),"$");}
+            catch(Invalid malformed){program=prefix(program,work==null?0:work.steps().size());}
+        }
+        saved.set("instructions",program);
+        saved.set("partialDelivery",partialDelivery);
+        result.set("checkpoint",saved);
+        return result;
+    }
     ObjectNode run()throws IOException,InterruptedException,ExecutionException{
         try{
-            intent=describe();
+            var saved=checkpoint.saved();
+            boolean resume=restoreIntent(saved);
+            if(!resume)intent=describe();
             if(!intent.path("questions").isEmpty())return clarify();
+            if(selectedKey==null&&"unknown".equals(intent.path("scope").asText()))return clarifyScope();
             if(groupKind.equals("unclear"))throw new Invalid("$.split","补充说明还不能确定一条明细对应多组时如何分配。请选择分组方式，或写明能唯一对应的字段");
             if(selectedKey!=null&&!"split".equals(intent.path("scope").asText()))
                 throw new Invalid("$.split","已选择按「"+selectedKey.path("column").asText()+"」分文件，模型未保留该要求");
-            if("unknown".equals(intent.path("scope").asText()))throw new Invalid("$.scope","还无法确定每份文件的范围，请补充分文件要求");
             if(shareDetails()||groupKind.equals("sharedKey")&&groupConflict.has("repeat")
                     &&Set.of("independent","direct").contains(intent.path("process").asText()))intent.put("process","independent");
-            else checkGrain();
+            else if(!resume)checkGrain();
             var calculation=context.deepCopy();
             if(selectedKey!=null)calculation.set("confirmedKey",selectedKey);
             calculation.remove(List.of("pages","targets","mustFill","mustKeep","onlyOutputs","fieldEnums"));
@@ -786,9 +1028,25 @@ final class DesignPlanner {
                 if("split".equals(intent.path("scope").asText())&&!pairs.isEmpty())calculation.set("possibleSplitKeys",pairs);
             }
             var operations=DesignProtocol.operations(intent.path("process").asText());
-            work=operations.isEmpty()?host.calculate(compiler,json.createObjectNode(),operations):calculate(calculation.deepCopy(),operations);
             boolean split="split".equals(intent.path("scope").asText());
-            return deliver(pairs,split,calculation,operations);
+            boolean delivery=resume&&"delivery".equals(saved.path("stage").asText());
+            if(operations.isEmpty()){
+                processing=json.createObjectNode();
+                work=host.calculate(compiler,processing,operations);
+            }else if(delivery){
+                processing=((ObjectNode)saved.get("instructions")).deepCopy();
+                if("independent".equals(intent.path("process").asText())){
+                    if(split&&!processing.has("primary"))throw new DesignProtocol.ReplyFormat("$.primary","missing","分组主表缺失");
+                    DesignProtocol.check(processing,projectionSchema(processing.has("primary")),"$");
+                    projection=DesignProjection.compile(processing,context.get("sources"),projectionTargets());
+                    work=calculateProjection(projectionTargets(),operations);
+                }else work=host.calculate(compiler,processing,operations);
+            }else{
+                var facts=calculation.deepCopy();
+                if(resume)resumeProcessing(facts,saved,operations);
+                work=calculate(facts,operations);
+            }
+            return deliver(pairs,split,calculation,operations,delivery?saved.path("partialDelivery"):MissingNode.getInstance());
         }catch(IOException|ExecutionException unavailable){
             if(failedTrial){
                 var recovered=recover(null);
@@ -810,6 +1068,12 @@ final class DesignPlanner {
             LOG.warn("Design validation failed phase={} path={} kind={} revisions={}",
                     intent==null?"intent":work==null?"processing":"delivery",error.path,
                     error instanceof DesignFields.Missing?"missing_column":"invalid",corrections.size());
+            String code=failureCode(error);
+            boolean canPause=checkpoint.canPause()&&processing!=null&&!groupKind.equals("unclear")
+                    &&!error.path.equals("$.protected")&&!error.path.equals("$.sources")&&!"SPLIT_EMPTY".equals(code);
+            if(canPause&&(error instanceof DesignCompiler.RowConflict||error instanceof DesignFields.Missing
+                    ||error.path.equals("$.split.keys")||Set.of("JOIN_CONFIRMATION","EMPTY_FILTER_0_ROWS","INVALID_NUMBER","GROUP_INVALID_NUMBER").contains(code)))
+                return clarifyBlocked(error,code);
             var step=STEP.matcher(error.path);
             String workIssue=null;
             if((error instanceof DesignCompiler.FailedCalculation||error instanceof DesignFields.Missing)&&step.find()){
@@ -822,6 +1086,7 @@ final class DesignPlanner {
                 var recovered=recover(workIssue);
                 if(recovered!=null)return recovered;
             }
+            if(canPause)return clarifyBlocked(error,code);
             String reason=error.display();
             var result=json.createObjectNode().put("message","方案未通过校验，草稿未修改。")
                     .put("trialError",reason).put("errorCode","DESIGN_INVALID");

@@ -5,7 +5,6 @@ import {captureDecision,displayThread,retainedDecisions} from './decisionHistory
 import {requirementHint,excelSkillReport,retryAction,answerSupplement,composerEnter,genericDesignGoal,remainingQuestions,answered,answerRules,decisionTurn,canRecommend,pendingReview,applyReview,combineRules,instructionText,explicitCells,explicitOutputs,namedCells} from './designConversation.js'
 import {assistantError,referenceProblem,requestHistory,traceLine,traceSummary,trialMessage} from './agentWorkspace.js'
 import {inject,computed,ref,onMounted,onBeforeUnmount,watch,nextTick} from 'vue'
-import {useAgent} from '@copilotkit/vue/v2'
 import FlowIcon from './FlowIcon.vue'
 import AssistantRules from './AssistantRules.vue'
 import TrialReport from './TrialReport.vue'
@@ -21,7 +20,7 @@ function selectReference(file){
   if(file&&!failure.value)props.context.setReferenceFile(file)
 }
 const isAdmin=inject('isAdmin',false)
-const props=defineProps({context:Object,book:Object,requestId:Number,plan:Object,fields:Object,locked:Boolean})
+const props=defineProps({context:Object,book:Object,requestId:Number,plan:Object,fields:Object,locked:Boolean,agent:Object,preparing:Boolean})
 const emit=defineEmits(['apply','close','unauthorized'])
 const models=ref([]),modelId=ref(null)
 const unavailable=computed(()=>!!modelId.value&&!models.value.some(m=>m.id===modelId.value))
@@ -47,7 +46,7 @@ function loadModels(){
   return loading=request
 }
 onMounted(loadModels)
-const {agent}=useAgent({agentId:'designer'})
+const agent=props.agent
 const question=ref(''),busy=ref(false),failure=ref(''),proposal=ref(null),base=ref(''),messages=ref([])
 // New designs send coordinates as evidence, separately from the user's requirements.
 const automaticGoal='请结合当前数据源与 Excel 模板，自动建议单元格标注与加工配置。'
@@ -60,7 +59,7 @@ function displayMessages(history,commit=false){
     : m)
   if(commit){
     committed.value=messages.value
-    agent.value.setMessages(clone(history))
+    agent.setMessages(clone(history))
   }
 }
 const marks=computed(()=>proposal.value?.bindings||[])
@@ -68,6 +67,11 @@ const columns=ref({}),oneClick=ref(false)
 const check=ref(null),checking=ref(false),replace=ref(false)
 const thread=ref(null),candidate=ref(null)
 const tab=ref('chat'),mode=ref('auto'),advanced=ref(null),route=ref(null),onlyEdit=ref(null)
+const sampleAccess=computed(()=>{
+  const allowed=id=>!!models.value.find(m=>m.id===id)?.allowSampleRows
+  if(busy.value&&route.value)return allowed(route.value.modelId)
+  return allowed(mode.value==='deep'&&advanced.value?advanced.value:modelId.value)
+})
 const settings=computed(()=>props.plan.assistantRules||{})
 const savedNotes=computed(()=>Array.isArray(settings.value.notes)?settings.value.notes.filter(n=>typeof n==='string').slice(-20):[])
 const understood=ref([...savedNotes.value]),clarification=ref(null),answers=ref({})
@@ -117,7 +121,7 @@ if(restored){
   understood.value=combineRules(savedNotes.value,restored.understood)
   clarification.value=restored.clarification
   answers.value=restored.answers
-  agent.value.setMessages(clone(committed.value))
+  agent.setMessages(clone(committed.value))
   const supplement=clarification.value?.supplement
   if(typeof supplement==='string'){
     // The submitted reply belongs in the transcript, not in the input or
@@ -139,8 +143,8 @@ watch([messages,committed,understood,clarification,answers,modelId,decisionTurns
     answers:answers.value,modelId:modelId.value,decisions:decisionTurns.value})
 },{deep:true})
 function clearChat(){
-  agent.value.setMessages([])
-  agent.value.setState({})
+  agent.setMessages([])
+  agent.setState({})
   automaticIds.clear()
   decisionTurns.value=[]
   verified.value=null
@@ -154,6 +158,11 @@ function clearChat(){
   saveChat(props.context.chatKey,null)
 }
 watch(()=>props.plan,()=>{understood.value=[...savedNotes.value]},{flush:'post'})
+const checkpointProgressText=computed(()=>{
+  const card=clarification.value
+  const count=card?.design?.stages?.length||card?.checkpoint?.edits?.steps?.length||0
+  return count?`前序 ${count} 步进度`:'当前设计进度'
+})
 const reply=computed(()=>formatClarificationReply(clarification.value?.questions||[],answers.value))
 const unanswered=computed(()=>(clarification.value?.questions||[]).filter(q=>!answered(answers.value[q.id])))
 function toggleOption(q,option){
@@ -255,7 +264,16 @@ if(memory?.current?.key===previewKey.value){
     replace.value=!!pending.replace
     oneClick.value=!!pending.oneClick
     columns.value=projectedFields(props.plan,props.fields,proposal.value)
-    onMounted(()=>verify())
+    // Draft conversations mount before trial fields arrive. Rebase the saved
+    // proposal once, after that initial trial, never after subsequent edits.
+    if(props.preparing){
+      watch(()=>props.preparing,()=>{
+        if(!proposal.value||closed)return
+        base.value=previewKey.value
+        columns.value=projectedFields(props.plan,props.fields,proposal.value)
+        verify()
+      },{once:true,flush:'post'})
+    }else onMounted(()=>verify())
   }
 }
 if(memory)memory.current=null
@@ -273,7 +291,7 @@ function rememberVerified(run){
   verified.value={proposal:proposal.value,check:check.value,columns:columns.value,
     before:run.before||props.plan,previousTrial:run.previousTrial||props.context.current,locks:verified.value?.locks,
     replace:replace.value,oneClick:oneClick.value,plan:applyProposal(props.plan,patch.value),
-    history:clone(agent.value.messages),confirmed:clone(understood.value)}
+    history:clone(agent.messages),confirmed:clone(understood.value)}
 }
 function restoreVerified(){
   const last=verified.value
@@ -548,7 +566,7 @@ async function reviewMissing(){
   phase.value='正在核对未推荐的选项'
   try{
     if(!await loadModels()||!current(run)||unavailable.value)return
-    const a=agent.value.clone()
+    const a=agent.clone()
     const token=await api.csrf()
     if(!current(run))return
     a.headers={[token.headerName]:token.token}
@@ -623,7 +641,7 @@ async function ask(automatic=false,{manualRetry}={}){
   let workspaceId
   try{
     // Display immediately, including time spent loading models or uploading.
-    const a=agent.value.clone()
+    const a=agent.clone()
     const history=requestHistory(a.messages,card)
     a.setMessages(history)
     const id=crypto.randomUUID()
@@ -682,6 +700,7 @@ async function ask(automatic=false,{manualRetry}={}){
       a.setMessages(clone(conversation))
       // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
       a.setState(clone({workspaceId:repair?undefined:workspaceId,fullLayout,imported,
+        allowCheckpoints:true,checkpoint:card?.checkpoint,
         designVersion:newDesign&&!repair?1:undefined,
         reviewMissing:(newDesign&&!repair&&!forcePropose)||undefined,decisions,
         plan,fields,fieldEnums:props.context.fieldEnums,modelId:route.value.modelId,layout,onlyOutputs,
@@ -710,20 +729,22 @@ async function ask(automatic=false,{manualRetry}={}){
       }
       const hasPatch=hasEdits(res)
       if(res.mode==='clarify'||!hasPatch){
+        const canClarify=res.mode==='clarify'&&res.questions?.length&&
+          (!forcePropose||!!res.checkpoint||(res.design?.version===1&&res.questions.length===1&&res.questions[0].id==='q_scope'))
+        const questions=remainingQuestions(res.questions||[],confirmed)
         if(res.trialError){
           check.value={error:trialMessage(res.trialError)}
           replace.value=false
           proposal.value={design:res.design,generatedBy:res.generatedBy,errorCode:res.errorCode,referenceReview:res.referenceReview,
             splitIssue:res.splitIssue,splitAction:res.splitAction,splitFileCount:res.splitFileCount,splitSuggestion:fresh?res.splitSuggestion:null,
             splitAttempt:res.splitSuggestion&&fresh?{key:submittedKey,conversation,confirmed,fullLayout}:null}
-        }else if(!repair&&!forcePropose&&res.mode==='clarify'){
-          const questions=remainingQuestions(res.questions||[],confirmed)
-          if(res.questions?.length&&!questions.length){
+        }else if(!repair&&canClarify&&(!forcePropose||questions.length)){
+          if(!forcePropose&&!questions.length){
             forcePropose=true
             continue
           }
           commit()
-          showQuestions({message:res.message,questions,generatedBy:res.generatedBy,understood:res.understood,design:res.design,referenceReview:res.referenceReview,fullLayout,directives,onlyOutputs})
+          showQuestions({message:res.message,questions,checkpoint:res.checkpoint,generatedBy:res.generatedBy,understood:res.understood,design:res.design,referenceReview:res.referenceReview,fullLayout,directives,onlyOutputs})
           return
         }else{
           keepTrialError(run)
@@ -827,6 +848,7 @@ watch(()=>props.requestId,id=>{
 <template>
 <aside class="assistant" :class="{'show-panel':tab!=='chat'}">
   <div class="row"><h2><FlowIcon name="sparkle"/>模板助手</h2><button class="link clear" :disabled="busy||checking" @click="clearChat">清空对话</button><button class="link" @click="emit('close')">收起</button></div>
+  <small v-if="preparing" role="status">正在核对导入的数据…</small>
   <nav aria-label="助手功能" class="tabs">
     <button v-for="[id,name] in [['chat','对话'],['rules','处理规则'],['audit','试算核对']]" :key="id" type="button" :aria-pressed="tab===id" @click="tab=id">
       {{name}}<i v-if="id==='audit'&&flagTrial" title="有需要查看的试算结果" aria-label="待核对"></i>
@@ -869,7 +891,7 @@ watch(()=>props.requestId,id=>{
     <span v-if="context.referenceFile" :title="context.referenceFile.name">{{context.referenceFile.name}}</span>
     <button v-if="context.referenceFile" class="link" :disabled="busy||checking" aria-label="清除参考成品" @click="context.setReferenceFile(null)">×</button>
   </div>
-  <small v-show="tab==='chat'">模型可见配置、表头、短标签、统计、部分代码值及对话，不发送源表数据行。 <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/></small>
+  <small v-show="tab==='chat'">模型可见配置、表头、短标签、统计、部分代码值及对话，{{sampleAccess?'当前模型可读取脱敏样本':'不发送源表数据行'}}。<template v-if="!busy&&mode==='auto'&&advanced&&advanced!==modelId">复杂任务模型{{models.find(m=>m.id===advanced)?.allowSampleRows?'可读取脱敏样本':'不读取样本'}}。</template> <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/></small>
   <details v-show="tab==='chat'"><summary>长期规则与核对设置</summary>
     <label v-if="models.length>1||advanced">复杂任务模型
       <select aria-label="复杂任务模型" v-model="advanced" :disabled="busy||checking">
@@ -909,6 +931,7 @@ watch(()=>props.requestId,id=>{
       </section>
     </details>
     <div v-if="clarification?.questions.length" class="clarify-card">
+      <span v-if="clarification.checkpoint" class="checkpoint-progress">第 {{clarification.checkpoint.round+1}} 轮确认 · 已保留{{checkpointProgressText}}</span>
       <small v-if="clarification.generatedBy" class="model-origin">{{clarification.questions.some(q=>q.localEvidence)?'本地统计与 '+clarification.generatedBy+' 分析':'由 '+clarification.generatedBy+' 生成'}}</small>
       <div class="clarify-head">
         <b class="clarify-title">请确认关键口径 · {{clarification.questions.length}} 项</b>
@@ -1020,7 +1043,7 @@ watch(()=>props.requestId,id=>{
           <small>也可以在下方补充具体的分配规则后发送。</small>
         </div>
         <template v-else-if="check?.error">
-          <p class="bad">试跑未通过 · {{trialMessage(check.error).replace(/[。]+$/,'')}}。草稿未修改。</p>
+          <p class="bad">{{proposal.errorCode==='DESIGN_INVALID'?'需补充规则':'试跑未通过'}} · {{trialMessage(check.error).replace(/[。]+$/,'')}}。草稿未修改。</p>
         </template>
         <template v-else-if="check">
           <b>{{needsReview?'试跑完成 · 有待核对项':check.filled?'试跑通过 · 已验证版式填充':'试跑通过'}}</b>
@@ -1151,6 +1174,7 @@ textarea{resize:vertical;padding:9px;border:1px solid var(--border-input);border
 .reply-failed p{margin:3px 0 0;color:var(--secondary)}
 .reply-failed button{margin-top:10px;min-height:34px;padding:0 14px}
 .thread .confirmed{display:block;font-size:12px;color:var(--green);margin:0 0 8px;padding:0 1px;height:28px}
+.checkpoint-progress{display:inline-block;margin:0 0 6px;padding:3px 9px;border-radius:12px;color:var(--green);background:color-mix(in srgb,var(--green) 9%,transparent);font-size:12px}
 .clarify-card{min-width:0;margin:8px 0 12px}
 .clarify-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .clarify-intro{font-size:12px;color:var(--secondary);margin:4px 0 0}

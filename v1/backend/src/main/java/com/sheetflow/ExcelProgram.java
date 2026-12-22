@@ -27,6 +27,7 @@ final class ExcelProgram {
         step.put("op",op);
         rename(step,"input","from");
         switch(op){
+            case "ffill" -> rename(step,"columns","by");
             case "group","dedup" -> {
                 rename(step,"group_by","by");rename(step,"groupBy","by");
                 if(op.equals("group")){

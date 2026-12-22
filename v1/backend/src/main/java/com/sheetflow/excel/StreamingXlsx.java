@@ -25,6 +25,7 @@ final class StreamingXlsx implements Closeable {
     private StylesTable styles;
     private boolean date1904;
     private InputStream current;
+    private final Map<String,String> sheetIds=new HashMap<>();
 
     private StreamingXlsx(OPCPackage pkg) { this.pkg = pkg; }
 
@@ -59,6 +60,7 @@ final class StreamingXlsx implements Closeable {
                 String name = r.getAttributeValue(null, "name");
                 String state = r.getAttributeValue(null, "state");
                 if (id == null || name == null) throw new IOException("工作表信息无效");
+                sheetIds.put(name,id);
                 tabs.add(new TabularReader.Tab(name, state != null && !"visible".equals(state), () -> rows(id)));
             }
             r.close();
@@ -77,6 +79,15 @@ final class StreamingXlsx implements Closeable {
         }
     }
 
+    void merged(String sheet,java.util.function.Consumer<org.apache.poi.ss.util.CellRangeAddress> collect)throws IOException{
+        try(var input=reader.getSheet(sheetIds.get(sheet))){
+            var r=xml.createXMLStreamReader(input);
+            while(r.hasNext())if(r.next()==XMLStreamConstants.START_ELEMENT&&"mergeCell".equals(r.getLocalName()))
+                collect.accept(org.apache.poi.ss.util.CellRangeAddress.valueOf(r.getAttributeValue(null,"ref")));
+            r.close();
+        }catch(XMLStreamException|InvalidFormatException e){throw new IOException("无法读取合并单元格",e);}
+    }
+
     public void close() throws IOException {
         try { if (current != null) current.close(); }
         finally { pkg.close(); }
@@ -84,6 +95,11 @@ final class StreamingXlsx implements Closeable {
 
     // Keep non-text types distinct for header detection and defer conversion of unused preview cells.
     record Scalar(String type, String raw, int style, StreamingXlsx book, String address) {
+        String placeholder(){
+            if(type!=null&&!"n".equals(type))return "[文本]";
+            var cellStyle=book.styles==null?null:book.styles.getStyleAt(style);
+            return cellStyle!=null&&DateUtil.isADateFormat(cellStyle.getDataFormat(),cellStyle.getDataFormatString())?"[日期]":"[数值]";
+        }
         Object value() {
             if ("e".equals(type)) throw new IllegalArgumentException(address + " 含错误，请先在 Excel 中修正");
             if ("b".equals(type)) return String.valueOf("1".equals(raw) || Boolean.parseBoolean(raw));

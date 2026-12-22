@@ -41,7 +41,7 @@ class FlowDraftController {
                 @RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
         access.requirePublisher(actor,code);
         var input=new FlowDraftService.Input(title,baseTemplateId,baseRevision,choice,visibility,description,plan,chat,assistantOpen,retainFiles);
-        return drafts.save(actor,code,id,input,store==null?files:store.resolve(access.username(actor),code,files));
+        return drafts.save(actor,code,id,input,store==null?files:store.resolve(access.username(actor),code,files,sourceId->drafts.lookup(actor,code,sourceId)));
     }
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)

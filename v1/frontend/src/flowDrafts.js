@@ -1,5 +1,40 @@
 // A filename is not an identity. Only files returned by this draft can be retained.
 const draftFiles=new WeakMap()
+// Only metadata crosses the network when a draft opens. The File keeps FormData
+// ordering and identity; withUploads encodes the reference instead of its body.
+const remote=new WeakMap(),local=new WeakMap()
+export function draftReference(code,draftId,entry){
+  if(!entry)return null
+  const file=new File([],entry.name)
+  Object.defineProperty(file,'size',{value:entry.size})
+  remote.set(file,{code,draftId,key:entry.key})
+  return tagDraftFile(file,draftId,entry.key)
+}
+export const remoteFile=file=>remote.get(file)
+export const localFile=file=>local.get(file)||file
+export function downloadFile(file){
+  const saved=remoteFile(file)
+  const link=document.createElement('a')
+  link.download=file.name
+  if(saved){
+    link.href='/api/flows/drafts/'+encodeURIComponent(saved.draftId)+'/files/'+encodeURIComponent(saved.key)+'?'+new URLSearchParams({code:saved.code})
+  }else{
+    link.href=URL.createObjectURL(localFile(file))
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+  }
+  link.click()
+}
+// Publishing deletes the draft. Keep a browser copy only at that boundary,
+// switching over after a successful commit without disturbing editor watchers.
+export async function preparePublication(files,download){
+  const copies=await Promise.all([...new Set(files)].filter(remoteFile).map(async file=>{
+    const {code,draftId,key}=remoteFile(file)
+    const copy=await download(code,draftId,key,file.name)
+    if(copy.size!==file.size)throw Error('草稿文件不完整，请重新打开草稿')
+    return [file,copy]
+  }))
+  return ()=>{for(const [file,copy] of copies){remote.delete(file);local.set(file,copy)}}
+}
 export function tagDraftFile(file,draftId,key){
   draftFiles.set(file,{draftId,key})
   return file

@@ -241,7 +241,7 @@ public final class FlowEngine {
         if(cell instanceof StreamingXlsx.Scalar scalar)return scalar.value();
         return cell instanceof Cell c?read(c,format):cell;
     }
-    private static String previewValue(Object cell,DataFormatter format) {
+    static String previewValue(Object cell,DataFormatter format) {
         try{return display(value(cell,format));}
         catch(RuntimeException e){return "—";}
     }
@@ -542,25 +542,108 @@ public final class FlowEngine {
         for(var rows:groups.values()) {
             var values=new LinkedHashMap<String,Object>();
             for(String field:s.keys)values.put(field,rows.get(0).values.get(field));
-            for(var col:s.metrics) {
-                if("count".equals(col.fn)){values.put(col.as,BigDecimal.valueOf(rows.size()));continue;}
-                if("first".equals(col.fn)){
-                    values.put(col.as,rows.stream().map(r->r.values.get(col.field))
-                            .filter(v->!display(v).isBlank()).findFirst().orElse(""));
-                    continue;
-                }
-                var nums=rows.stream().map(r -> decimal(r.values.get(col.field),col.field));
-                var value=switch(col.fn) {
-                    case "min" -> nums.reduce(BigDecimal::min).orElseThrow();
-                    case "max" -> nums.reduce(BigDecimal::max).orElseThrow();
-                    case "avg" -> nums.reduce(BigDecimal.ZERO,BigDecimal::add).divide(BigDecimal.valueOf(rows.size()),6,RoundingMode.HALF_UP);
-                    default -> nums.reduce(BigDecimal.ZERO,BigDecimal::add);
-                };
-                values.put(col.as,value);
-            }
+            for(var col:s.metrics)values.put(col.as,aggregate(rows,col.fn,col.field));
             out.add(derived(values,rows,false,null));
         }
         return new Table(fields,out,List.of(t.rows.size()+" 行 → "+out.size()+" 组"));
+    }
+    private Object aggregate(List<Data> rows,String fn,String field){
+        if(rows.isEmpty())return Set.of("sum","count").contains(fn)?BigDecimal.ZERO:"";
+        if("count".equals(fn))return BigDecimal.valueOf(rows.size());
+        if("first".equals(fn))return rows.stream().map(r->r.values.get(field))
+                .filter(v->!display(v).isBlank()).findFirst().orElse("");
+        var nums=rows.stream().map(r->decimal(r.values.get(field),field));
+        return switch(fn){
+            case "min" -> nums.reduce(BigDecimal::min).orElseThrow();
+            case "max" -> nums.reduce(BigDecimal::max).orElseThrow();
+            case "avg" -> nums.reduce(BigDecimal.ZERO,BigDecimal::add).divide(BigDecimal.valueOf(rows.size()),6,RoundingMode.HALF_UP);
+            default -> nums.reduce(BigDecimal.ZERO,BigDecimal::add);
+        };
+    }
+    private Table ffill(Step s,Table t){
+        require(s.keys!=null&&s.keys.size()<=64,"请选择 1–64 个填充列");
+        distinct(s.keys).forEach(t::check);
+        boolean anchored=s.field!=null&&!s.field.isBlank();
+        if(anchored)t.check(s.field);
+        String anchor="";
+        var carried=new HashMap<String,Object>();
+        var out=new ArrayList<Data>();
+        int filled=0;
+        for(var row:t.rows){
+            if(out.size()%256==0)checkCancelled();
+            if(anchored){
+                String next=display(row.values.get(s.field));
+                if(!next.isBlank()&&!next.equals(anchor)){carried.clear();anchor=next;}
+            }
+            var values=new LinkedHashMap<>(row.values);
+            for(String k:s.keys){
+                var value=row.values.get(k);
+                if(!display(value).isBlank())carried.put(k,value);
+                else if(carried.containsKey(k)){values.put(k,carried.get(k));filled++;}
+            }
+            out.add(row.withValues(values));
+        }
+        return new Table(t.fields,out,List.of("向下填充 "+filled+" 个空白单元格"));
+    }
+    private Table pivot(Step s,Table t){
+        require(s.keys!=null&&s.keys.size()<=8,"请选择 1–8 个行分组列");
+        distinct(s.keys).forEach(t::check);
+        t.check(s.field);
+        require(!s.keys.contains(s.field),"透视列不能同时作为行分组列");
+        require(AGGREGATIONS.contains(Objects.toString(s.fn,"")),"无效的透视汇总方式");
+        if(!"count".equals(s.fn))t.check(s.arg);
+        String prefix=s.as==null||s.as.isBlank()?"":s.as.strip()+"_";
+        var columns=new LinkedHashMap<String,String>();
+        for(var row:t.rows){
+            String label=display(row.values.get(s.field));
+            if(label.isBlank())continue;
+            columns.computeIfAbsent(label,k->prefix+k);
+            require(columns.size()<=64,"透视列不同值超过 64 个，请先筛选");
+        }
+        require(!columns.isEmpty(),"透视列没有非空值");
+        var fields=new ArrayList<>(s.keys);
+        fields.addAll(columns.values());
+        distinct(fields);
+        var groups=t.rows.stream().collect(Collectors.groupingBy(r->key(r,s.keys),LinkedHashMap::new,Collectors.toList()));
+        require(cells+(long)groups.size()*fields.size()<=TabularReader.MAX_CELLS,"透视后单元格过多，请减少分组或透视列");
+        var out=new ArrayList<Data>();
+        for(var rows:groups.values()){
+            if(out.size()%256==0)checkCancelled();
+            var buckets=rows.stream().collect(Collectors.groupingBy(r->display(r.values.get(s.field))));
+            var values=new LinkedHashMap<String,Object>();
+            for(String k:s.keys)values.put(k,rows.get(0).values.get(k));
+            columns.forEach((label,col)->values.put(col,aggregate(buckets.getOrDefault(label,List.of()),s.fn,s.arg)));
+            out.add(derived(values,rows,false,null));
+        }
+        return new Table(fields,out,List.of("交叉透视生成 "+columns.size()+" 个指标列"));
+    }
+    private Table unpivot(Step s,Table t){
+        var keys=s.keys==null?List.<String>of():s.keys;
+        require(keys.size()<=16,"最多保留 16 个标识列");
+        if(!keys.isEmpty())distinct(keys).forEach(t::check);
+        require(s.match!=null&&s.match.size()<=64,"请选择 1–64 个逆透视列");
+        distinct(s.match).forEach(t::check);
+        require(Collections.disjoint(keys,s.match),"标识列与逆透视列不能重复");
+        String attr=s.field==null||s.field.isBlank()?"项目":name(s.field);
+        String val=s.as==null||s.as.isBlank()?"数值":name(s.as);
+        var fields=new ArrayList<>(keys);
+        fields.add(attr);fields.add(val);distinct(fields);
+        boolean skipBlank=!"all".equals(s.fn);
+        var out=new ArrayList<Data>();
+        for(var row:t.rows){
+            checkCancelled();
+            for(String col:s.match){
+                var value=row.values.get(col);
+                if(skipBlank&&display(value).isBlank())continue;
+                require(out.size()<MAX_ROWS&&cells+(out.size()+1L)*fields.size()<=TabularReader.MAX_CELLS,
+                        "逆透视后行数或单元格过多，请先筛选或减少列数");
+                var values=new LinkedHashMap<String,Object>();
+                for(String k:keys)values.put(k,row.values.get(k));
+                values.put(attr,col);values.put(val,value);
+                out.add(row.withValues(values));
+            }
+        }
+        return new Table(fields,out,List.of("逆透视展开为 "+out.size()+" 行"));
     }
     private Table join(Step s,Table left,Table right) {
         distinct(s.keys).forEach(left::check);
@@ -668,6 +751,9 @@ public final class FlowEngine {
             }
             case "join" -> join(s,t,get(s.right));
             case "group" -> group(s,t);
+            case "ffill" -> ffill(s,t);
+            case "pivot" -> pivot(s,t);
+            case "unpivot" -> unpivot(s,t);
             case "reconcile" -> {
                 Table right=get(s.right);
                 require(right!=t,"请选择不同的流水表和底稿表");
@@ -1013,18 +1099,44 @@ public final class FlowEngine {
             book.write(out);
         }finally{book.dispose();}
     }
-    private void populate(Workbook book,int limit) {
+    private static CellStyle bordered(Workbook book){
         var style=book.createCellStyle();
+        short grey=IndexedColors.GREY_25_PERCENT.getIndex();
+        style.setBorderTop(BorderStyle.THIN);style.setTopBorderColor(grey);
+        style.setBorderBottom(BorderStyle.THIN);style.setBottomBorderColor(grey);
+        style.setBorderLeft(BorderStyle.THIN);style.setLeftBorderColor(grey);
+        style.setBorderRight(BorderStyle.THIN);style.setRightBorderColor(grey);
+        return style;
+    }
+    private static int width(String text){
+        return Math.max(10,Math.min(42,text.codePoints().limit(42).map(c->c>=0x2e80?2:1).sum()+3));
+    }
+    private void populate(Workbook book,int limit) {
+        var style=bordered(book);
         var font=book.createFont();font.setBold(true);font.setColor(IndexedColors.WHITE.getIndex());
         style.setFont(font);style.setFillForegroundColor(IndexedColors.DARK_TEAL.getIndex());
         style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        var bold=book.createFont();bold.setBold(true);
+        var formats=book.createDataFormat();
+        var body=new CellStyle[2][3];
+        for(int subtotal=0;subtotal<2;subtotal++)for(int kind=0;kind<3;kind++){
+            var cell=body[subtotal][kind]=bordered(book);
+            if(kind>0)cell.setDataFormat(formats.getFormat(kind==1?"#,##0":"#,##0.00"));
+            if(subtotal==1){
+                cell.setFont(bold);
+                cell.setFillForegroundColor(IndexedColors.LIGHT_TURQUOISE.getIndex());
+                cell.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            }
+        }
         for(var e:outputs.entrySet()){
             var t=e.getValue();
             var sheet=book.createSheet(e.getKey());
             var h=sheet.createRow(0);
+            var widths=new int[t.fields.size()];
             for(int j=0;j<t.fields.size();j++){
                 Cell c=h.createCell(j);c.setCellValue(t.fields.get(j));c.setCellStyle(style);
-                sheet.setColumnWidth(j,22*256);
+                widths[j]=width(t.fields.get(j));
             }
             sheet.createFreezePane(0,1);
             int i=1;
@@ -1034,10 +1146,17 @@ public final class FlowEngine {
                 var r=sheet.createRow(i++);
                 int j=0;
                 for(var f:t.fields){
-                    var c=r.createCell(j++);
-                    writeValue(c,row.values.get(f));
+                    var c=r.createCell(j);
+                    var value=row.values.get(f);
+                    writeValue(c,value);
+                    int kind=value instanceof BigDecimal d&&c.getCellType()==CellType.NUMERIC?(d.scale()>0?2:1):0;
+                    c.setCellStyle(body[row.subtotal?1:0][kind]);
+                    if(i<=201)widths[j]=Math.max(widths[j],width(display(value)));
+                    j++;
                 }
             }
+            for(int j=0;j<widths.length;j++)sheet.setColumnWidth(j,widths[j]*256);
+            if(i>1)sheet.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,i-1,0,widths.length-1));
         }
     }
 }

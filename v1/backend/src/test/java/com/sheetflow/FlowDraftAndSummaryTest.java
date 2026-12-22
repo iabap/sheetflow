@@ -43,6 +43,16 @@ class FlowDraftAndSummaryTest extends PlatformTest {
         assertArrayEquals(source.getBytes(),Files.readAllBytes(dir.resolve(key)));
         service.init();
         var url=URL+"/"+id;
+        var inspect="/api/flows/inspect";
+        String refs="{\"file\":[\"draft:"+key+"\"]}";
+        ok(actor,multipart(inspect).param("code","DEMO").param("draftSourceId",id).param("uploadIds",refs),null);
+        send(other,multipart(inspect).param("code","DEMO").param("draftSourceId",id).param("uploadIds",refs),null)
+                .andExpect(status().isForbidden());
+        send(actor,multipart(inspect).param("code","DRAFT_ALT").param("draftSourceId",id).param("uploadIds",refs),null)
+                .andExpect(status().isForbidden());
+        send(actor,multipart(inspect).param("code","DEMO").param("draftSourceId",id)
+                .param("uploadIds",refs.replace(key,created.at("/files/layout/key").asText())),null)
+                .andExpect(status().isBadRequest());
         var item=ok(actor,get(URL+"?code=DEMO"),null).get(0);
         assertEquals(id,item.path("id").asText());
         assertTrue(item.path("hasReference").asBoolean()&&item.path("hasLayout").asBoolean());

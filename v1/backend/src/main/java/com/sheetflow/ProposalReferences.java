@@ -70,14 +70,14 @@ final class ProposalReferences {
             obj.put("input",input);
             var columns=fields.get(input);
             if(columns==null)continue;
-            column(obj,"field",columns);
+            if(!"unpivot".equals(obj.path("op").asText()))column(obj,"field",columns);
             column(obj,"keys",columns);
             for(var col:obj.path("metrics"))column(col,"field",columns);
             for(var col:obj.path("columns"))column(col,"field",columns);
             if(obj.path("right").isTextual())obj.put("right",resolve(stages,obj.path("right").asText()));
             String op=obj.path("op").asText();
             column(obj,"match",Set.of("join","reconcile").contains(op)?fields.get(obj.path("right").asText()):columns);
-            if(Set.of("ledger","reconcile").contains(op)||Set.of("filter","if","calc").contains(op)&&!obj.path("constant").asBoolean(!"calc".equals(op))){
+            if(Set.of("ledger","reconcile","pivot").contains(op)||Set.of("filter","if","calc").contains(op)&&!obj.path("constant").asBoolean(!"calc".equals(op))){
                 column(obj,"arg",columns);
                 String arg=obj.path("arg").asText("");
                 if(Set.of("filter","if").contains(op)&&columns.stream().noneMatch(c->spelling(c).equals(spelling(arg)))&&literal(arg,request))

@@ -230,3 +230,31 @@ test('emptyFilterError catches zero-row pipeline wipeouts without flagging leaf 
   assert.match(emptyFilterError(plan,[{name:'合同汇总',count:10},{name:'未发货合同',count:0},{name:'FBL5N',count:1446},{name:'筛科目',count:0},{name:'排序',count:0}]),/筛科目.*1446.*全部筛为 0 行/)
   assert.equal(emptyFilterError(plan,[{name:'合同汇总',count:10},{name:'未发货合同',count:0},{name:'FBL5N',count:1446},{name:'筛科目',count:1446},{name:'排序',count:1446}]),'')
 })
+
+test('fill-down, pivot and unpivot describe and project their output columns',()=>{
+  const fill=newStep('ffill','填充','来源')
+  assert.deepEqual(fill.keys,[])
+  fill.keys.push('部门')
+  fill.field='公司'
+  assert.match(description(fill),/向下填充.*部门.*公司/)
+  const wide=newStep('pivot','矩阵','填充')
+  assert.equal(wide.fn,'sum')
+  Object.assign(wide,{keys:['部门'],field:'月',arg:'金额'})
+  assert.match(description(wide),/部门.*交叉透视.*月.*金额求和/)
+  const long=newStep('unpivot','明细','矩阵')
+  assert.equal(long.fn,'nonEmpty')
+  assert.deepEqual(long.match,[])
+  Object.assign(long,{keys:['部门'],match:['一月','二月']})
+  assert.match(description(long),/逆透视.*一月、二月.*跳过空白/)
+  const plan={sources:[],steps:[fill,wide,long],outputs:[]},fields={来源:['公司','部门','月','金额']}
+  const projected=projectedFields(plan,fields,{})
+  assert.deepEqual(projected.填充,fields.来源)
+  assert.deepEqual(projected.矩阵,['部门'])
+  assert.deepEqual(projected.明细,['部门','项目','数值'])
+  fields.矩阵=['部门','一月','二月']
+  Object.assign(long,{field:'月份',as:'金额',fn:'all'})
+  assert.match(description(long),/保留空白/)
+  const known=projectedFields(plan,fields,{})
+  assert.deepEqual(known.矩阵,fields.矩阵)
+  assert.deepEqual(known.明细,['部门','月份','金额'])
+})

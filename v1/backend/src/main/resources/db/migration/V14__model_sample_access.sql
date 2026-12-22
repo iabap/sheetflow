@@ -1,0 +1,1 @@
+ALTER TABLE ai_model_config ADD COLUMN allow_sample_rows BOOLEAN NOT NULL DEFAULT FALSE;

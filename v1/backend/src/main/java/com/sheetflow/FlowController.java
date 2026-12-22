@@ -41,7 +41,7 @@ class FlowController {
     private final FlowJobService jobs;
     private final AuditService audit;
     private static final Set<String> SCOPES=Set.of("SHARED","RESTRICTED","PRIVATE");
-    private static final String VISIBLE="""
+    static final String VISIBLE="""
              AND (f.visibility='SHARED' OR COALESCE(NULLIF(f.owner_by,''),f.created_by)=? OR ?=TRUE
                OR (f.visibility='RESTRICTED' AND EXISTS (SELECT 1 FROM flow_template_grant g
                    WHERE g.subject_id=f.subject_id AND g.template_name=f.name AND g.username=? AND g.permission IN ('USE','EDIT'))))
@@ -220,7 +220,7 @@ class FlowController {
         return ResponseEntity.status(HttpStatus.GONE).body(Map.of("code","UPLOAD_EXPIRED","missing",expired.missing,"message","临时文件已过期，请重新选择文件"));
     }
     private MultiValueMap<String,MultipartFile> resolve(Authentication actor,String code,MultiValueMap<String,MultipartFile> files)throws IOException{
-        return fileStore==null?files:fileStore.resolve(access.username(actor),code,files);
+        return fileStore==null?files:fileStore.resolve(access.username(actor),code,files,sourceId->drafts.lookup(actor,code,sourceId));
     }
     @PostMapping(value="/inspect",params="uploadIds")
     Object inspectStored(Authentication actor,@RequestParam String code,
@@ -271,7 +271,7 @@ class FlowController {
         check(name!=null&&name.toLowerCase(Locale.ROOT).endsWith(".xlsx")&&!file.isEmpty()&&file.getSize()<=5L*1024*1024,
                 "请选择不超过 5 MB 的非空 .xlsx 版式");
     }
-    private FlowLayout layout(MultiValueMap<String,MultipartFile> files,Plan plan) {
+    static FlowLayout layout(MultiValueMap<String,MultipartFile> files,Plan plan) {
         if(!files.containsKey("layout")){
             check(plan.bindings()==null || plan.bindings().isEmpty(),"请上传标注对应的 Excel 模板");
             return null;
@@ -294,7 +294,7 @@ class FlowController {
     private Preview process(FlowEngine engine,Plan plan,MultiValueMap<String,MultipartFile> files) throws IOException {
         return engine.run(plan,uploads(plan,files));
     }
-    private List<List<Upload>> uploads(Plan plan,MultiValueMap<String,MultipartFile> files) throws IOException {
+    static List<List<Upload>> uploads(Plan plan,MultiValueMap<String,MultipartFile> files) throws IOException {
         var inputs=new ArrayList<List<Upload>>();
         for(var group:validated(plan,files)){
             var data=new ArrayList<Upload>();
@@ -303,7 +303,7 @@ class FlowController {
         }
         return inputs;
     }
-    private List<List<MultipartFile>> validated(Plan plan,MultiValueMap<String,MultipartFile> files){
+    private static List<List<MultipartFile>> validated(Plan plan,MultiValueMap<String,MultipartFile> files){
         check(plan!=null && plan.sources()!=null && !plan.sources().isEmpty() && plan.sources().size()<=16,"请指定 1–16 个数据源");
         check(plan.steps()!=null&&plan.steps().size()<=40&&plan.outputs()!=null&&plan.outputs().size()<=8,"最多 40 步、8 张输出表");
         var inputs=new ArrayList<List<MultipartFile>>();

@@ -70,10 +70,10 @@ const send = async (path, body, accept, method='POST',progress) => {
   }
   return request(path, { method, body, csrf, accept, progress })
 }
-const postResponse = (path,body,accept,method='POST')=>{
+const postResponse = (path,body,accept,method='POST',progress)=>{
   if(method==='POST'&&path.startsWith('/api/flows/')&&body instanceof FormData)
     return withUploads(path,body,async(form,progress)=>json(await send('/api/flows/uploads',form,'application/json','POST',progress)),
-      prepared=>send(path,prepared,accept))
+      prepared=>send(path,prepared,accept),progress)
   return send(path,body,accept,method)
 }
 const post = async (path, body) => json(await postResponse(path, body))
@@ -115,6 +115,9 @@ async function mutate(path,method,data){
   return json(await postResponse('/api/'+path,JSON.stringify(data),'application/json',method))
 }
 export const api = {
+  tokens:()=>get('/api/me/tokens'),
+  createToken:data=>mutate('me/tokens','POST',data),
+  revokeToken:id=>mutate('me/tokens/'+encodeURIComponent(id),'DELETE'),
   masking:()=>get('/api/me/masking'),
   saveMasking:terms=>mutate('me/masking','PUT',{terms}),
   logout:()=>postResponse('/logout').finally(forgetUploads),
@@ -158,12 +161,12 @@ export const api = {
     return saveFile(response,split?'application/zip':xlsx,split?'批量导出.zip':'加工结果.xlsx')
   },
   runFlowLayout: (id,code) => download('/api/flows/run/'+id+'/layout?'+new URLSearchParams({code}),xlsx,'已保存版式.xlsx'),
-  inspectSource: (code,file,sheetIndex,header)=>{
+  inspectSource: async (code,file,sheetIndex,header,progress)=>{
     const body=new FormData()
     body.set('code',code);body.set('file',file)
     if(sheetIndex!=null)body.set('sheetIndex',sheetIndex)
     if(header!=null)body.set('header',header)
-    return post('/api/flows/inspect',body)
+    return json(await postResponse('/api/flows/inspect',body,undefined,'POST',progress))
   },
   flowExample: async (code,key,label) => {
     const res=await request('/api/flows/example?'+new URLSearchParams({code,key}),{accept:xlsx})

@@ -9,7 +9,9 @@ const graph=computed(()=>{
   function node(key,i,title,inputs,caption){
     const parents=inputs.map(n=>lookup.get(n)).filter(Boolean)
     const level=key==='sources'?0:1+Math.max(0,...parents.map(p=>p.level))
-    const item={key,i,title,parents,caption,level}
+    const stage=key==='outputs'?props.result?.outputs?.find(s=>s.name===title):
+      key==='layout'?null:props.result?.stages?.find(s=>s.name===title)
+    const item={key,i,title,parents,caption,level,stage}
     levels[level]??=[]
     levels[level].push(item)
     nodes.push(item)
@@ -85,7 +87,7 @@ function edit(n){if(n.key==='layout')emit('layout');else emit('select',n.key,n.i
       <button v-for="n in graph.nodes" :key="n.key+n.i" :class="['card',n.key]" :style="{left:n.x+'px',top:n.y+'px'}"
         :draggable="['sources','steps'].includes(n.key)" :title="n.key==='steps'?description(plan.steps[n.i]):n.title"
         @click="edit(n)" @dragstart="start($event,n)" @dragend="dragging=null" @dragover.prevent @drop.prevent="connect(n,'input')">
-        <small>{{n.caption}} <span v-if="n.key!=='layout'&&result?.stages.find(s=>s.name===n.title)">{{result.stages.find(s=>s.name===n.title).count}} 行</span></small>
+        <small>{{n.caption}} <span v-if="n.stage">{{n.stage.count}} 行 · {{n.stage.fields.length}} 列</span></small>
         <strong>{{n.title}}</strong>
         <span v-if="n.key==='steps'&&['join','append','reconcile'].includes(plan.steps[n.i].op)" class="ports"><span>左表</span><span @dragover.prevent @drop.stop.prevent="connect(n,'right')">右表</span></span>
       </button>
@@ -124,7 +126,7 @@ p{font-size:12px;color:var(--secondary)}
 .card[draggable=true]{cursor:grab}
 .graph .card:hover{border-color:var(--stripe);box-shadow:0 4px 12px rgba(16,32,25,.1);transform:translateY(-1px)}
 .card small,.ports{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--tag)}
-.card small span{padding:1px 7px;background:#edf2ef;border-radius:99px;font-weight:550}
+.card small span{white-space:nowrap;padding:1px 5px;background:#edf2ef;border-radius:99px;font-weight:550}
 .card.sources small span{background:#dcf3e5}
 .ports span{width:48%;text-align:center;border:1px dashed #bbcec5;border-radius:5px;background:#f7faf9}
 .ports span:hover{border-color:var(--green);background:var(--soft);color:var(--green)}

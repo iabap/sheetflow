@@ -6,6 +6,7 @@ import java.nio.charset.*;
 import java.util.*;
 import org.apache.poi.hssf.usermodel.HSSFWorkbook;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
 
 /** Repeatable rows for header detection and ingestion. CSV fields never pass through Excel type inference. */
 public final class TabularReader implements Closeable {
@@ -23,6 +24,9 @@ public final class TabularReader implements Closeable {
             throw new IllegalArgumentException("请选择不超过 50 MB 的非空 .xlsx / .xls / .csv 数据文件");
     }
     TabularReader(FlowEngine.Upload file,boolean preview) throws IOException {
+        this(file,preview,false);
+    }
+    private TabularReader(FlowEngine.Upload file,boolean preview,boolean raw) throws IOException {
         validate(file.name(),file.bytes().length);
         String name=file.name().toLowerCase(Locale.ROOT);
         if(name.endsWith(".csv")){
@@ -51,12 +55,62 @@ public final class TabularReader implements Closeable {
                         ()->rows(sheet)));
             }
             if(tabs.isEmpty())throw new IOException("工作簿没有工作表");
+            // Grid inspection must see the original formula type and never its cached result.
+            if(raw)return;
             try{FlowFormula.evaluate(book,true);}
             catch(RuntimeException e){
                 // During inspection ordinary cells remain usable, but never trust formula caches.
                 if(!preview)throw e;
             }
         }catch(IOException|RuntimeException e){close();throw e;}
+    }
+    public record Grid(List<FlowEngine.PreviewRow> rows,List<String> mergedRegions){}
+    public static Grid grid(FlowEngine.Upload file,FlowEngine.Source source,int start,int count,
+                            boolean samples,java.util.function.UnaryOperator<String> mask)throws IOException{
+        if(start<1||start>50||count<1||count>25)throw new IllegalArgumentException("无效的查看范围");
+        int end=Math.min(50,start+count-1);
+        try(var book=new TabularReader(file,true,!samples)){
+            var tab=source.sheet()==null||source.sheet().isBlank()?book.tabs.get(0):book.tabs.stream()
+                    .filter(t->t.name().equalsIgnoreCase(source.sheet())).findFirst().orElseThrow();
+            var rows=new ArrayList<FlowEngine.PreviewRow>();
+            var formatter=new DataFormatter(Locale.CHINA);
+            for(var row:tab.rows()){
+                if(row.number()>end)break;
+                if(row.number()<start)continue;
+                var values=new ArrayList<String>();
+                boolean header=row.number()<=source.header();
+                for(int i=0;i<Math.min(row.cells().length,24);i++){
+                    var raw=row.get(i);
+                    String type=placeholder(raw);
+                    if((!header&&!samples)||type.isEmpty()||type.equals("[公式]"))values.add(type);
+                    else{
+                        String text=mask.apply(FlowEngine.previewValue(raw,formatter));
+                        values.add(text.substring(0,Math.min(text.length(),samples?60:40)));
+                    }
+                }
+                rows.add(new FlowEngine.PreviewRow(row.number(),values));
+            }
+            var merged=new ArrayList<String>();
+            java.util.function.Consumer<CellRangeAddress> collect=range->{
+                if(range.getFirstColumn()<24&&range.getFirstRow()<end&&range.getLastRow()>=start-1)
+                    merged.add(range.formatAsString());
+            };
+            if(book.resource instanceof Workbook wb)wb.getSheet(tab.name()).getMergedRegions().forEach(collect);
+            if(book.resource instanceof StreamingXlsx stream)stream.merged(tab.name(),collect);
+            return new Grid(rows,merged);
+        }
+    }
+    private static String placeholder(Object raw){
+        if(raw==null)return "";
+        if(raw instanceof Cell c)return switch(c.getCellType()){
+            case BLANK -> "";
+            case FORMULA -> "[公式]";
+            case NUMERIC -> DateUtil.isCellDateFormatted(c)?"[日期]":"[数值]";
+            case STRING -> c.getStringCellValue().isBlank()?"":"[文本]";
+            default -> "[文本]";
+        };
+        if(raw instanceof StreamingXlsx.Scalar scalar)return scalar.placeholder();
+        return raw.toString().isBlank()?"":"[文本]";
     }
     private static Iterator<Record> rows(Sheet sheet){
         var rows=sheet.rowIterator();

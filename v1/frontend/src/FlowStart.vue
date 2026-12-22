@@ -4,20 +4,40 @@ import {referenceProblem} from './agentWorkspace.js'
 import {requirementHint} from './designConversation.js'
 import {draftSummaryText,formatDraftTime} from './flowDrafts.js'
 import {author} from './platform.js'
-import {computed,inject,nextTick,ref,watch} from 'vue'
+import {computed,onBeforeUnmount,inject,nextTick,ref,watch} from 'vue'
 import {api} from './api.js'
 import {examples,blank,masterGoal,clone} from './flow.js'
-import {sourceProblem,arrange,hasSameStructure,importPlan} from './flowImport.js'
+import {sourceQueue} from './sourceQueue.js'
+import {arrange,hasSameStructure,importPlan} from './flowImport.js'
 import WorkbookPreview from './WorkbookPreview.vue'
-const referenceFile=ref(null)
+const referenceFile=ref(null),layoutReading=ref(false),staging=ref(false)
+const layoutProblem=ref(''),referenceError=ref(''),dragTarget=ref('')
+const attachmentLocked=computed(()=>!!props.busy||staging.value)
+function dropAttachment(event,isLayout){
+  dragTarget.value=''
+  if(attachmentLocked.value||(isLayout&&layoutReading.value))return
+  const files=event.dataTransfer.files
+  if(files.length!==1){
+    const error=isLayout?layoutProblem:referenceError
+    error.value='请一次拖入一个文件'
+    return
+  }
+  if(isLayout)pickLayout(files[0])
+  else pickReference(files[0])
+}
 function pickReference(file){
-  problem.value=referenceProblem(file)
-  if(file&&!problem.value)referenceFile.value=file
+  if(attachmentLocked.value)return
+  referenceError.value=referenceProblem(file)
+  if(file&&!referenceError.value)referenceFile.value=file
 }
 const handoff=inject('flowHandoff')
 const props=defineProps({code:String,saved:Array,drafts:Array,busy:String})
 const emit=defineEmits(['begin','open','dirty','unauthorized','resume','delete-draft'])
-const rows=ref([]),goal=ref(''),layout=ref(null),reading=ref(false),problem=ref(''),over=ref(false)
+const queue=sourceQueue((file,progress)=>api.inspectSource(props.code,file,undefined,undefined,progress),
+  message=>emit('unauthorized',message))
+const {rows,jobs,pending,visible}=queue
+onBeforeUnmount(queue.stop)
+const goal=ref(''),layout=ref(null),reading=ref(false),problem=ref(''),over=ref(false)
 const sample=ref(false),reuse=ref(false)
 const preview=ref(null),previewDialog=ref(null)
 async function showPreview(item){
@@ -38,42 +58,19 @@ function resetSample(){
 }
 const selected=computed(()=>rows.value.filter(r=>r.enabled))
 const canMerge=computed(()=>hasSameStructure(rows.value))
-const dirty=computed(()=>!!(rows.value.length||goal.value.trim()||layout.value||referenceFile.value||reading.value))
-const locked=computed(()=>!!props.busy||reading.value)
+const dirty=computed(()=>!!(jobs.value.length||goal.value.trim()||layout.value||referenceFile.value||layoutReading.value||reading.value))
+const locked=computed(()=>!!props.busy||reading.value||pending.value||layoutReading.value)
 const {master,...otherExamples}=examples
 watch(dirty,v=>emit('dirty',v))
-function fail(e){
+function fail(e,target=problem){
   if(e.status===401)emit('unauthorized',e.message)
-  problem.value=e.message
+  target.value=e.message
 }
-async function read(files){
+function read(files){
   over.value=false
-  if(!files.length||locked.value)return
+  if(!files.length||attachmentLocked.value||reading.value)return
   resetSample()
-  const used=[...new Set(rows.value.map(r=>r.file)),...files]
-  problem.value=sourceProblem(used)
-  if(problem.value)return
-  reading.value=true
-  const errors=[]
-  try{
-    for(const file of files){
-      try{
-        const sheets=await api.inspectSource(props.code,file)
-        const extra=sheets.map((s,index)=>({...s,index,file,multiple:sheets.length>1,enabled:!s.hidden&&!s.warning}))
-        const previous=rows.value.map(r=>({...r}))
-        arrange([...previous,...extra],true)
-        for(const row of extra){
-          const match=previous.findIndex(r=>r.name===row.name)
-          if(match>=0)row.name=rows.value[match].name
-        }
-        rows.value.push(...extra)
-      }catch(e){
-        if(e.status===401){fail(e);return}
-        errors.push(file.name+' · '+e.message)
-      }
-    }
-    problem.value=errors.join('。')
-  }finally{reading.value=false}
+  problem.value=queue.add(files)
 }
 async function changeHeader(row,value){
   resetSample()
@@ -86,28 +83,30 @@ async function changeHeader(row,value){
   finally{reading.value=false}
 }
 async function pickLayout(file){
-  if(!file)return
-  reading.value=true;problem.value=''
+  if(!file||attachmentLocked.value||layoutReading.value)return
+  layoutReading.value=true;layoutProblem.value=''
   try{
     if(!/[.]xlsx$/i.test(file.name)||!file.size||file.size>5242880)throw Error('请选择不超过 5 MB 的 .xlsx 版式')
     resetSample()
     layout.value={file,...await api.inspectLayout(props.code,file)}
-  }catch(e){fail(e)}
-  finally{reading.value=false}
+  }catch(e){fail(e,layoutProblem)}
+  finally{layoutReading.value=false}
 }
 async function stageMaster(){
   if(dirty.value&&!confirm('用案例文件替换本页已选资料和要求？'))return
-  reading.value=true
+  staging.value=true;reading.value=true
   try{
     const files=await Promise.all(master.files.flat().map(([key,label])=>api.flowExample(props.code,key,label)))
     const file=await api.flowExample(props.code,'master','master')
     const inspected=await api.inspectLayout(props.code,file)
-    rows.value=[];layout.value={file,...inspected};goal.value='';referenceFile.value=null
+    referenceError.value=layoutProblem.value=''
+    jobs.value=[];layout.value={file,...inspected};goal.value='';referenceFile.value=null
     reading.value=false
-    await read(files)
+    problem.value=queue.add(files)
+    await queue.idle()
     sample.value=rows.value.length===files.length&&!problem.value
   }catch(e){fail(e)}
-  finally{reading.value=false}
+  finally{reading.value=false;staging.value=false}
 }
 function begin(ai){
   try{
@@ -124,10 +123,10 @@ function begin(ai){
   <section class="intake">
     <h1>合并、整理和生成 Excel 报表</h1>
     <p>上传数据，描述处理要求。核对助手建议的规则后，即可预览和导出。</p>
-    <fieldset :disabled="locked">
-      <label class="dropzone" :class="{over,compact:rows.length}" @dragover.prevent="over=true" @dragleave="over=false" @drop.prevent="read([...$event.dataTransfer.files])">
+    <fieldset :disabled="attachmentLocked||reading">
+      <label class="dropzone" :class="{over,compact:jobs.length}" @dragover.prevent="over=true" @dragleave="over=false" @drop.prevent="read([...$event.dataTransfer.files])">
         <input class="sr-file" type="file" multiple accept=".xlsx,.xls,.csv" aria-label="批量导入数据文件" @change="read([...$event.target.files]);$event.target.value=''">
-        <svg v-if="!rows.length" width="166" height="78" viewBox="0 0 166 78" fill="none" aria-hidden="true">
+        <svg v-if="!jobs.length" width="166" height="78" viewBox="0 0 166 78" fill="none" aria-hidden="true">
           <g stroke="#91baa9" stroke-width="1.4"><path d="M45 20h17q8 0 8 9v20q0 9-8 9H45M70 39h34m-6-6 6 6-6 6"/>
           <g fill="white"><rect x="9" y="4" width="38" height="30" rx="5"/><rect x="9" y="44" width="38" height="30" rx="5"/></g>
           <path d="M10 14h36M10 24h36M21 14v19M33 14v19M10 54h36M10 64h36M21 54v19M33 54v19"/>
@@ -136,10 +135,26 @@ function begin(ai){
           <path d="M121 21h29M121 29h29M121 37h29M121 45h29M121 53h29M134 22v30" stroke="#83b89e"/>
           <rect x="106" y="27" width="25" height="25" rx="4" fill="#127450"/><path d="m114 34 9 11m-9 0 9-11" stroke="white" stroke-width="2.3"/>
         </svg>
-        <b>{{reading?'正在识别工作表…':rows.length?'＋ 继续添加数据文件':'拖入数据文件，或点击选择'}}</b>
+        <b>{{pending?'＋ 继续点击或拖入数据文件':rows.length?'＋ 继续添加数据文件':'拖入数据文件，或点击选择'}}</b>
         <small v-if="!rows.length">最多 64 份 · 每份 ≤ 50 MB · 合计 ≤ 100 MB · 支持 .xlsx / .xls / .csv</small>
       </label>
-      <div v-if="rows.length" class="mapping" @change="resetSample">
+      <div v-for="job in visible" :key="job.id" class="source-job">
+        <span>{{job.file.name}}</span>
+        <template v-if="job.state==='failed'">
+          <span role="alert" class="bad">{{job.error}}</span>
+          <button class="link" @click="queue.retry(job)">重试</button>
+          <button class="link" @click="queue.remove(job);problem=''">移除</button>
+        </template>
+        <small v-else-if="job.state==='queued'">等待上传</small>
+        <small v-else-if="job.percent==null">正在识别工作表…</small>
+        <template v-else>
+          <progress :value="job.percent" max="100" :aria-label="job.file.name"></progress>
+          <small>正在上传 {{job.percent}}%</small>
+        </template>
+      </div>
+    </fieldset>
+    <fieldset v-if="rows.length" :disabled="locked">
+      <div class="mapping" @change="resetSample">
         <header><b>已选 {{selected.length}} / {{rows.length}} 张表</b>
           <template v-if="canMerge">
             <button class="link" title="把表头相同的多份文件合并成一个数据源（上下拼接）" @click="arrange(rows,true);resetSample()">同结构合并</button>
@@ -154,14 +169,17 @@ function begin(ai){
           <label>数据源<input v-model="r.name" :aria-label="'数据源 '+(i+1)" maxlength="80"></label>
           <div class="entry-actions">
             <button class="link" :disabled="!!r.warning||!r.preview?.length" @click="showPreview(r)">预览数据</button>
-            <button class="link" @click="rows.splice(i,1);resetSample()">移除</button>
+            <button class="link" @click="queue.removeRow(r);problem='';resetSample()">移除</button>
           </div>
           <small v-if="r.warning" class="bad">{{r.warning}}</small>
           <small v-else class="fields"><span v-for="(field,j) in r.fields" :key="j">{{field}}</span></small>
         </div>
       </div>
-      <div class="attachments">
-        <div class="options">
+    </fieldset>
+      <div class="attachments" @dragover.prevent @drop.prevent>
+        <fieldset class="options" :disabled="attachmentLocked||layoutReading" :class="{dragging:dragTarget==='layout'}"
+          @dragover.prevent="!(attachmentLocked||layoutReading)&&(dragTarget='layout')" @dragleave="!$event.currentTarget.contains($event.relatedTarget)&&(dragTarget='')"
+          @drop.prevent.stop="dropAttachment($event,true)">
           <div class="layout-info">
             <span class="layout-tag">输出模板</span>
             <template v-if="layout">
@@ -173,11 +191,14 @@ function begin(ai){
           <div class="layout-actions">
             <button v-if="layout" class="link" @click="showPreview(layout)">预览版式</button>
             <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx" aria-label="添加输出模板" @change="pickLayout($event.target.files[0]);$event.target.value=''">
-              {{layout?'更换模板':'＋ 上传 Excel 模板'}}</label>
-            <button v-if="layout" class="link" @click="layout=null;resetSample()">移除版式</button>
+              {{layoutReading?'正在识别模板…':layout?'拖入或更换模板':'拖入或上传 Excel 模板'}}</label>
+            <button v-if="layout" class="link" @click="layout=null;layoutProblem='';resetSample()">移除版式</button>
           </div>
-        </div>
-        <div class="options">
+          <span v-if="layoutProblem" role="alert" class="bad">{{layoutProblem}}</span>
+        </fieldset>
+        <fieldset class="options" :disabled="attachmentLocked" :class="{dragging:dragTarget==='reference'}"
+          @dragover.prevent="!attachmentLocked&&(dragTarget='reference')" @dragleave="!$event.currentTarget.contains($event.relatedTarget)&&(dragTarget='')"
+          @drop.prevent.stop="dropAttachment($event,false)">
           <div class="layout-info">
             <span class="layout-tag">历史成品参考</span>
             <strong v-if="referenceFile">{{referenceFile.name}} · {{Math.ceil(referenceFile.size/1024)}} KB</strong>
@@ -185,11 +206,13 @@ function begin(ai){
           </div>
           <div class="layout-actions">
             <label class="layout-choice"><input class="sr-file" type="file" accept=".xlsx,.zip" aria-label="添加历史成品" @change="pickReference($event.target.files[0]);$event.target.value=''">
-              {{referenceFile?'更换成品':'＋ 上传 .xlsx 或 .zip'}}</label>
-            <button v-if="referenceFile" class="link" @click="referenceFile=null;problem=''">移除成品</button>
+              {{referenceFile?'拖入或更换成品':'拖入或上传 .xlsx 或 .zip'}}</label>
+            <button v-if="referenceFile" class="link" @click="referenceFile=null;referenceError=''">移除成品</button>
           </div>
-        </div>
+          <span v-if="referenceError" role="alert" class="bad">{{referenceError}}</span>
+        </fieldset>
       </div>
+    <fieldset :disabled="locked">
       <p v-if="layout?.removed.length" class="bad">版式包含 {{layout.removed.length}} 个不支持的公式，导入后请检查被移除的位置。</p>
       <div v-if="sample" class="sample">
         <label><input type="checkbox" :checked="reuse" @change="setReuse($event.target.checked)"> 沿用案例的 9 步加工和 16 处标注</label>
@@ -316,7 +339,13 @@ dialog header button{flex:none}
 .source-preview table :is(th,td){padding:10px 8px}
 .source-preview table th{color:var(--green);background:var(--soft)}
 .source-preview td:first-child{font-size:12px;color:var(--secondary)}
+.source-job{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;overflow-wrap:anywhere}
+.source-job>span:first-child{flex:1;min-width:120px}
+.source-job progress{accent-color:var(--green);max-width:40%}
 .attachments{margin-top:12px;padding:0 14px;border:var(--edge);border-radius:9px}
+.attachments .options{margin:0}
+.options.dragging{background:var(--soft);outline:2px dashed var(--green)}
+.options .bad{flex-basis:100%}
 .options{padding:9px 0;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
 .options+.options{border-top:var(--edge)}
 .layout-info,.layout-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}

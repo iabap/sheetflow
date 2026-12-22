@@ -57,6 +57,8 @@ record TemplateDiff(long fromId,long toId,int fromRevision,int toRevision,String
         return switch(text(key,"")){
             case "append"->"追加";case "join"->"关联";case "group"->"分组汇总";case "ledger"->"明细账";
             case "reconcile"->"清理流水与合同匹配";case "fallback"->"整组无匹配时保留客户全部有效流水";case "matched"->"仅保留匹配流水";
+            case "ffill"->"向下填充空白";case "pivot"->"交叉透视";case "unpivot"->"逆透视";
+            case "nonEmpty"->"跳过空白";case "all"->"保留空白";
             case "subtotal"->"小计";case "formula"->"公式";case "sort"->"排序";case "dedup"->"去重";
             case "calc"->"计算";case "filter"->"筛选";case "if"->"条件";case "select"->"选列";
             case "rows"->"逐行";case "first"->"首项";case "sum"->"求和";case "count"->"计数";case "serial"->"流水号";

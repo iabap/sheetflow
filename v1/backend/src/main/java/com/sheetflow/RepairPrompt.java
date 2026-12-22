@@ -11,11 +11,11 @@ import java.util.regex.Pattern;
 /** Rebuild repair context from schema only. Never serialize a trial, free-form error or proposal verbatim. */
 final class RepairPrompt {
     private RepairPrompt(){}
-    private static final Set<String> OPS=Set.of("append","select","filter","group","join","if","calc","sort","dedup","ledger","reconcile","subtotal","formula");
+    private static final Set<String> OPS=Set.of("append","select","filter","group","join","if","calc","sort","dedup","ledger","reconcile","subtotal","formula","ffill","pivot","unpivot");
     private static final Pattern MISSING_REF=Pattern.compile("(?s)公式找不到列「(.+)」（第 ([0-9]{1,4}) 个列引用）");
     private static final Set<String> FUNCTIONS=Set.of("sum","max","min","count","avg","first","last","rows","serial",
             "eq","ne","in","notIn","contains","empty","notEmpty","gt","gte","lt","lte","oneToOne","oneToMany",
-            "manyToOne","manyToMany","asc","desc","numAsc","numDesc","add","sub","mul","div","concat","coalesce");
+            "manyToOne","manyToMany","asc","desc","numAsc","numDesc","add","sub","mul","div","concat","coalesce","nonEmpty","all");
     static String safeName(String text){
         if(text==null||text.length()>160)return "";
         String clean=text.replaceAll("[\\p{Cc}\\p{Cf}]","").strip();

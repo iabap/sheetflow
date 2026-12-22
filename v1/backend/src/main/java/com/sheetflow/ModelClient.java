@@ -14,14 +14,14 @@ import org.springframework.stereotype.Component;
 class ModelClient {
     enum ThinkingMode { DEFAULT, DEEP }
     record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key,@JsonIgnore ModelMask mask,
-                 @JsonIgnore ThinkingMode thinking){
+                 @JsonIgnore ThinkingMode thinking,boolean allowSampleRows){
         Model(String provider,String baseUrl,String modelName,String key,ModelMask mask){
-            this(provider,baseUrl,modelName,key,mask,ThinkingMode.DEFAULT);
+            this(provider,baseUrl,modelName,key,mask,ThinkingMode.DEFAULT,false);
         }
-        Model thinking(ThinkingMode mode){return new Model(provider,baseUrl,modelName,key,mask,mode);}
+        Model thinking(ThinkingMode mode){return new Model(provider,baseUrl,modelName,key,mask,mode,allowSampleRows);}
         Model(String provider,String baseUrl,String modelName,String key){this(provider,baseUrl,modelName,key,null);}
         Model masked(List<String> terms){
-            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms),thinking);
+            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms),thinking,allowSampleRows);
         }
         String restore(String reply){return mask==null?reply:mask.restore(reply);}
     }
@@ -35,7 +35,7 @@ class ModelClient {
     ModelClient(ObjectMapper json,JdbcTemplate db,SecretBox secrets,UrlSafety safety){
         this.json=json;this.db=db;this.safety=safety;
         read=(r,i)->new Model(r.getString("provider"),r.getString("base_url"),
-            r.getString("model_name"),secrets.decrypt(r.getString("api_key")));
+            r.getString("model_name"),secrets.decrypt(r.getString("api_key")),null,ThinkingMode.DEFAULT,r.getBoolean("allow_sample_rows"));
     }
     Model active(long id,String fallback){
         if(db==null)return new Model("OLLAMA","http://127.0.0.1:11434",fallback,null);

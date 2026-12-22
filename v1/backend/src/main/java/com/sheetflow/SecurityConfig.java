@@ -36,7 +36,30 @@ public class SecurityConfig {
     }
 
     @Bean
-    SecurityFilterChain web(HttpSecurity http, Environment env, SubjectAccess access) throws Exception {
+    SecurityFilterChain web(HttpSecurity http, Environment env, SubjectAccess access,
+                            org.springframework.beans.factory.ObjectProvider<ApiTokenService> tokens) throws Exception {
+        org.springframework.security.web.util.matcher.RequestMatcher bearer=req->
+                req.getRequestURI().startsWith("/api/mcp/")&&Objects.toString(req.getHeader("Authorization"),"").startsWith("Bearer ");
+        http.csrf(c->c.ignoringRequestMatchers(bearer));
+        http.addFilterBefore(new OncePerRequestFilter() {
+            @Override protected boolean shouldNotFilter(HttpServletRequest req){return !bearer.matches(req);}
+            @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)
+                    throws java.io.IOException, ServletException {
+                var actor=tokens.getObject().authenticate(req.getHeader("Authorization").substring(7));
+                if(actor==null){
+                    res.setStatus(401);
+                    res.setContentType("application/json;charset=UTF-8");
+                    res.getWriter().write("{\"message\":\"访问令牌无效或已过期\"}");
+                    return;
+                }
+                // Never mutate the context possibly loaded from a browser session.
+                var context=SecurityContextHolder.createEmptyContext();
+                context.setAuthentication(actor);
+                SecurityContextHolder.setContext(context);
+                try{chain.doFilter(req,res);}
+                finally{SecurityContextHolder.clearContext();}
+            }
+        }, org.springframework.security.web.authentication.AnonymousAuthenticationFilter.class);
         http.authorizeHttpRequests(r -> r
                         .requestMatchers("/", "/index.html", "/assets/**", "/actuator/health", "/error", "/login").permitAll()
                         .anyRequest().authenticated())
@@ -156,6 +179,7 @@ public class SecurityConfig {
         }
         Set<String> groups(Authentication actor) {
             if (actor == null || !actor.isAuthenticated()) return Set.of();
+            if(actor.getPrincipal() instanceof ApiTokenService.External external)return external.groups();
             if (actor.getPrincipal() instanceof OidcUser user) {
                 if(localTrial || !(user.getClaims().get(claim) instanceof Collection<?> items))return Set.of();
                 return items.stream().filter(String.class::isInstance).map(String.class::cast).collect(Collectors.toUnmodifiableSet());
@@ -188,6 +212,7 @@ public class SecurityConfig {
         }
         String actorId(Authentication actor) {
             if(actor!=null && actor.isAuthenticated()){
+                if(actor.getPrincipal() instanceof ApiTokenService.External external)return external.owner();
                 if(!localTrial && actor.getPrincipal() instanceof OidcUser user)return user.getSubject();
                 if(actor instanceof UsernamePasswordAuthenticationToken)return "local:"+actor.getName();
             }
@@ -198,6 +223,7 @@ public class SecurityConfig {
             return actor.getName();
         }
         String displayName(Authentication actor){
+            if(actor.getPrincipal() instanceof ApiTokenService.External external)return external.displayName();
             if(actor.getPrincipal() instanceof OidcUser user)return Objects.requireNonNullElse(user.getFullName(),user.getSubject());
             return db.queryForList("SELECT display_name FROM app_user WHERE username=?",String.class,username(actor))
                     .stream().findFirst().orElse(username(actor));

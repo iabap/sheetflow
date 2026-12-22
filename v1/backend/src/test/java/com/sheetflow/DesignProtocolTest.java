@@ -362,6 +362,9 @@ class DesignProtocolTest {
             {"op":"group","name":"合计","from":"换算","by":["组"],"measures":[{"column":"折算","aggregate":"sum","as":"合计工时"}]},
             {"op":"select","name":"清单","from":"合计","columns":[{"column":"组","as":"区域"},{"column":"合计工时"}]},
             {"op":"subtotal","name":"带小计","from":"换算","by":["组"],"amounts":["工时"],"label":"备注"},
+            {"op":"ffill","name":"填充","from":"S1","by":["S1.组"],"anchor":"S1.物料"},
+            {"op":"pivot","name":"矩阵","from":"填充","by":["组"],"pivotColumn":"填充.物料","valueColumn":"工时","aggregate":"sum","prefix":"工时"},
+            {"op":"unpivot","name":"长表","from":"矩阵","by":["组"],"columns":["矩阵.工时_K1","工时_K2"],"attributeName":"项目","valueName":"小时","keepBlank":true},
             {"op":"ledger","name":"流水","from":"换算","by":["组"],"amount":"工时","label":"备注"}]}
             """);
         program.withArray("steps").add(read(RECONCILE).put("from","S4").put("right","S5"));
@@ -369,7 +372,11 @@ class DesignProtocolTest {
         for(var step:program.path("steps"))vocabulary.add(step.path("op").asText());
         assertEquals(Set.copyOf(DesignProtocol.operations()),vocabulary);
         var work=c.work(program,DesignProtocol.operations());
-        assertEquals(13,work.counts().size());
+        assertEquals(16,work.counts().size());
+        assertEquals(4,work.tables().get("长表").count());
+        assertEquals(List.of("组","项目","小时"),work.tables().get("长表").fields());
+        assertTrue(DesignProtocol.operations("rows").contains("ffill"));
+        assertFalse(DesignProtocol.operations("rows").contains("pivot"));
         assertEquals(1,work.tables().get("归属明细").count());
         assertEquals(5,work.tables().get("合并").count());
         assertEquals(4,work.tables().get("有效").count());
@@ -379,7 +386,7 @@ class DesignProtocolTest {
         assertEquals(List.of("区域","合计工时"),work.tables().get("清单").fields());
         ReferenceComparatorTest.safe(c.tableCatalog(work).toString());
         var patch=c.delivery(work,read("""
-            {"version":1,"outputs":[{"sheet":"总览","from":"清单"},{"sheet":"分组","from":"带小计"},{"sheet":"变动","from":"流水"},{"sheet":"归属","from":"归属明细"}]}
+            {"version":1,"outputs":[{"sheet":"总览","from":"清单"},{"sheet":"分组","from":"带小计"},{"sheet":"变动","from":"流水"},{"sheet":"归属","from":"归属明细"},{"sheet":"展开结果","from":"长表"}]}
             """),false);
         var engine=new FlowEngine();
         var plan=ws.basePlan();
@@ -1245,6 +1252,23 @@ class DesignProtocolTest {
             assertTrue(events.toString().contains("\"mode\":\"propose\""));
             assertFalse(events.toString().contains("trialError"));
         }finally{server.stop(0);}
+    }
+    @Test void closedUnknownScopeOffersOnlyFileScope()throws Exception{
+        var ws=workspace(false,FIRST);
+        var req=request(ws);
+        req.withObject("/state").put("forcePropose",true).putArray("confirmed").add("保留明细");
+        var intent=read(DIRECT).put("scope","unknown");
+        intent.remove("questions");
+        var card=run(ws,req,intent.toString());
+        assertEquals("clarify",card.path("mode").asText(),card.toString());
+        assertFalse(card.has("trialError"));
+        assertEquals(1,card.path("questions").size());
+        var q=card.at("/questions/0");
+        assertEquals("q_scope",q.path("id").asText());
+        assertFalse(q.path("multi").asBoolean(true));
+        assertEquals("全部合并到一个 Excel 工作簿",q.at("/options/0").asText());
+        assertEquals("按「组」每组单独生成一份文件",q.at("/options/1").asText());
+        assertTrue(q.path("options").size()<=5);
     }
     @Test void asksOneBatchAndDoesNotAskAgainAfterAnswers()throws Exception{
         var ws=workspace(true,FIRST);

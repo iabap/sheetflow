@@ -271,4 +271,80 @@ class FlowEngineTest {
                     .containsExactlyElementsOf(fn.toLowerCase().endsWith("asc")?List.of("7","8","9","10"):List.of("10","9","8","7"));
         }
     }
+    private Preview reshape(FlowEngine engine,Upload upload,String step)throws IOException{
+        var plan=new Plan(List.of(new Source("A","",1)),List.of(new ObjectMapper().readValue(step,Step.class)),
+                List.of(new Output("结果","C",List.of())),"",List.of());
+        return engine.run(plan,List.of(List.of(upload)));
+    }
+    @Test void fillDownResetsOnlyWhenAnchorChanges()throws IOException{
+        var file=book("填充.xlsx",new Object[]{"组","项目","序号"},new Object[]{"东","甲",1},
+                new Object[]{null,null,2},new Object[]{"东",null,3},new Object[]{"南",null,4});
+        for(boolean reset:List.of(true,false)){
+            var preview=reshape(new FlowEngine(),file,"""
+                {"op":"ffill","input":"A","name":"C","keys":["项目"],"field":"%s"}
+                """.formatted(reset?"组":""));
+            assertThat(preview.error()).isNull();
+            var table=preview.stages().get(1);
+            assertThat(table.rows()).extracting(r->r.values().get(1)).containsExactly("甲","甲","甲",reset?"":"甲");
+            assertThat(table.notes()).containsExactly("向下填充 "+(reset?2:3)+" 个空白单元格");
+            assertThat(preview.stages().get(0).rows().get(1).values().get(1)).isEmpty();
+        }
+    }
+    @Test void pivotUsesGroupedAggregatesAndBoundsDynamicColumns()throws IOException{
+        var file=book("矩阵.xlsx",new Object[]{"组","月","金额"},new Object[]{"甲","二月",3},
+                new Object[]{"甲","二月",4},new Object[]{"乙","一月",7},new Object[]{"乙",null,15});
+        String step="""
+            {"op":"pivot","input":"A","name":"C","keys":["组"],"field":"月","fn":"%s","arg":"%s","as":" 收入 "}
+            """;
+        var expected=Map.of("sum","7","count","2","avg","3.5","first","3","min","3","max","4");
+        for(var fn:expected.keySet()){
+            var preview=reshape(new FlowEngine(),file,step.formatted(fn,fn.equals("count")?"":"金额"));
+            assertThat(preview.error()).isNull();
+            var table=preview.outputs().get(0);
+            assertThat(table.fields()).containsExactly("组","收入_二月","收入_一月");
+            String blank=Set.of("sum","count").contains(fn)?"0":"";
+            assertThat(table.rows().get(0).values()).containsExactly("甲",expected.get(fn),blank);
+            assertThat(table.rows().get(1).values()).containsExactly("乙",blank,fn.equals("count")?"1":"7");
+        }
+        var csv=new StringBuilder("组,月,金额\n");
+        for(int i=0;i<65;i++)csv.append("甲,").append(i).append(",1\n");
+        assertThat(reshape(new FlowEngine(),new Upload("列.csv",csv.toString().getBytes()),step.formatted("sum","金额")).error()).contains("64");
+    }
+    @Test void unpivotKeepsInputOrderAndOptionalBlanks()throws IOException{
+        var file=book("长表.xlsx",new Object[]{"组","一月","二月"},new Object[]{"甲",1,null},new Object[]{"乙",0,2});
+        for(boolean all:List.of(true,false)){
+            var preview=reshape(new FlowEngine(),file,"""
+                {"op":"unpivot","input":"A","name":"C","keys":["组"],"match":["二月","一月"],"fn":"%s"}
+                """.formatted(all?"all":"nonEmpty"));
+            assertThat(preview.error()).isNull();
+            var table=preview.outputs().get(0);
+            assertThat(table.fields()).containsExactly("组","项目","数值");
+            assertThat(table.count()).isEqualTo(all?4:3);
+            assertThat(table.rows().get(0).values()).containsExactly("甲",all?"二月":"一月",all?"":"1");
+            assertThat(table.rows().get(table.count()-1).values()).containsExactly("乙","一月","0");
+        }
+    }
+    @Test void exportFormatsHeadersNumbersIdentifiersAndSubtotalRows()throws IOException{
+        var engine=new FlowEngine();
+        var preview=reshape(engine,new Upload("报表.csv","编号,摘要,金额,数量\n0001,非常长的一段中文说明文字,1234.56,12\n".getBytes()),"""
+            {"op":"subtotal","input":"A","name":"C","keys":["编号"],"match":["金额","数量"],"field":"摘要"}
+            """);
+        assertThat(preview.error()).isNull();
+        try(var book=new XSSFWorkbook(new ByteArrayInputStream(engine.export()))){
+            var sheet=book.getSheetAt(0);
+            assertThat(sheet.getPaneInformation().isFreezePane()).isTrue();
+            assertThat(sheet.getCTWorksheet().getAutoFilter().getRef()).isEqualTo("A1:D3");
+            assertThat(sheet.getColumnWidth(1)).isGreaterThan(sheet.getColumnWidth(0)).isLessThanOrEqualTo(42*256);
+            var head=sheet.getRow(0).getCell(0).getCellStyle();
+            assertThat(head.getFont().getBold()).isTrue();
+            assertThat(head.getFillForegroundColor()).isEqualTo(org.apache.poi.ss.usermodel.IndexedColors.DARK_TEAL.getIndex());
+            var row=sheet.getRow(1);
+            assertThat(row.getCell(0).getStringCellValue()).isEqualTo("0001");
+            assertThat(row.getCell(0).getCellStyle().getBorderBottom()).isEqualTo(org.apache.poi.ss.usermodel.BorderStyle.THIN);
+            var subtotal=sheet.getRow(2).getCell(2).getCellStyle();
+            assertThat(subtotal.getFont().getBold()).isTrue();
+            assertThat(subtotal.getDataFormatString()).isEqualTo("#,##0.00");
+            assertThat(sheet.getRow(2).getCell(3).getCellStyle().getDataFormatString()).isEqualTo("#,##0");
+        }
+    }
 }

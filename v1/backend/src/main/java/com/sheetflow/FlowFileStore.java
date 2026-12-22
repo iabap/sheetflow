@@ -119,7 +119,17 @@ class FlowFileStore {
     }
 
     // Resolve the complete manifest before running any operation, including job submission.
-    synchronized MultiValueMap<String,MultipartFile> resolve(String user,String code,MultiValueMap<String,MultipartFile> raw)throws IOException{
+    interface DraftLookup {MultipartFile file(String field,String kind,String key);}
+    MultiValueMap<String,MultipartFile> resolve(String user,String code,MultiValueMap<String,MultipartFile> raw)throws IOException{
+        return resolve(user,code,raw,null);
+    }
+    MultiValueMap<String,MultipartFile> resolve(String user,String code,MultiValueMap<String,MultipartFile> raw,
+            java.util.function.Function<String,DraftLookup> lookup)throws IOException{
+        String id=request.getParameter("draftSourceId");
+        // Never hold the upload store monitor while checking ownership in the database.
+        return resolveFiles(user,code,raw,id==null||lookup==null?null:lookup.apply(id));
+    }
+    private synchronized MultiValueMap<String,MultipartFile> resolveFiles(String user,String code,MultiValueMap<String,MultipartFile> raw,DraftLookup draft)throws IOException{
         String manifest=request.getParameter("uploadIds");
         if(manifest==null)return raw;
         if(manifest.length()>8192)throw new IllegalArgumentException("文件引用过多");
@@ -138,6 +148,10 @@ class FlowFileStore {
             if(group.getValue()==null||group.getValue().isEmpty())throw new IllegalArgumentException("文件引用无效");
             for(String id:group.getValue()){
                 if(++count>66)throw new IllegalArgumentException("文件引用过多");
+                if(draft!=null&&id!=null&&id.startsWith("draft:")){
+                    result.add(field,draft.file(field,kind,id.substring(6)));
+                    continue;
+                }
                 if(id==null||id.length()!=36)throw new IllegalArgumentException("文件引用无效");
                 Entry entry=active.get(id);
                 if(entry==null||!entry.owner.equals(owner)||!entry.kind.equals(kind)

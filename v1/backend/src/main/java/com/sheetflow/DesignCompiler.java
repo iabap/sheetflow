@@ -21,6 +21,7 @@ final class DesignCompiler {
     private final Map<String,String> privateNames=new LinkedHashMap<>();
     private final Map<String,String> joinedColumns=new LinkedHashMap<>();
     private final List<String> pages;
+    private final boolean allowSampleRows;
     private final Set<String> writable=new LinkedHashSet<>();
     private final Set<String> required=new LinkedHashSet<>();
     private final Set<String> keep=new LinkedHashSet<>();
@@ -46,6 +47,10 @@ final class DesignCompiler {
         }
     }
     DesignCompiler(ObjectMapper json,AgentWorkspaceService.Workspace ws,WorkbookView view,JsonNode layout,List<String> onlyOutputs){
+        this(json,ws,view,layout,onlyOutputs,false);
+    }
+    DesignCompiler(ObjectMapper json,AgentWorkspaceService.Workspace ws,WorkbookView view,JsonNode layout,List<String> onlyOutputs,boolean allowSampleRows){
+        this.allowSampleRows=allowSampleRows;
         this.json=json;this.ws=ws;this.onlyOutputs=onlyOutputs;
         var base=ws.basePlan();
         for(int i=0;i<base.sources().size();i++)sources.put("S"+(i+1),base.sources().get(i).name());
@@ -89,6 +94,18 @@ final class DesignCompiler {
             if(local.put(visible,field)!=null)throw new Invalid("$.steps","关联列与现有列名冲突，请先重命名同名列");
         }
         return new DesignFields.Input(id,name,List.copyOf(local.keySet()),local);
+    }
+    // ref() accepts an unambiguous local source name as well as its ID. Persist only IDs.
+    ObjectNode checkpointProgram(ObjectNode instructions){
+        var copy=instructions.deepCopy();
+        for(var step:copy.path("steps"))if(step instanceof ObjectNode item){
+            for(String key:List.of("from","right")){
+                String name=value(item,key);
+                if(sources.containsKey(name))continue;
+                sources.forEach((id,local)->{if(local.equals(name))item.put(key,id);});
+            }
+        }
+        return (ObjectNode)trialFeedback(copy);
     }
     private String diagnostic(String message){
         for(var entry:privateNames.entrySet())message=message.replace(entry.getKey()+".",entry.getValue()+".");
@@ -194,6 +211,19 @@ final class DesignCompiler {
                 if(kind==DesignProtocol.Op.classify)step.put("yes",entry.get("yes").asText()).put("no",entry.get("no").asText());
             }
             case sort -> step.put("field",value(entry,"column")).put("fn",value(entry,"order"));
+            case ffill -> step.put("field",value(entry,"anchor")).set("keys",entry.get("by"));
+            case pivot -> {
+                String fn=value(entry,"aggregate");
+                if(!fn.equals("count")&&!entry.has("valueColumn"))throw new Invalid(path+".valueColumn","请选择透视汇总的数值列");
+                step.set("keys",entry.get("by"));
+                step.put("field",value(entry,"pivotColumn")).put("arg",value(entry,"valueColumn"))
+                        .put("fn",fn).put("as",value(entry,"prefix"));
+            }
+            case unpivot -> {
+                step.set("keys",entry.get("by"));step.set("match",entry.get("columns"));
+                step.put("field",value(entry,"attributeName")).put("as",value(entry,"valueName"))
+                        .put("fn",entry.path("keepBlank").asBoolean()?"all":"nonEmpty");
+            }
             case dedup -> step.put("fn",value(entry,"keep")).set("keys",entry.get("by"));
             case select -> step.set("metrics",columns(entry.get("columns"),false));
             case group -> {
@@ -252,12 +282,21 @@ final class DesignCompiler {
         var executable=new Plan(base.sources(),Arrays.asList(json.treeToValue(steps,Step[].class)),List.of(only),null,List.of());
         var engine=new FlowEngine(()->Thread.currentThread().isInterrupted());
         var prepared=new LinkedHashMap<>(sources);
+        var pivotBranches=new HashSet<String>();
         var preview=engine.<Invalid>runWithStepResolver(executable,ws.inputs(),()->{},(index,step,left,right)->{
             var instruction=(ObjectNode)program.path(index);
             String path="$.steps["+index+"]";
             var lhs=input(value(instruction,"from"),step.input(),left);
             var rhs=input(value(instruction,"right"),step.right(),right);
-            DesignFields.prepare(instruction,path,lhs.visible(),rhs.visible());
+            if(!allowSampleRows&&("pivot".equals(step.op())||pivotBranches.contains(step.input())||pivotBranches.contains(step.right())))
+                pivotBranches.add(step.name());
+            try{DesignFields.prepare(instruction,path,lhs.visible(),rhs.visible());}
+            catch(DesignFields.Missing missing){
+                // During a failed run there is no final catalog to alias yet.
+                if(pivotBranches.contains(step.input())||pivotBranches.contains(step.right()))
+                    throw new Invalid(missing.path,"透视后的取值列不存在，请核对列名与前缀");
+                throw missing;
+            }
             var local=instruction.deepCopy();
             if(!lhs.localNames().isEmpty()||!rhs.localNames().isEmpty())DesignFields.prepare(local,path,lhs,rhs);
             var resolved=lower(local,path,prepared);
@@ -288,10 +327,13 @@ final class DesignCompiler {
         }
         var tables=new LinkedHashMap<String,Stage>();
         var counts=json.createArrayNode();
+        var headers=new DesignFields.PivotHeaders();
         for(int i=0;i<preview.stages().size();i++){
             var sample=preview.stages().get(i);
             String id=i<base.sources().size()?"S"+(i+1):sample.name();
-            var model=input(id,sample.name(),sample.fields());
+            if(!allowSampleRows&&i>=base.sources().size())
+                headers.observe(executable.steps().get(i-base.sources().size()),sample.fields());
+            var model=headers.protect(input(id,sample.name(),sample.fields()));
             tables.put(id,new Stage(sample.name(),sample.fields(),sample.count(),model));
             if(i>=base.sources().size()){
                 counts.addObject().put("name",id).put("rows",sample.count()).put("columns",sample.fields().size());
@@ -317,7 +359,7 @@ final class DesignCompiler {
             this.rows=rows;
         }
         Invalid unresolved(String row){
-            return new Invalid(path,describe(rows.get(row)));
+            return new RowConflict(Map.of(row,rows.get(row)));
         }
         private static String describe(List<DetailCell> row){
             var first=row.get(0);

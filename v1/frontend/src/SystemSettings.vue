@@ -1,4 +1,5 @@
 <script setup>
+import McpTokens from './McpTokens.vue'
 import MaskingRules from './MaskingRules.vue'
 import {computed,inject,ref,watch,reactive} from 'vue'
 import {api} from './api.js'
@@ -26,7 +27,7 @@ const presets=[
   ['OpenAI 兼容','https://api.openai.com/v1','gpt-4o-mini']
 ]
 const defaults={
-  models:{name:'',baseUrl:'',modelName:'',provider:'OPENAI_COMPAT',enabled:true,isDefault:false},
+  models:{name:'',baseUrl:'',modelName:'',provider:'OPENAI_COMPAT',enabled:true,isDefault:false,allowSampleRows:false},
   serials:{name:'',code:'',prefix:'',separator:'-',dateFormat:'YYYY',rangeStart:1,rangeEnd:9999,padWidth:4,resetCycle:'YEARLY',currentValue:0},
   subjects:{code:'',name:''},
   users:{allSubjects:true,subjectCodes:[],username:'',displayName:'',role:'OPERATOR',enabled:true}
@@ -67,7 +68,7 @@ function edit(item,resetOnly=false){
   dialog.value.showModal()
 }
 function preset([name,baseUrl,modelName]){
-  Object.assign(draft.value,{name,baseUrl,modelName,provider:name==='本机 Ollama'?'OLLAMA':'OPENAI_COMPAT',apiKey:''})
+  Object.assign(draft.value,{name,baseUrl,modelName,provider:name==='本机 Ollama'?'OLLAMA':'OPENAI_COMPAT',apiKey:'',allowSampleRows:false})
   tags.value=[]
 }
 function readTags(){
@@ -129,7 +130,7 @@ function close(){draft.value={};error.value='';tags.value=[]}
         <article v-for="m in list" :key="m.id">
           <div>
             <div class="tools"><b>{{m.name}}</b><span class="tag">{{m.provider==='OLLAMA'?'Ollama':'OpenAI 兼容'}}</span>
-              <span v-if="m.isDefault" class="tag green">默认</span><span v-if="!m.enabled" class="tag">停用</span>
+              <span v-if="m.allowSampleRows" class="tag">样本可读</span><span v-if="m.isDefault" class="tag green">默认</span><span v-if="!m.enabled" class="tag">停用</span>
             </div>
             <p>{{m.baseUrl}}</p><div class="tools"><code>{{m.modelName}}</code><small>{{m.hasApiKey?'已配置 Key '+m.apiKeyMask:'无需 Key'}}</small></div>
             <p v-if="tests[m.id]" :class="tests[m.id].ok?'success':'bad'">{{tests[m.id].message}} · {{tests[m.id].latencyMs}}ms</p>
@@ -206,6 +207,8 @@ function close(){draft.value={};error.value='';tags.value=[]}
       <div v-if="tab==='account'">
         <article><div class="tools"><b>{{grants.user.displayName}}</b>账号 {{grants.user.username}} <span class="tag green">{{roles[grants.user.role]}}</span></div></article>
         <article><div><h3>AI 数据保护</h3><small>查看模型可见内容，管理个人脱敏词。</small></div><MaskingRules :disabled="!!busy" @unauthorized="emit('unauthorized',$event)"/></article>
+        <McpTokens v-if="grants.user.role!=='OPERATOR'||grants.publishers.length" :subjects="grants.publishers"
+          @unauthorized="emit('unauthorized',$event)"/>
         <form v-if="grants.local" class="password" @submit.prevent="change">
           <h3>修改密码</h3>
           <label>当前密码<input type="password" v-model="password.currentPassword" autocomplete="current-password" required></label>
@@ -234,6 +237,8 @@ function close(){draft.value={};error.value='';tags.value=[]}
           <button type="button" :disabled="!!busy" @click="readTags">读取本地模型</button>
           <select v-if="tags.length" aria-label="本地模型" @change="draft.modelName=$event.target.value"><option value="">选择已安装模型</option><option v-for="t in tags" :key="t">{{t}}</option></select>
         </div>
+        <div class="tools"><label><input type="checkbox" v-model="draft.allowSampleRows">允许读取脱敏样本行（最多 15 行，建议仅本机或私有化模型开启）</label></div>
+        <small v-if="draft.allowSampleRows">原表网格每次最多展示 25 行。仅匹配脱敏规则的内容会被替换。</small>
         <label>API Key<input type="password" autocomplete="new-password" v-model="draft.apiKey" :disabled="draft.clearApiKey" maxlength="512" :placeholder="draft.hasApiKey?'留空则保持原 Key 不变':'无需认证可留空'"></label>
         <div class="tools">
           <label v-if="draft.hasApiKey"><input type="checkbox" v-model="draft.clearApiKey">清除原 Key</label>

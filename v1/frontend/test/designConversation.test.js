@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {reactive} from 'vue'
 import {pendingReview,applyReview,excelSkillReport,retryAction,answerSupplement,composerEnter,answered,answerRules,decisionTurn,combineRules,genericDesignGoal,canRecommend,remainingQuestions,instructionText,explicitOutputs,explicitCells,namedCells} from '../src/designConversation.js'
-import {bindingProblem} from '../src/flow.js'
+import {bindingProblem,saveChat,readChat} from '../src/flow.js'
 
 const questions=[
   {id:'q1',question:'按哪张表？',options:['日报','月报'],recommended:false},
@@ -193,4 +193,31 @@ test('missing recommendation refresh keeps stable indexes and never replaces a u
   assert.equal(questions[4].reviewedBy,'本机模型')
   assert.equal(questions[3].recommended,undefined)
   assert.equal(questions[0].recommendedOption,'统计')
+})
+
+test('mid-flight rounds accept new questions with reused IDs and suppress answered questions',()=>{
+  const column={id:'q_progress_1',question:'「S1」找不到列「客户」，使用哪一列？'}
+  const split={id:column.id,question:'分文件需要把「S2」对应到「客户编号」，该表应使用哪一列匹配？'}
+  const other={...split,id:'q_progress_2',question:split.question.replace('S2','S3')}
+  const submit=(confirmed,q,choice)=>combineRules(confirmed,answerRules([q],{[q.id]:{selected:[choice],custom:''}}))
+  const first=submit([],column,'客户名称')
+  assert.deepEqual(remainingQuestions([column,split,other],first),[split,other])
+  const second=submit(first,split,'买方编号')
+  assert.deepEqual(remainingQuestions([column,{...split,id:'different',question:split.question.replace('？','? ')},other,other],second),[other])
+  assert.deepEqual(remainingQuestions([column,split,other],submit(second,other,'客户代码')),[])
+})
+
+test('restoring a pending mid-flight card retains its instructions and selected answers',t=>{
+  const storage=new Map()
+  Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{
+    setItem:(key,value)=>storage.set(key,value),getItem:key=>storage.get(key)
+  }})
+  t.after(()=>delete globalThis.sessionStorage)
+  const checkpoint={engine:'design',stage:'delivery',round:2,
+    instructions:{version:1,steps:[{op:'sort',name:'排序',from:'S1',column:'编号',order:'asc'}]},
+    partialDelivery:{version:1,outputs:[{sheet:'清单',from:'排序'}]}}
+  saveChat('pending',{messages:[],understood:['按编号排序'],clarification:{questions,checkpoint},answers})
+  const restored=readChat('pending')
+  assert.deepEqual(restored.clarification.checkpoint,checkpoint)
+  assert.deepEqual(restored.answers,answers)
 })

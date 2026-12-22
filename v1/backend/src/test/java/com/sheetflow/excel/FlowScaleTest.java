@@ -179,6 +179,7 @@ class FlowScaleTest {
         try(var book=new XSSFWorkbook()){
             var sheet=book.createSheet("明细");
             sheet.createRow(0).createCell(0).setCellValue("往来明细账");
+            sheet.addMergedRegion(org.apache.poi.ss.util.CellRangeAddress.valueOf("A1:E1"));
             var header=sheet.createRow(1);
             String[] fields={"客户","日期","已清","金额","备注"};
             for(int i=0;i<fields.length;i++)header.createCell(i).setCellValue(fields[i]);
@@ -201,6 +202,9 @@ class FlowScaleTest {
             book.write(out);
         }
         var file=new Upload("FBL5N.XLSX",out.toByteArray());
+        var grid=TabularReader.grid(file,new Source("源","明细",2),1,4,false,s->s);
+        assertEquals(List.of("A1:E1"),grid.mergedRegions());
+        assertEquals(new PreviewRow(4,List.of("[数值]","[日期]","[文本]","","[文本]")),grid.rows().get(2));
         var hints=FlowEngine.inspect(file,null,null);
         assertTrue(hints.get(1).hidden());
         var hint=hints.get(0);

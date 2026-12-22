@@ -210,7 +210,7 @@ class AgentToolsAndLoopTest {
             @Override String chat(Model m,List<Map<String,String>> messages,boolean test){return patch("E9");}
             ChatTurn call(String name,String args){return new ChatTurn("",List.of(new ToolCall("id"+turn,name,args)),false);}
             @Override ChatTurn chatWithTools(Model model,List<Map<String,Object>> messages,List<Map<String,Object>> definitions){
-                assertEquals(8,definitions.size());
+                assertEquals(9,definitions.size());
                 var last=messages.get(messages.size()-1).get("content").toString();
                 safe(last);
                 return switch(++turn){
@@ -351,7 +351,7 @@ class AgentToolsAndLoopTest {
             assertTrue(client.chatWithTools(new ModelClient.Model("OLLAMA",base,"legacy",null),List.of(),tools.toolDefinitions()).toolsUnsupported());
             for(var req:requests){
                 assertFalse(req.has("format")||req.has("response_format"));
-                assertEquals(8,req.get("tools").size());
+                assertEquals(9,req.get("tools").size());
             }
         }finally{server.stop(0);}
     }
@@ -468,5 +468,106 @@ class AgentToolsAndLoopTest {
             assertEquals(0,session.bestVerified.actionableCount());
             assertEquals("E9",session.bestVerified.patch().at("/bindings/3/cell").asText());
         }
+    }
+    @Test void defaultConcurrencyAllowsFourRequestsAndReleasesPermits()throws Exception{
+        var started=new java.util.concurrent.CountDownLatch(4);
+        var release=new java.util.concurrent.CountDownLatch(1);
+        var client=new ModelClient(json){
+            @Override String chat(Model model,List<Map<String,String>> messages,boolean test)throws InterruptedException{
+                started.countDown();
+                release.await();
+                return "{\"message\":\"已完成\"}";
+            }
+        };
+        var assistant=new FlowAssistant(json,client,"test");
+        var request=json.readTree("""
+            {"state":{},"messages":[{"role":"user","content":"核对"}]}
+            """);
+        var pool=java.util.concurrent.Executors.newFixedThreadPool(4);
+        var requests=new ArrayList<java.util.concurrent.Future<String>>();
+        java.util.concurrent.Callable<String> run=()->{
+            var events=new StringBuilder();
+            assistant.stream(request,events::append);
+            return events.toString();
+        };
+        try{
+            for(int i=0;i<4;i++)requests.add(pool.submit(run));
+            assertTrue(started.await(5,java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(run.call().contains("请稍后重试"));
+            release.countDown();
+            for(var pending:requests)assertTrue(pending.get(5,java.util.concurrent.TimeUnit.SECONDS).contains("已完成"));
+            assertTrue(run.call().contains("已完成"));
+        }finally{release.countDown();pool.shutdownNow();}
+    }
+    @Test void pivotValuesAreNotDisclosedByStageSchemas()throws Exception{
+        var ws=create();
+        var session=tools.new Session(ws);
+        var dry=session.execute("dry_run_steps","""
+            {"steps":[{"name":"矩阵","input":"源","op":"pivot","keys":["合同号"],"field":"客户名称","fn":"count"},
+                {"name":"填充","input":"矩阵","op":"ffill","keys":["合同号"]}]}
+            """);
+        assertTrue(dry.path("ok").asBoolean(),dry.toString());
+        safe(dry.toString());
+        assertEquals(1,dry.at("/stages/2/fields").size());
+        var compiler=new DesignCompiler(json,ws,null,json.createArrayNode(),List.of());
+        var work=compiler.work(json.readTree("""
+            {"version":1,"steps":[{"name":"矩阵","from":"S1","op":"pivot","by":["合同号"],"pivotColumn":"客户名称","aggregate":"count"}]}
+            """),DesignProtocol.operations());
+        var catalog=compiler.tableCatalog(work);
+        safe(catalog.toString());
+        String alias=catalog.at("/矩阵/columns/1").asText();
+        assertEquals("隐私客户甲",work.tables().get("矩阵").model().resolve(alias,"$.column"));
+    }
+    @Test void gridRedactsBeforeDisclosureAndSamplesRequirePermission()throws Exception{
+        assertFalse(tools.toolDefinitions(false).toString().contains("inspect_stage_sample"));
+        assertTrue(tools.toolDefinitions(true).toString().contains("inspect_stage_sample"));
+        assertTrue(tools.toolDefinitions(false).toString().contains("inspect_sheet_grid"));
+        var plan=new Plan(List.of(new Source("源","数据",2)),List.of(),List.of(new Output("输出","源",List.of())),null,List.of());
+        var out=new ByteArrayOutputStream();
+        try(var book=new org.apache.poi.xssf.usermodel.XSSFWorkbook()){
+            var sheet=book.createSheet("数据");
+            sheet.createRow(0).createCell(0).setCellValue("机密标题");
+            sheet.addMergedRegion(org.apache.poi.ss.util.CellRangeAddress.valueOf("A1:C1"));
+            var header=sheet.createRow(1);
+            int col=0;
+            for(String name:List.of("客户","金额","日期","合计","备注"))header.createCell(col++).setCellValue(name);
+            var date=book.createCellStyle();
+            date.setDataFormat(book.createDataFormat().getFormat("yyyy-mm-dd"));
+            for(int i=2;i<22;i++){
+                var row=sheet.createRow(i);
+                row.createCell(0).setCellValue("隐私客户甲");
+                row.createCell(1).setCellValue(58291.73);
+                var day=row.createCell(2);
+                day.setCellValue(java.time.LocalDate.of(2026,1,1));day.setCellStyle(date);
+                row.createCell(3).setCellFormula("B"+(i+1)+"*2");
+                row.createCell(4);
+            }
+            book.write(out);
+        }
+        var ws=service.create(actor,"A",plan,List.of(List.of(new Upload("秘密文件.xlsx",out.toByteArray()))),null,null,null);
+        var mask=new ModelMask(List.of("机密","隐私客户甲"));
+        var closed=tools.new Session(ws,json.createArrayNode(),false,false,List.of(),"",false,mask);
+        var grid=closed.execute("inspect_sheet_grid","{\"source\":1}");
+        assertEquals(15,grid.path("rows").size(),grid.toString());
+        assertEquals("A1:C1",grid.at("/mergedRegions/0").asText());
+        assertFalse(grid.toString().contains("机密"));
+        assertEquals("客户",grid.at("/rows/1/values/0").asText());
+        assertEquals(json.valueToTree(List.of("[文本]","[数值]","[日期]","[公式]","")),grid.at("/rows/2/values"));
+        safe(grid.toString());
+        String args="{\"stage\":\"stage1\",\"limit\":99}";
+        assertEquals("UNKNOWN_TOOL",closed.execute("inspect_stage_sample",args).path("error").asText());
+        var enabled=tools.new Session(ws,json.createArrayNode(),false,false,List.of(),"",true,mask);
+        grid=enabled.execute("inspect_sheet_grid","{\"source\":\"S1\",\"startRow\":3,\"rowCount\":1}");
+        assertEquals(1,grid.path("rows").size());
+        assertTrue(grid.path("mergedRegions").isEmpty());
+        assertTrue(grid.at("/rows/0/values/0").asText().startsWith("SF_"));
+        assertEquals("58291.73",grid.at("/rows/0/values/1").asText());
+        assertEquals("116583.46",grid.at("/rows/0/values/3").asText());
+        var sample=enabled.execute("inspect_stage_sample",args);
+        assertEquals(15,sample.path("rows").size(),sample.toString());
+        assertFalse(sample.toString().contains("隐私客户甲"));
+        assertFalse(sample.toString().contains("秘密文件"));
+        assertEquals(grid.at("/rows/0/values/0"),sample.at("/rows/0/0"));
+        assertEquals(10,enabled.execute("inspect_stage_sample","{\"stage\":1}").path("rows").size());
     }
 }

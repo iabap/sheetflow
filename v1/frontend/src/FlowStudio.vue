@@ -1,6 +1,7 @@
 <script setup>
+import {hashRoute} from './platform.js'
 import {activeDraftCode,readActiveDraft,setActiveDraft,clearActiveDraft,appendDraftFiles,tagSavedFiles,
-  tagDraftFile,draftChat,formatDraftTime,meaningfulDraft} from './flowDrafts.js'
+  draftReference,downloadFile,preparePublication,draftChat,formatDraftTime,meaningfulDraft} from './flowDrafts.js'
 import FlowTransfer from './FlowTransfer.vue'
 import {trialMemo} from './flowUploads.js'
 const previewOnce=trialMemo()
@@ -10,7 +11,7 @@ import {isFreshImport} from './agentWorkspace.js'
 import {sourceProblem} from './flowImport.js'
 import FlowIcon from './FlowIcon.vue'
 import {calculationPlan,executionKey,trialSummary,changeSet} from './assistantReview.js'
-import {computed,nextTick,provide,inject,onBeforeUnmount,defineAsyncComponent,onMounted,ref,shallowRef,watch} from 'vue'
+import {computed,nextTick,provide,inject,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
 import {api} from './api.js'
 import {useApiActions} from './useApiActions.js'
 import {readChat,saveChat,operations,sections,examples,clone,source,output,blank,newStep,applyProposal,description,rename,emptyFilterError} from './flow.js'
@@ -27,7 +28,7 @@ import SerialPicker from './SerialPicker.vue'
 import FlowDelivery from './FlowDelivery.vue'
 import AssistantDivider from './AssistantDivider.vue'
 import {defaultAssistantWidth} from './assistantPane.js'
-const FlowCopilot=defineAsyncComponent(()=>import('./FlowCopilot.vue'))
+import FlowCopilot from './FlowCopilot.vue'
 const assistantWidth=ref(defaultAssistantWidth)
 const handoff=inject('flowHandoff')
 const visibility=ref('SHARED'),initialVisibility=ref('SHARED'),rules=ref([])
@@ -63,11 +64,7 @@ async function finalPreview(){
   if(current.value?.workbook){view.value='final';layoutOpen.value=false}
   else if(layout.value&&!current.value?.error)openLayout()
 }
-function downloadTemplate(){
-  const a=document.createElement('a')
-  a.href=URL.createObjectURL(layout.value.file);a.download=layout.value.file.name
-  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
-}
+function downloadTemplate(){downloadFile(layout.value.file)}
 const layout=shallowRef(null),layoutOpen=ref(false),layoutInput=ref(null),layoutChanged=ref(false),requestId=ref(0)
 const snapshot=computed(()=>JSON.stringify(plan.value))
 const calculation=computed(()=>JSON.stringify(calculationPlan(plan.value)))
@@ -165,13 +162,9 @@ function saveDraft(){
 }
 async function resumeDraft(id){
   const draft=await api.flowDraft(code.value,id)
-  async function download(entry){
-    if(!entry)return null
-    return tagDraftFile(await api.flowDraftFile(code.value,id,entry.key,entry.name),id,entry.key)
-  }
-  const [sources,file,reference]=await Promise.all([
-    Promise.all(draft.files.sources.map(group=>Promise.all(group.map(download)))),
-    download(draft.files.layout),download(draft.files.reference)])
+  const restore=entry=>draftReference(code.value,id,entry)
+  const sources=draft.files.sources.map(group=>group.map(restore))
+  const file=restore(draft.files.layout),reference=restore(draft.files.reference)
   const original=file?{file,...await api.inspectLayout(code.value,file)}:null
   const i=saved.value.findIndex(t=>t.id===draft.baseTemplateId)
   const record=saved.value[i],ui=draft.chat?.ui||{}
@@ -186,6 +179,10 @@ async function resumeDraft(id){
   initialVisibility.value=record?.visibility||'SHARED';visibility.value=draft.visibility
   initialNotes.value=record?.description||'';notes.value=draft.description
   notesOrigin.value=ui.notesOrigin||(notes.value?'manual':'empty');notesModel.value=ui.notesModel||''
+  // External plans can omit optional arrays that the editor needs for adding columns and bindings.
+  if(original)draft.plan.bindings??=[]
+  for(const out of draft.plan.outputs)out.columns??=[]
+  for(const step of draft.plan.steps)if(step.op==='select')step.metrics??=[]
   plan.value=draft.plan;groups.value=sources;layout.value=original;referenceFile.value=reference
   layoutChanged.value=!!ui.layoutChanged||!!record&&record.hasLayout!==!!original
   initialPlan.value=ui.freshImport?snapshot.value:''
@@ -200,11 +197,12 @@ async function resumeDraft(id){
   pendingChat.value=draft.chat?.pending||null
   chatModelId.value=pendingChat.value?.modelId||ui.modelId||draft.chat?.chat?.modelId||null
   lastChatState=JSON.stringify([readChat(chatKey.value),pendingChat.value])
+  assistant.value=!!draft.assistantOpen
+  await nextTick()
   try{
     if(sources.length&&sources.every(group=>group.length))await evaluate(ui.previewIndex||0)
   }finally{
     if(view.value==='final'&&!current.value?.workbook)view.value='edit'
-    assistant.value=!!draft.assistantOpen
     await nextTick()
     if(ui.view==='inspect'&&ui.inspection){
       inspection.value=ui.inspection;view.value='inspect'
@@ -527,14 +525,15 @@ function begin({plan:next,groups:files,goal,ai,layout:original,reference,referen
     invalidate(true);select('outputs',0);layoutOpen.value=!!original
     seed.value=goal;assistant.value=false
     if(!files.flat().length)return
+    // Mount the chat and load models while the source preview runs.
+    assistant.value=ai
     await evaluate()
     if(current.value.error){select('sources',Math.min(current.value.stages.length,next.sources.length-1));return}
     if(reference){
       view.value='graph';layoutOpen.value=false
       notice.value='已载入询证函预设规则。请核对助手建议的变更。'
     }
-    assistant.value=ai
-    if(ai&&(goal||original))requestId.value++
+    if(ai&&assistant.value&&(goal||original))requestId.value++
   })
 }
 onMounted(()=>run('init',async()=>{
@@ -542,6 +541,22 @@ onMounted(()=>run('init',async()=>{
   rules.value=await api.serials()
   if(!codes.value.length)throw Error('当前账号没有可用主体')
   const target=handoff.takeStudio()
+  const hash=location.hash
+  const link=hashRoute(hash)
+  if(!target&&link.id==='studio'&&(link.code!==null||link.draft!==null)){
+    try{
+      const available=codes.value.includes(link.code)
+      await open(available?link.code:codes.value[0])
+      if(link.code!==null&&!available)throw Error('无法打开这个主体，请确认账号和发布权限。')
+      if(link.draft!==null){
+        if(!drafts.value.some(d=>d.id===link.draft))throw Error('未找到此草稿，请确认登录账号、主体和草稿链接。')
+        await resumeDraft(link.draft)
+      }
+    }finally{
+      if(!disposed&&location.hash===hash)history.replaceState(history.state,'','#studio')
+    }
+    return
+  }
   const resume=!target&&history.state?.flowChat
   const restore=resume&&resume.user===props.grants.user.username&&codes.value.includes(resume.code)
   const activeCode=activeDraftCode(username)
@@ -612,7 +627,9 @@ function save(){
     body.set('name',title.value);body.set('base',isUpgrade.value?revision.value:0)
     body.set('changeNote',changeNote.value.trim())
     body.set('visibility',visibility.value);body.set('description',notes.value)
+    const finishPublication=await preparePublication([...groups.value.flat(),layout.value?.file,referenceFile.value],api.flowDraftFile)
     const v=await api.flowSave(body)
+    finishPublication()
     clearActiveDraft(username,code.value,draftId.value)
     drafts.value=drafts.value.filter(d=>d.id!==draftId.value)
     draftId.value=null;draftSavedAt.value=null;draftSynced.value=true
@@ -941,7 +958,7 @@ const compared=computed(()=>prior.value&&selected.value&&prior.value.name===sele
       </section>
     </main>
     <AssistantDivider v-if="assistant" @resize="assistantWidth=$event"/>
-    <FlowCopilot v-if="assistant" :context="context" :book="layout?.book" :request-id="requestId" :key="session" :code="code" :plan="plan" :fields="fields" :locked="!!busy"
+    <FlowCopilot v-if="assistant" :preparing="['import','open','init'].includes(busy)" :context="context" :book="layout?.book" :request-id="requestId" :key="session" :code="code" :plan="plan" :fields="fields" :locked="!!busy"
       @unauthorized="emit('unauthorized',$event)" @apply="apply" @close="assistant=false;seed='';requestId=0"/>
   </div>
 </section>

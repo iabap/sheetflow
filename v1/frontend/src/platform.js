@@ -39,6 +39,7 @@ export function diffGroups(diff){
 
 export const visibilityLabels={SHARED:'团队共享',RESTRICTED:'指定成员',PRIVATE:'仅自己'}
 export const auditActions={
+  TOKEN_CREATE:'创建访问令牌',TOKEN_REVOKE:'撤销访问令牌',MCP_SYNC_DRAFT:'MCP 同步草稿',
   USER_CREATE:'创建用户',USER_UPDATE:'修改用户',USER_PASSWORD_RESET:'重置密码',USER_PASSWORD_CHANGE:'修改密码',
   SUBJECT_CREATE:'新增主体',TEMPLATE_SAVE:'保存模板',TEMPLATE_CLONE:'克隆模板',TEMPLATE_ROLLBACK:'回滚模板',
   TEMPLATE_ARCHIVE:'归档模板',TEMPLATE_RESTORE:'恢复模板',TEMPLATE_DELETE:'删除模板',TEMPLATE_GRANT_UPDATE:'修改模板权限',
@@ -54,4 +55,16 @@ export function grantMembers({candidates,grants}){
 }
 export function settingsTabs(admin){
   return {...(admin?{models:'模型接入',serials:'流水号规则',subjects:'主体管理',users:'用户管理',storage:'存储与清理',audit:'审计日志'}:{}),account:'个人账号'}
+}
+
+export function hashRoute(hash){
+  const [id,...query]=hash.replace(/^#/,'').split('?')
+  const params=new URLSearchParams(query.join('?'))
+  return {id,code:params.get('code'),draft:params.get('draft')}
+}
+
+export function mcpConfig(origin,script,token,code){
+  const env={SHEETFLOW_URL:origin,SHEETFLOW_TOKEN:token}
+  if(code)env.SHEETFLOW_SUBJECT=code
+  return JSON.stringify({mcpServers:{sheetflow:{command:'node',args:[script],env}}},null,2)
 }

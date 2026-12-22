@@ -24,6 +24,9 @@ class FlowAssistant {
     private static final Logger log=LoggerFactory.getLogger(FlowAssistant.class);
     private static final String OPERATIONS="""
         加工步骤必须含 name、op、input。只允许以下 op，其他字段按需省略。
+        ffill: keys 为向下填充空白的列（1–64 个），可选 field 非空值改变时重置。
+        pivot: keys 为行分组列（1–8 个），field 为透视列（至多 64 个非空值），fn 为 sum/count/max/min/avg/first，除 count 外 arg 为取值列，可选 as 为列名前缀。
+        unpivot: keys 保留 0–16 个标识列，match 将 1–64 列展开为行，field、as 分别为项目和数值列的新名称，fn 为 nonEmpty 跳过空白或 all 保留空白。
         group: keys 为分组列名数组，可为空，metrics 为 [{field,fn,as}] 数组，fn 逐列选用 sum 求和、max 最大值、min 最小值、count 计数、avg 平均值、first 按原顺序取首个非空值，适用于日期和文本，全空则留空。保留原列名时 as 与 field 相同。
         append: right 是同列名的另一张表。join: right 是右表名，keys 和 match 分别为左右键名数组，默认一对一左连接。用户明确要求一对多、多对一或多对多时 fn 分别为 oneToMany、manyToOne、manyToMany，提醒可能重复金额。
         subtotal: 保留明细，按 keys 从外到内嵌套分组，每层末尾插入小计。match 是求和列数组，field 是不与分组和金额重叠的标签列。
@@ -78,14 +81,19 @@ class FlowAssistant {
     private final ObjectMapper json;
     private final ModelClient client;
     private final String model;
-    private final Semaphore slot=new Semaphore(1);
+    private final Semaphore slot;
     FlowAssistant(ObjectMapper mapper,String model){this(mapper,new ModelClient(mapper),model);}
     private final AgentTools tools;
     private final MaskingSettings masking;
     FlowAssistant(ObjectMapper mapper,ModelClient client,String model){this(mapper,client,model,null);}
     FlowAssistant(ObjectMapper mapper,ModelClient client,String model,AgentTools tools){this(mapper,client,model,tools,null);}
+    FlowAssistant(ObjectMapper mapper,ModelClient client,String model,AgentTools tools,MaskingSettings masking){
+        this(mapper,client,model,tools,masking,4);
+    }
     @org.springframework.beans.factory.annotation.Autowired
-    FlowAssistant(ObjectMapper mapper,ModelClient client,@Value("${flow.model:qwen3.6:35b-mlx}") String model,AgentTools tools,MaskingSettings masking){
+    FlowAssistant(ObjectMapper mapper,ModelClient client,@Value("${flow.model:qwen3.6:35b-mlx}") String model,AgentTools tools,MaskingSettings masking,
+                  @Value("${flow.assistant.concurrency:4}") int concurrency){
+        this.slot=new Semaphore(Math.max(1,concurrency));
         this.masking=masking;
         this.tools=tools;
         this.json=mapper.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
@@ -134,6 +142,7 @@ class FlowAssistant {
     private static String fallbackSummary(FlowEngine.Plan plan,List<String> sheets){
         var inputs=plan.sources().stream().filter(Objects::nonNull).map(FlowEngine.Source::name).filter(Objects::nonNull).toList();
         var steps=plan.steps().stream().filter(Objects::nonNull).map(step->switch(Objects.toString(step.op(),"")){
+            case "ffill" -> "向下填充空白"; case "pivot" -> "交叉透视"; case "unpivot" -> "逆透视";
             case "group" -> "分组汇总"; case "join" -> "关联匹配"; case "append" -> "合并明细";
             case "reconcile" -> "往来核对"; case "ledger" -> "计算逐笔余额"; case "subtotal" -> "分级小计";
             case "select" -> "选择字段"; case "filter" -> "筛选"; case "sort" -> "排序"; case "dedup" -> "去重";
@@ -409,11 +418,13 @@ class FlowAssistant {
                 if(parsed instanceof FlowLayout.Binding b && (b.cell()==null || !b.cell().matches("[A-Z]{1,2}[1-9][0-9]{0,2}")
                         || b.field()==null || b.input()==null || b.mode()==null || !Set.of("first","sum","count","rows").contains(b.mode())))
                     throw new IOException("invalid_binding");
-                if(entry.getKey().equals("steps") && !Set.of("append","select","filter","group","join","if","calc","sort","dedup","ledger","reconcile","subtotal","formula")
+                if(entry.getKey().equals("steps") && !Set.of("append","select","filter","group","join","if","calc","sort","dedup","ledger","reconcile","subtotal","formula","ffill","pivot","unpivot")
                         .contains(obj.path("op").asText()))throw new IOException("invalid_op");
                 if(parsed instanceof FlowEngine.Step step){
                     if(Set.of("filter","if").contains(step.op())&&!FlowEngine.COMPARISONS.contains(obj.path("fn").asText()))
                         throw new IOException("invalid_comparison_fn");
+                    if("pivot".equals(step.op())&&!FlowEngine.AGGREGATIONS.contains(Objects.toString(step.fn(),"")))
+                        throw new IOException("invalid_pivot_metric");
                     if("group".equals(step.op())&&(step.metrics()==null||step.metrics().isEmpty()||
                             step.metrics().stream().anyMatch(c->c.fn()==null||!FlowEngine.AGGREGATIONS.contains(c.fn()))))
                         throw new IOException("invalid_group_metric");
@@ -589,6 +600,8 @@ class FlowAssistant {
                 switch(tool){
                     case "inspect_column_profile"->data.path("columns").size()+" 列，共 "+data.path("totalRows").asInt()+" 行";
                     case "inspect_key_relationship"->"左表匹配 "+data.path("leftMatchedRows").asInt()+"/"+data.path("leftRows").asInt()+" 行，格式差异 "+data.path("formatMismatchCount").asInt()+" 个键";
+                    case "inspect_sheet_grid"->data.path("rows").size()+" 行，"+data.path("mergedRegions").size()+" 个合并区域";
+                    case "inspect_stage_sample"->data.path("rows").size()+" 行脱敏样本";
                     case "inspect_template_sheet"->data.path("detailTargets").size()+" 个明细位置，"+data.path("valueTargets").size()+" 个单值位置";
                     case "dry_run_steps"->data.path("stages").size()+" 张阶段表，"+data.findValues("warnings").stream().mapToInt(JsonNode::size).sum()+" 项提示";
                     case "profile_sources"->data.path("sources").size()+" 张源表";
@@ -610,7 +623,7 @@ class FlowAssistant {
                 ||base.bindings()!=null&&!base.bindings().isEmpty()||base.split()!=null)
             throw new IOException("design_version");
         var names=strings(state.path("onlyOutputs"),8,31);
-        var compiler=new DesignCompiler(json,session.ws,session.structure(),state.path("layout"),names);
+        var compiler=new DesignCompiler(json,session.ws,session.structure(),state.path("layout"),names,active.allowSampleRows());
         var context=compiler.targetCatalog(survey);
         context.set("evidence",observations);
         var sources=context.putObject("sources");
@@ -686,6 +699,7 @@ class FlowAssistant {
             coverage.ifPresent(stats->grouping.recommend(stats,context));
         }
         if(turns.isEmpty()&&responses.isEmpty())throw new IOException("missing_message");
+        boolean allowExpansion=session.confirmedRepeat;
         var host=new DesignPlanner.Host(){
             int turn=0;
             @Override public void backtrack()throws IOException{
@@ -713,7 +727,7 @@ class FlowAssistant {
                 }
             }
             @Override public JsonNode trial(ObjectNode patch,boolean confirmedRepeat)throws IOException,InterruptedException,ExecutionException{
-                session.confirmedRepeat=confirmedRepeat;
+                session.confirmedRepeat=confirmedRepeat||allowExpansion;
                 return compiler.trialFeedback(execute(session,"test_plan",patch.toString(),trace,turn,sink,deadline));
             }
             @Override public ObjectNode recover(String failure)throws IOException,InterruptedException,ExecutionException{
@@ -726,8 +740,9 @@ class FlowAssistant {
             }
         };
         boolean singleHeader=state.path("fullLayout").asBoolean()&&ExcelSkills.singleHeader(context);
-        var result=new DesignPlanner(json,compiler,host,context,state.path("forcePropose").asBoolean(),singleHeader,grouping).run();
-        if(state.path("reviewMissing").asBoolean()&&"clarify".equals(result.path("mode").asText()))
+        var result=new DesignPlanner(json,compiler,host,context,state.path("forcePropose").asBoolean(),singleHeader,grouping,
+                MidflightCheckpoint.read("design",state.path("allowCheckpoints").asBoolean(false),state.path("checkpoint"))).run();
+        if(!result.has("checkpoint")&&state.path("reviewMissing").asBoolean()&&"clarify".equals(result.path("mode").asText()))
             reviewQuestions(result,context,active,sink,trace,deadline);
         return result;
     }
@@ -760,8 +775,16 @@ class FlowAssistant {
         boolean naming=ws.basePlan().split()!=null&&("pattern".equals(state.at("/onlyEdit/type").asText())
                 ||!state.hasNonNull("onlyEdit")&&NamingEdit.only(ws.basePlan(),userRequest));
         var session=tools.new Session(ws,state.path("layout"),state.path("fullLayout").asBoolean(),imported&&!naming,
-                imported&&!naming?strings(state.path("onlyOutputs"),8,31):List.of(),userRequest);
+                imported&&!naming?strings(state.path("onlyOutputs"),8,31):List.of(),userRequest,active.allowSampleRows(),active.mask());
         session.disclosures(state);
+        // Expansion needs an explicit user answer. A checkpoint or a generated join never grants permission.
+        if(force&&state.path("allowCheckpoints").asBoolean(false)&&state.path("checkpoint").isObject()){
+            for(var answer:state.path("confirmed"))
+                if(answer.asText().equals(MidflightCheckpoint.JOIN+" "+MidflightCheckpoint.ALLOW_JOIN))session.confirmedRepeat=true;
+            for(var item:state.at("/decisions/items"))
+                if(MidflightCheckpoint.JOIN.equals(item.path("question").asText())&&MidflightCheckpoint.ALLOW_JOIN.equals(item.path("answer").asText()))
+                    session.confirmedRepeat=true;
+        }
         session.locks=state.path("locks");
         session.onlyEdit=state.path("onlyEdit");
         for(var answer:state.path("confirmed"))if(answer.asText().matches(".*取(首行|第一行|第一条)[。！ ]*$"))session.confirmedFirst=true;
@@ -919,7 +942,7 @@ class FlowAssistant {
         boolean editing=!imported&&(!state.at("/plan/steps").isEmpty()||!state.at("/plan/bindings").isEmpty());
         if(editing)initial.set(0,Map.of("role","system","content",TemplateEdits.guide(ws.basePlan(),ws.layout()!=null)+OPERATIONS+TARGETS));
         return new AgentOrchestrator(this,json,client,session,active,request,sink,trace,deadline,
-                tools.toolDefinitions(),initial,editing).run(userRequest,force);
+                tools.toolDefinitions(active.allowSampleRows()),initial,editing).run(userRequest,force);
     }
     ObjectNode recover(AgentTools.Session session,JsonNode state,List<Trace> trace,int round,Sink sink,long deadline,String failedWork)
             throws IOException,InterruptedException,ExecutionException{
@@ -955,6 +978,20 @@ class FlowAssistant {
         }
         return result;
     }
+    // A saved pivot can put data values back into the editor's field catalog.
+    // Keep explicit configuration, but omit inferred schemas for that branch.
+    private JsonNode withoutPivotHeaders(JsonNode request){
+        var derived=new HashSet<String>();
+        for(var step:request.at("/state/plan/steps")){
+            if("pivot".equals(step.path("op").asText())||derived.contains(step.path("input").asText())
+                    ||derived.contains(step.path("right").asText()))derived.add(step.path("name").asText());
+        }
+        if(derived.isEmpty())return request;
+        JsonNode copy=request.deepCopy();
+        for(String key:List.of("fields","fieldEnums"))
+            if(copy.path("state").get(key) instanceof ObjectNode fields)fields.remove(derived);
+        return copy;
+    }
     void stream(JsonNode request,Sink sink)throws IOException {stream(request,null,sink);}
     void stream(JsonNode request,AgentWorkspaceService.Workspace ws,Sink sink)throws IOException {stream(request,ws,null,sink);}
     void stream(JsonNode request,AgentWorkspaceService.Workspace ws,String actorId,Sink sink)throws IOException {
@@ -972,6 +1009,7 @@ class FlowAssistant {
                 catch(IOException disconnected){throw new java.io.UncheckedIOException(disconnected);}
             };
             var active=masked(client.active(request.at("/state/modelId").asLong(-1),model),actorId);
+            if(!active.allowSampleRows())request=withoutPivotHeaders(request);
             result=ws!=null&&tools!=null&&!request.path("state").hasNonNull("repair")?
                     loop(request,ws,active,guarded,trace):propose(request,active,guarded,attempt);
             // Only the server can identify the model that generated this reply.

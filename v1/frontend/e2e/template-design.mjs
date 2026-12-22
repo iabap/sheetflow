@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import {readFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 
@@ -149,15 +150,47 @@ export async function verifyGenericDesign(page,evidence){
   const dialog=d=>dialogs.push(d.message())
   page.on('request',capture)
   page.on('dialog',dialog)
+  let checkParallel=true
   const start=async(name,files,goal='',fixture=name)=>{
     current=name
     requests.length=inference.length=questionReviews.length=0
     dialogs.length=0
-    await page.getByLabel('批量导入数据文件').setInputFiles(files.map(([name,rows])=>({
+    const upload=()=>page.getByLabel('批量导入数据文件').setInputFiles(files.map(([name,rows])=>({
       name:name+'.csv',mimeType:'text/csv',buffer:Buffer.from(rows)
     })))
+    const template=path.join(evidence,'..','ui-fixtures','design-'+fixture+'.xlsx')
+    if(checkParallel){
+      checkParallel=false
+      let release
+      const gate=new Promise(resolve=>{release=resolve})
+      await page.route('**/api/flows/inspect',async route=>{await gate;await route.continue()},{times:1})
+      try{
+        await upload()
+        for(const label of ['添加输出模板','添加历史成品'])assert.ok(await page.getByLabel(label).isEnabled())
+        const drop=async(index,name,data)=>page.locator('.attachments .options').nth(index).evaluate(async(el,[name,data])=>{
+          const dataTransfer=new DataTransfer()
+          dataTransfer.items.add(new File([new Uint8Array(data)],name))
+          for(const type of ['dragover','drop']){
+            const event=new DragEvent(type,{dataTransfer,bubbles:true,cancelable:true})
+            if(el.dispatchEvent(event))throw Error('browser default not prevented')
+            await Promise.resolve()
+            if(el.classList.contains('dragging')!==(type==='dragover'))throw Error('unexpected drop highlight')
+          }
+        },[name,[...data]])
+        await drop(0,'invalid.csv',[1])
+        await page.locator('.attachments [role=alert]').waitFor()
+        await drop(0,'layout.xlsx',await readFile(template))
+        await drop(1,'previous.zip',[1])
+        await btn('移除成品').click()
+        await btn('预览版式').waitFor()
+        assert.ok(await btn('让助手生成方案').isDisabled())
+      }finally{release()}
+    }else{
+      await upload()
+      await page.locator('.entry').nth(files.length-1).waitFor()
+      await page.getByLabel('添加输出模板').setInputFiles(template)
+    }
     await page.locator('.entry').nth(files.length-1).waitFor()
-    await page.getByLabel('添加输出模板').setInputFiles(path.join(evidence,'..','ui-fixtures','design-'+fixture+'.xlsx'))
     await btn('预览版式').waitFor()
     if(goal)await page.getByLabel('处理要求').fill(goal)
     await btn('让助手生成方案').click()

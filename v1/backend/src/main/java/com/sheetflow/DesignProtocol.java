@@ -173,7 +173,7 @@ final class DesignProtocol {
     // Operator vocabulary and parameter types are defined once for prompts,
     // constrained decoding and server checks. The compiler has an exhaustive switch.
     enum Op {
-        filter, sort, dedup, group, join, append, select, calc, classify, formula, subtotal, ledger, reconcile;
+        filter, sort, dedup, ffill, pivot, unpivot, group, join, append, select, calc, classify, formula, subtotal, ledger, reconcile;
         Object[] params(){
             var by=list(column(),1,64);
             var comparison=choice(new TreeSet<>(FlowEngine.COMPARISONS));
@@ -183,6 +183,11 @@ final class DesignProtocol {
                 case classify -> new Object[]{"column",column(),"test",comparison,"value?",literal,"otherColumn?",column(),
                         "as",column(),"yes",literal,"no",literal};
                 case sort -> new Object[]{"column",column(),"order",choice("asc","desc","numAsc","numDesc")};
+                case ffill -> new Object[]{"by",by,"anchor?",column()};
+                case pivot -> new Object[]{"by",list(column(),1,8),"pivotColumn",column(),"valueColumn?",column(),
+                        "aggregate",choice(new TreeSet<>(FlowEngine.AGGREGATIONS)),"prefix?",column()};
+                case unpivot -> new Object[]{"by",list(column(),0,16),"columns",by,"attributeName?",column(),
+                        "valueName?",column(),"keepBlank?",type("boolean")};
                 case dedup -> new Object[]{"by",by,"keep",choice("first","last")};
                 case group -> new Object[]{"by",list(column(),0,64),"measures",list(object("column",column(),
                         "aggregate",choice(new TreeSet<>(FlowEngine.AGGREGATIONS)),"as?",column()),1,64)};
@@ -211,7 +216,7 @@ final class DesignProtocol {
             case "direct" -> List.of();
             case "subset" -> List.of("filter","sort");
             case "independent" -> List.of("filter","sort","formula");
-            case "rows" -> List.of("filter","sort","select","calc","classify","formula","join","append");
+            case "rows" -> List.of("filter","sort","select","calc","classify","formula","join","append","ffill");
             case "reshape" -> operations();
             default -> throw new IllegalArgumentException("unknown_process");
         };

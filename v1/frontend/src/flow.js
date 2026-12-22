@@ -2,10 +2,12 @@ import {retainedDecisions} from './decisionHistory.js'
 
 export const operations={
   formula:'Excel 公式',subtotal:'多层分组小计',sort:'排序',dedup:'去重',ledger:'流水余额与小计',reconcile:'清理流水与合同匹配',
+  ffill:'向下填充空白',pivot:'交叉透视',unpivot:'逆透视',
   group:'分组汇总',join:'关联两表',filter:'筛选行',calc:'计算列',if:'条件分类',append:'纵向追加',select:'选列与改名'
 }
 export const functions={
   oneToOne:'一对一',oneToMany:'一对多',manyToOne:'多对一',manyToMany:'多对多',asc:'文本升序',desc:'文本降序',numAsc:'数值升序',numDesc:'数值降序',first:'首个非空值',last:'保留末行',
+  all:'保留空白',nonEmpty:'跳过空白',
   sum:'求和',max:'最大值',min:'最小值',avg:'平均值',count:'计数',
   add:'加',sub:'减',mul:'乘',div:'除',concat:'拼接',coalesce:'为空时填入',
   eq:'等于',ne:'不等于',in:'属于任一值',notIn:'不属于任一值',contains:'包含',gt:'大于',gte:'大于等于',lt:'小于',lte:'小于等于',empty:'为空',notEmpty:'不为空'
@@ -87,6 +89,9 @@ export const examples={
 export function newStep(op,name,input,right){
   const step={name,op,input}
   if(op==='formula')return {...step,arg:'',as:name}
+  if(op==='ffill')return {...step,keys:[],field:''}
+  if(op==='pivot')return {...step,keys:[],field:'',arg:'',fn:'sum',as:''}
+  if(op==='unpivot')return {...step,keys:[],match:[],field:'项目',as:'数值',fn:'nonEmpty'}
   if(op==='subtotal')return {...step,keys:[],match:[],field:''}
   if(op==='reconcile')return {...step,right,keys:Array(7).fill(''),match:Array(3).fill(''),field:'',arg:'',as:'归属分组',fn:'matched'}
   if(op==='ledger')return {...step,keys:[],field:'',arg:''}
@@ -149,6 +154,7 @@ export function normalizeProposal(changes,plan,fields){
   if(!changes.steps?.length)return changes
   const columns=fields?projectedFields(plan,fields,changes):{}
   const steps=changes.steps.map(s=>{
+    if(s.op==='unpivot')return {...s,keys:s.keys||[],match:s.match||[],fn:s.fn||'nonEmpty'}
     if(s.field)s={...s,field:fieldSpelling(columns[s.input],s.field)}
     if(s.op==='group'&&s.metrics)return {...s,metrics:s.metrics.map(c=>c.as==null&&c.field?{...c,as:c.field}:c)}
     if(s.op!=='join'||!s.keys?.length||!s.match?.length)return s
@@ -270,6 +276,8 @@ export function projectedFields(plan,fields,proposal){
     if(['calc','if','formula','reconcile'].includes(s.op))names=[...left,s.as]
     if(s.op==='ledger')names=[...left,'借方','贷方','滚动余额']
     if(s.op==='select'&&s.metrics?.length)names=s.metrics.map(c=>c.as||c.field)
+    if(s.op==='pivot')names=fields[s.name]||[...(s.keys||[])]
+    if(s.op==='unpivot')names=[...(s.keys||[]),s.field?.trim()||'项目',s.as?.trim()||'数值']
     if(s.op==='group')names=[...(s.keys||[]),...(s.metrics||[]).map(c=>c.as)]
     if(s.op==='join'&&columns[s.right]){
       const extra=columns[s.right].filter(f=>!s.match?.includes(f))
@@ -442,6 +450,9 @@ export function description(s){
   if(s.sheet!==undefined && !s.op)return s.input?'输出 '+s.input+' · '+(s.columns?.map(c=>c.as||c.field).join('、')||'全部列'):(s.sheet||'第一张表')+' · 第 '+s.header+' 行表头'
   const fn=functions[s.fn]||''
   if(s.op==='formula')return s.input+' 用 '+s.arg+' 计算「'+s.as+'」'
+  if(s.op==='ffill')return s.input+' 向下填充空白：'+(s.keys||[]).join('、')+(s.field?'，按「'+s.field+'」变化重置':'')
+  if(s.op==='pivot')return s.input+' 按 '+(s.keys||[]).join('、')+' 交叉透视「'+s.field+'」，'+(s.fn==='count'?'按行计数':s.arg+fn)+(s.as?'，列名前缀 '+s.as:'')
+  if(s.op==='unpivot')return s.input+' 逆透视 '+(s.match||[]).join('、')+' → '+(s.field||'项目')+'、'+(s.as||'数值')+'，'+(fn||functions.nonEmpty)
   if(s.op==='subtotal')return s.input+' 按 '+s.keys?.join(' → ')+' 逐层小计 '+s.match?.join('、')
   if(s.op==='reconcile')return s.input+' 清理零净额重分类、清账、空摘要凭证组、反记账对与提前开票税金调整，按 '+s.keys.slice(0,2).join('、')+' 匹配 '+s.right+' 的 '+s.match.slice(0,2).join('、')+'，将 '+s.match[2]+' 写入 '+s.as+(s.fn==='fallback'?'。整组无匹配时取该客户全部有效流水，可能跨组重复':'。仅保留匹配的流水')
   if(s.op==='ledger')return s.input+' 按 '+(s.keys||[]).join('、')+' 逐笔累计「'+s.field+'」，正数记借方、负数记贷方，每组末尾加小计'

@@ -8,7 +8,7 @@ export function sourceProblem(files){
   return ''
 }
 
-function unique(name,names,max=80){
+export function unique(name,names,max=80){
   let base=name.trim().slice(0,max).trim()||'数据'
   let value=base
   for(let n=2;names.has(value.toLowerCase());n++){

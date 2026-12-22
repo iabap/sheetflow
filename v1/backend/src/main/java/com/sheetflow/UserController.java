@@ -37,7 +37,7 @@ class AccessDetails implements ResponseBodyAdvice<Object> {
     }
 }
 
-@RestControllerAdvice(assignableTypes={AuditController.class,UserController.class,SerialController.class,ModelController.class,FlowRunService.class})
+@RestControllerAdvice(assignableTypes={ApiTokenController.class,McpController.class,AuditController.class,UserController.class,SerialController.class,ModelController.class,FlowRunService.class})
 class PlatformErrors {
     @ExceptionHandler(IllegalArgumentException.class)
     ResponseEntity<?> invalid(IllegalArgumentException ex){

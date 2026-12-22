@@ -68,3 +68,37 @@ test('preview reuse respects files, rules, overrides, split index and serial num
   await once(a,run,{id:1,serialRule:'serial'})
   assert.equal(calls,7)
 })
+
+test('finishing a parallel layout restores the pending source progress',async t=>{
+  let finish
+  const waiting=new Promise(resolve=>{finish=resolve})
+  const {requests}=setup(t,n=>n===1?waiting:Response.json({}))
+  const source=api.inspectSource('DEMO',file())
+  await new Promise(resolve=>setImmediate(resolve))
+  const initial=transfer.value
+  assert.ok(initial)
+  await api.inspectLayout('DEMO',new File(['x'],'layout.xlsx'))
+  assert.equal(requests.length,2)
+  assert.equal(transfer.value,initial)
+  finish(Response.json([]))
+  await source
+  assert.equal(transfer.value,null)
+})
+
+test('draft references skip uploads across reopen and replacement, publication retains real bytes',async t=>{
+  const {draftReference,preparePublication}=await import('../src/flowDrafts.js')
+  const {uploads,requests}=setup(t)
+  const restore=()=>draftReference('DEMO','draft1',{name:'明细.csv',key:'old',size:3})
+  const a=restore(),b=file()
+  assert.equal(a.size,3)
+  await api.flowTrial(form([restore()]))
+  await api.createAgentWorkspace(form([a,b]))
+  assert.deepEqual(uploads,[b])
+  assert.deepEqual(requests[1][1],{source0:['draft:old','id1']})
+  const finish=await preparePublication([a],async()=>new File(['abc'],a.name))
+  await api.flowSave(form([a]))
+  assert.equal(uploads.length,1)
+  finish()
+  await api.flowTrial(form([a]))
+  assert.equal(await uploads.at(-1).text(),'abc')
+})

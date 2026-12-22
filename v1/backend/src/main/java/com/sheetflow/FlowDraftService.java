@@ -105,6 +105,26 @@ class FlowDraftService {
         return owned(db.query("SELECT files_json"+OWNED+" AND id=?"+(lock?" FOR UPDATE":""),(r,i)->manifest(r.getString(1)),
                 owner.subject,owner.user,owner.user,uuid(id)));
     }
+    private record SavedPart(String field,Path path,Entry entry) implements MultipartFile {
+        public String getName(){return field;}
+        public String getOriginalFilename(){return entry.name;}
+        public String getContentType(){return "application/octet-stream";}
+        public boolean isEmpty(){return entry.size==0;}
+        public long getSize(){return entry.size;}
+        public byte[] getBytes()throws IOException{return Files.readAllBytes(path);}
+        public InputStream getInputStream()throws IOException{return Files.newInputStream(path);}
+        public void transferTo(File dest)throws IOException{Files.copy(path,dest.toPath(),StandardCopyOption.REPLACE_EXISTING);}
+    }
+    FlowFileStore.DraftLookup lookup(Authentication actor,String code,String id){
+        var manifest=files(owner(actor,code,false),id,false);
+        var entries=manifest.entries();
+        return (field,kind,key)->{
+            var entry=entries.get(uuid(key));
+            check(entry!=null&&kind.equals(entry==manifest.layout?"layout":entry==manifest.reference?"reference":"source"),
+                    "草稿文件已更换或用途不符，请重新打开草稿");
+            return new SavedPart(field,root.resolve(id).resolve(key),entry);
+        };
+    }
     Download download(Authentication actor,String code,String id,String key){
         var entry=files(owner(actor,code,false),id,false).entries().get(uuid(key));
         check(entry!=null,"文件不属于该草稿");

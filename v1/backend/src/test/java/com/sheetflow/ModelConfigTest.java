@@ -10,6 +10,24 @@ import org.junit.jupiter.api.Test;
 
 @org.springframework.test.context.TestPropertySource(properties="sheetflow.model.allow-private-network=true")
 class ModelConfigTest extends PlatformTest {
+    @org.springframework.beans.factory.annotation.Autowired ModelClient client;
+    @Test void sampleRowsRequireExplicitOptIn()throws Exception{
+        var actor=admin();
+        var data=new HashMap<String,Object>(Map.of("provider","OLLAMA","baseUrl","http://127.0.0.1:11434",
+                "name","样本权限","modelName","test","isDefault",true));
+        long id=ok(actor,post("/api/models"),data).get("id").asLong();
+        try{
+            assertFalse(client.byId(id).allowSampleRows());
+            for(boolean allowed:List.of(true,false)){
+                data.put("allowSampleRows",allowed);
+                ok(actor,put("/api/models/"+id),data);
+                var listed=ok(actor,get("/api/models"),null).get(0);
+                assertEquals(id,listed.get("id").asLong());
+                assertEquals(allowed,listed.get("allowSampleRows").asBoolean());
+                assertEquals(allowed,client.active(id,"").masked(List.of("隐私")).thinking(ModelClient.ThinkingMode.DEEP).allowSampleRows());
+            }
+        }finally{ok(actor,delete("/api/models/"+id),null);}
+    }
     @Test void maskedCrudAndBothProviders()throws Exception{
         var a=admin();
         var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);

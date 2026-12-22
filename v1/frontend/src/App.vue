@@ -1,7 +1,7 @@
 <script setup>
 import { defineAsyncComponent, provide, computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api,LOGIN_PATH } from './api.js'
-import {roles} from './platform.js'
+import {roles,hashRoute} from './platform.js'
 
 const routes = [
   { id: 'studio', label: 'Excel 合成', component: defineAsyncComponent(()=>import('./FlowStudio.vue')) },
@@ -9,7 +9,8 @@ const routes = [
   { id: 'history', label: '运行记录', component: defineAsyncComponent(()=>import('./FlowHistory.vue')) },
   { id: 'settings', label: '系统设置', component: defineAsyncComponent(()=>import('./SystemSettings.vue')) },
 ]
-const routeId = ref(location.hash.slice(1))
+const routeId = ref(hashRoute(location.hash).id)
+const studioLink=ref(0)
 let runner=null,studio=null
 provide('flowHandoff',{
   toRunner(packet){runner=packet;location.hash='run'},
@@ -57,8 +58,9 @@ function syncRoute() {
   }
   dirty.value=false
   if(location.hash!=='#settings')settingsTab.value=''
-  routeId.value=location.hash.slice(1)
+  routeId.value=hashRoute(location.hash).id
   if(routeId.value!=='studio')studio=null
+  else if(location.hash.includes('?'))studioLink.value++
   if(routeId.value!=='run')runner=null
   window.scrollTo(0,0)
 }
@@ -96,6 +98,6 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncRoute))
       <a class="action-link" :href="LOGIN_PATH">登录工作台</a>
     </section>
     <p v-else-if="!ready" role="status">{{loadError||'正在读取当前主体权限…'}}</p>
-    <component v-else ref="activePage" @access="grants=$event" :grants="grants" @dirty="dirty=$event" :is="activeRoute.component" :key="activeRoute.id" @unauthorized="expire" />
+    <component v-else ref="activePage" @access="grants=$event" :grants="grants" @dirty="dirty=$event" :is="activeRoute.component" :key="activeRoute.id==='studio'?'studio'+studioLink:activeRoute.id" @unauthorized="expire" />
   </main>
 </template>

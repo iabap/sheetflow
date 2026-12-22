@@ -1,0 +1,168 @@
+package com.sheetflow;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.*;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.oauth2.core.oidc.OidcIdToken;
+import org.springframework.security.oauth2.core.oidc.user.DefaultOidcUser;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+@TestPropertySource(properties="sheetflow.test.mcp=true")
+class McpIntegrationTest extends PlatformTest {
+    static final String TOKENS="/api/me/tokens", MCP="/api/mcp/", SCHEMA=MCP+"schema";
+    private JsonNode issue(MockHttpSession session)throws Exception{
+        return ok(session,post(TOKENS),Map.of("name","测试客户端","expiresDays",1));
+    }
+    private String bearer(MockHttpSession session)throws Exception{return "Bearer "+issue(session).get("token").asText();}
+    private JsonNode call(String header,MockHttpServletRequestBuilder request)throws Exception{
+        var result=mvc.perform(request.header("Authorization",header)).andExpect(status().isOk()).andReturn();
+        assertNull(result.getRequest().getSession(false));
+        return json.readTree(result.getResponse().getContentAsByteArray());
+    }
+    @Test void tokenLifecycleAndSessionBoundaries()throws Exception{
+        var user=create(admin(),"mcp-lifecycle","DESIGNER");
+        mvc.perform(post(TOKENS).session(user)).andExpect(status().isForbidden());
+        send(user,post(TOKENS),Map.of("name","  ")).andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").exists());
+        send(user,post(TOKENS),Map.of("name","test","expiresDays",3651)).andExpect(status().isBadRequest());
+        send(user,post(TOKENS),Map.of("name","test","expiresDays",1.5)).andExpect(status().isBadRequest());
+        var result=issue(user);
+        String raw=result.path("token").asText(),auth="Bearer "+raw;
+        long id=result.path("id").asLong();
+        assertTrue(raw.matches("sf_pat_[A-Za-z0-9_-]{43}"));
+        assertEquals(raw.substring(0,14),result.path("prefix").asText());
+        assertTrue(db.queryForObject("SELECT token_hash FROM api_token WHERE id=?",String.class,id).matches("[0-9a-f]{64}"));
+        mvc.perform(get(TOKENS).header("Authorization",auth)).andExpect(status().isUnauthorized());
+        mvc.perform(multipart(MCP+"dry-run").session(user).param("code","DEMO").param("plan",PLAN)).andExpect(status().isForbidden());
+        mvc.perform(get(SCHEMA).session(user).header("Authorization","Bearer invalid")).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("访问令牌无效或已过期"));
+        var schema=call(auth,get(SCHEMA));
+        assertEquals(17,schema.path("operators").size());
+        assertEquals(14,schema.at("/planSchema/properties/steps/items/properties").size());
+        assertTrue(schema.path("subjects").toString().contains("DEMO"));
+        assertEquals(32000,schema.at("/limits/maxPlanBytes").asInt());
+        var list=ok(user,get(TOKENS),null);
+        assertFalse(list.toString().contains(raw));
+        assertFalse(list.get(0).has("token")||list.get(0).has("tokenHash"));
+        assertTrue(list.at("/0/lastUsedAt").isTextual());
+        send(admin(),delete(TOKENS+"/"+id),null).andExpect(status().isBadRequest());
+        send(user,delete(TOKENS+"/"+id),null).andExpect(status().isNoContent());
+        mvc.perform(get(SCHEMA).header("Authorization",auth)).andExpect(status().isUnauthorized());
+        var expired=bearer(user);
+        db.update("UPDATE api_token SET expires_at='2020-01-01' WHERE owner_by='mcp-lifecycle'");
+        mvc.perform(get(SCHEMA).header("Authorization",expired)).andExpect(status().isUnauthorized());
+        for(int i=0;i<10;i++)issue(user);
+        send(user,post(TOKENS),Map.of("name","too many")).andExpect(status().isBadRequest());
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM audit_event WHERE action_code='TOKEN_REVOKE' AND object_id=?",Integer.class,""+id));
+    }
+    @Test void externalIdentityKeepsSubjectDisplayAndExactGrants(){
+        var access=new SecurityConfig.SubjectAccess("groups",false,db);
+        var service=new ApiTokenService(db,access,new AuditService(db,access),json);
+        var idToken=OidcIdToken.withTokenValue("synthetic").subject("McpExternal").claim("name","外部设计师")
+                .claim("groups",List.of("xzf:DEMO:publisher","ROLE_DESIGNER")).build();
+        var oidc=new DefaultOidcUser(List.of(),idToken);
+        var login=UsernamePasswordAuthenticationToken.authenticated(oidc,null,List.of());
+        var created=service.create(login,"OIDC",null);
+        var restored=service.authenticate(created.token());
+        assertEquals("McpExternal",access.actorId(restored));
+        assertEquals("McpExternal",access.username(restored));
+        assertEquals("外部设计师",access.displayName(restored));
+        assertEquals(access.groups(login),access.groups(restored));
+        assertTrue(access.canPublish(restored,"DEMO"));
+        assertFalse(access.canPublish(restored,"OTHER"));
+        assertTrue(access.designer(restored));
+        assertFalse(access.isAdmin(restored));
+    }
+    @Test void localPrivilegesAreLive()throws Exception{
+        var user=create(admin(),"mcp-grants","DESIGNER");
+        String auth=bearer(user);
+        var list=MCP+"templates?code=DEMO";
+        call(auth,get(list));
+        db.update("UPDATE app_user SET all_subjects=FALSE WHERE username='mcp-grants'");
+        mvc.perform(get(list).header("Authorization",auth)).andExpect(status().isForbidden());
+        db.update("INSERT INTO app_user_subject SELECT u.id,s.id FROM app_user u,subject s WHERE u.username='mcp-grants' AND s.code='DEMO'");
+        call(auth,get(list));
+        db.update("UPDATE app_user SET role='OPERATOR' WHERE username='mcp-grants'");
+        mvc.perform(get(list).header("Authorization",auth)).andExpect(status().isForbidden());
+        mvc.perform(get(SCHEMA).header("Authorization",auth)).andExpect(status().isForbidden());
+        db.update("UPDATE app_user SET enabled=FALSE WHERE username='mcp-grants'");
+        mvc.perform(get(SCHEMA).header("Authorization",auth)).andExpect(status().isUnauthorized());
+    }
+    @Test void inspectTrialAndRetainVerifiedDraft()throws Exception{
+        var session=admin();
+        String auth=bearer(session);
+        var source=file(session,"source0");
+        var hints=call(auth,multipart(MCP+"inspect-source").file(file(session,"file")).param("code","DEMO").param("includeGrid","true"));
+        assertEquals("示例",hints.at("/sheets/0/sheet").asText());
+        assertFalse(hints.at("/grid/rows").isEmpty());
+        var layout=file(session,"layout");
+        assertFalse(call(auth,multipart(MCP+"inspect-layout").file(layout).param("code","DEMO")).at("/book/sheets").isEmpty());
+        String valid=PLAN.replace("[]}", "[{\"field\":\"订单金额\"}]}");
+        var trial=call(auth,multipart(MCP+"dry-run").file(source).param("code","DEMO").param("plan",valid));
+        assertTrue(trial.path("ok").asBoolean(),trial.toString());
+        assertEquals(2,trial.at("/stages/0/sampleRows").size());
+        assertEquals("订单金额",trial.at("/outputs/0/fields/0").asText());
+        assertTrue(trial.path("audit").isObject());
+        String split=PLAN.replaceFirst("\\{","{\"split\":{\"input\":\"订单\",\"field\":\"客户编号\"},");
+        assertEquals(2,call(auth,multipart(MCP+"dry-run").file(source).param("code","DEMO").param("plan",split)).path("files").size());
+        var broken=valid.replace("订单金额","未知列");
+        for(String bad:List.of(broken,PLAN.replace("\"steps\":[]","\"steps\":[{\"name\":\"错误\",\"op\":\"oops\",\"input\":\"订单\"}]"))){
+            var failure=call(auth,multipart(MCP+"dry-run").file(source).param("code","DEMO").param("plan",bad));
+            assertFalse(failure.path("ok").asBoolean());
+            assertTrue(failure.path("error").asText().contains("未知")||failure.path("error").asText().contains("找不到"));
+        }
+        for(String bad:List.of("{}","{",PLAN+" ".repeat(32000),PLAN.replace(":1",":\"1\""),
+                PLAN.replace("订单","a").replace("\"a\"","123"),PLAN.replaceFirst("\\{","{\"unexpected\":true,")))
+            mvc.perform(multipart(MCP+"dry-run").header("Authorization",auth).param("code","DEMO").param("plan",bad)).andExpect(status().isBadRequest());
+        String bound=PLAN.replaceFirst("\\{","{\"bindings\":[{\"sheet\":\"示例\",\"cell\":\"A2\",\"input\":\"订单\",\"field\":\"商品\",\"mode\":\"first\"}],");
+        String url=MCP+"sync-draft";
+        var draft=call(auth,multipart(url).file(source).file(layout).file(file(session,"reference"))
+                .param("code","DEMO").param("plan",bound).param("title","新草稿"));
+        String id=draft.get("draftId").asText();
+        assertTrue(draft.get("verified").asBoolean());
+        assertEquals("/#studio?code=DEMO&draft="+id,draft.get("url").asText());
+        String read="/api/flows/drafts/"+id+"?code=DEMO";
+        var saved=ok(session,get(read),null);
+        assertEquals("final",saved.at("/chat/ui/view").asText());
+        mvc.perform(multipart(url).header("Authorization",auth).param("code","DEMO").param("plan",broken)
+                .param("title","失败").param("draftId",id)).andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").exists());
+        assertEquals("新草稿",ok(session,get(read),null).get("title").asText());
+        var update=call(auth,multipart(url).param("code","DEMO").param("plan",bound).param("title","更新").param("draftId",id));
+        assertTrue(update.path("verified").asBoolean());
+        assertEquals(saved.get("files"),ok(session,get(read),null).get("files"));
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM audit_event WHERE action_code='MCP_SYNC_DRAFT' AND object_id=?",Integer.class,id));
+        call(auth,multipart(url).file(source).param("code","DEMO").param("plan",bound).param("title","替换源").param("draftId",id));
+        var replaced=ok(session,get(read),null);
+        assertNotEquals(saved.at("/files/sources"),replaced.at("/files/sources"));
+        assertEquals(saved.at("/files/layout"),replaced.at("/files/layout"));
+        assertEquals(saved.at("/files/reference"),replaced.at("/files/reference"));
+        var cleared=call(auth,multipart(url).param("code","DEMO").param("plan",PLAN).param("title","仅保留方案")
+                .param("draftId",id).param("retainExisting","false"));
+        assertFalse(cleared.path("verified").asBoolean());
+        var empty=ok(session,get(read),null);
+        assertTrue(empty.at("/files/sources/0").isEmpty());
+        assertTrue(empty.at("/files/layout").isNull());
+        assertEquals(saved.get("chat"),empty.get("chat"));
+    }
+    @Test void onlyVisibleActiveTemplates()throws Exception{
+        var auth=bearer(create(admin(),"mcp-templates","DESIGNER"));
+        for(var name:List.of("PRIVATE","SHARED","RESTRICTED","ARCHIVE"))
+            db.update("""
+                INSERT INTO flow_template(subject_id,name,revision,definition,created_by,visibility,archived)
+                SELECT id,?,1,?,'trial',?,? FROM subject WHERE code='DEMO'
+                """,name,PLAN,name.equals("ARCHIVE")?"SHARED":name,name.equals("ARCHIVE"));
+        var list=call(auth,get(MCP+"templates?code=DEMO"));
+        assertEquals(1,list.size());
+        var detail=call(auth,get(MCP+"templates/"+list.at("/0/id").asLong()+"?code=DEMO"));
+        assertEquals(json.readTree(PLAN),detail.get("plan"));
+        var id=db.queryForObject("SELECT id FROM flow_template WHERE name='RESTRICTED'",Long.class);
+        mvc.perform(get(MCP+"templates/"+id+"?code=DEMO").header("Authorization",auth)).andExpect(status().isBadRequest());
+        db.update("INSERT INTO flow_template_grant(subject_id,template_name,username,permission,granted_by) SELECT id,'RESTRICTED','mcp-templates','USE','trial' FROM subject WHERE code='DEMO'");
+        call(auth,get(MCP+"templates/"+id+"?code=DEMO"));
+    }
+}

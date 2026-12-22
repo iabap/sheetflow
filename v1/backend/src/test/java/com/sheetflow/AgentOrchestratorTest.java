@@ -140,7 +140,7 @@ class AgentOrchestratorTest {
             var client=new Cloud(){
                 @Override ChatTurn chatWithTools(Model m,List<Map<String,Object>> messages,List<Map<String,Object>> definitions){
                     privateOnly(messages.toString());
-                    assertEquals(8,definitions.size());
+                    assertEquals(9,definitions.size());
                     return switch(++round){
                         case 1->call("dry_run_steps",SORT);
                         case 2->{assertTrue(messages.toString().contains("rowDeltaRatio"));yield call("test_plan",WARN);}

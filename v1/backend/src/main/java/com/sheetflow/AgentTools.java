@@ -1,6 +1,7 @@
 package com.sheetflow;
 
 import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sheetflow.excel.*;
 import com.sheetflow.excel.FlowEngine.*;
@@ -14,13 +15,16 @@ class AgentTools {
     static final Map<String,String> TITLES=Map.of("profile_sources","探查源表结构与关联",
             "inspect_layout_and_reference","分析模板与历史成品","test_plan","试算方案","compare_reference","对比成品差异",
             "inspect_column_profile","检查列类型与空值","inspect_key_relationship","核对关联键匹配率",
-            "dry_run_steps","试算加工步骤","inspect_template_sheet","检查模板工作表");
+            "dry_run_steps","试算加工步骤","inspect_template_sheet","检查模板工作表",
+            "inspect_sheet_grid","检查原始表格布局和合并单元格","inspect_stage_sample","读取脱敏样本行");
     private final ObjectMapper json;
     private final SerialService serials;
     AgentTools(ObjectMapper json,SerialService serials){this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,DeserializationFeature.FAIL_ON_TRAILING_TOKENS);this.serials=serials;}
-    List<Map<String,Object>> toolDefinitions(){
+    List<Map<String,Object>> toolDefinitions(){return toolDefinitions(false);}
+    List<Map<String,Object>> toolDefinitions(boolean allowSampleRows){
         var tools=new ArrayList<Map<String,Object>>();
         TITLES.forEach((name,title)->{
+            if(!allowSampleRows&&name.equals("inspect_stage_sample"))return;
             var properties=new LinkedHashMap<String,Object>();
             if(name.equals("test_plan")){
                 Map.of("steps","本轮新增或修改的加工步骤","outputs","完整输出表及列映射","bindings","本轮新增或修改的单元格标注").forEach((key,desc)->
@@ -33,6 +37,15 @@ class AgentTools {
             var source=Map.of("anyOf",List.of(Map.of("type","integer","minimum",1),Map.of("type","string","minLength",1)));
             var keys=Map.of("type","array","items",Map.of("type","string"),"minItems",1,"maxItems",8);
             switch(name){
+                case "inspect_sheet_grid" -> {
+                    properties.put("source",source);required.add("source");
+                    properties.put("startRow",Map.of("type","integer","minimum",1,"maximum",50,"default",1));
+                    properties.put("rowCount",Map.of("type","integer","minimum",1,"maximum",25,"default",15));
+                }
+                case "inspect_stage_sample" -> {
+                    properties.put("stage",source);required.add("stage");
+                    properties.put("limit",Map.of("type","integer","minimum",1,"maximum",15,"default",10));
+                }
                 case "inspect_column_profile" -> {
                     properties.put("source",source);
                     properties.put("columns",Map.of("type","array","items",Map.of("type","string"),"minItems",1,"maxItems",32));
@@ -178,6 +191,7 @@ class AgentTools {
         // Private snapshots are never part of model feedback. Indices refer to the merged plan.
         Plan attempted;
         ObjectNode attemptedPatch;
+        JsonNode lastDryRunPatch;
         JsonNode trialFailure;
         final Set<String> deferredCells=new HashSet<>();
         boolean blocked;
@@ -214,6 +228,13 @@ class AgentTools {
             this(ws,hints,fullLayout,imported,List.of(),"");
         }
         Session(AgentWorkspaceService.Workspace ws,JsonNode hints,boolean fullLayout,boolean imported,List<String> onlyOutputs,String userRequest){
+            this(ws,hints,fullLayout,imported,onlyOutputs,userRequest,false,null);
+        }
+        private final boolean allowSampleRows;
+        private final ModelMask mask;
+        Session(AgentWorkspaceService.Workspace ws,JsonNode hints,boolean fullLayout,boolean imported,List<String> onlyOutputs,
+                String userRequest,boolean allowSampleRows,ModelMask mask){
+            this.allowSampleRows=allowSampleRows;this.mask=mask;
             this.ws=ws;this.hints=hints;this.fullLayout=fullLayout;this.imported=imported;this.onlyOutputs=onlyOutputs;
             this.userRequest=userRequest;disclosures(json.createObjectNode());
         }
@@ -435,6 +456,24 @@ class AgentTools {
             }
             return result;
         }
+        private String masked(String text){return mask==null?text:mask.hide(text);}
+        private Object grid(JsonNode args)throws IOException{
+            var sources=ws.basePlan().sources();
+            String id=args.path("source").asText();
+            int index=-1;
+            for(int i=0;i<sources.size();i++)if(id.equals(sources.get(i).name())){index=i;break;}
+            if(index<0&&id.matches("(stage|S)?[1-9][0-9]?"))index=Integer.parseInt(id.replaceFirst("^(stage|S)",""))-1;
+            var source=sources.get(index);
+            return TabularReader.grid(ws.inputs().get(index).get(0),source,args.path("startRow").asInt(1),
+                    Math.min(25,args.path("rowCount").asInt(15)),allowSampleRows,this::masked);
+        }
+        private Object sample(JsonNode args)throws IOException{
+            var sample=stage(args.path("stage"));
+            int limit=Math.max(1,Math.min(15,args.path("limit").asInt(10)));
+            var rows=sample.rows().stream().limit(limit).map(line->line.values().stream()
+                    .map(this::masked).map(v->v.substring(0,Math.min(60,v.length()))).toList()).toList();
+            return Map.of("fields",sample.fields().stream().map(this::masked).toList(),"rows",rows,"rowCount",sample.count());
+        }
         private Object columns(JsonNode args)throws IOException{
             var source=stage(args.path("source"));
             if(ws.basePlan().sources().stream().noneMatch(s->s.name().equals(source.name())))throw new IOException();
@@ -449,6 +488,12 @@ class AgentTools {
             if(a.size()!=b.size())throw new IOException();
             return SourceProfiler.relationship(inspection.engine,left,a,right,b);
         }
+        private DesignFields.PivotHeaders pivotHeaders(Plan plan,Preview preview){
+            var headers=new DesignFields.PivotHeaders();
+            if(!allowSampleRows)for(int i=plan.sources().size();i<preview.stages().size();i++)
+                headers.observe(plan.steps().get(i-plan.sources().size()),preview.stages().get(i).fields());
+            return headers;
+        }
         private Object dryRun(JsonNode patch)throws IOException{
             if(!patch.path("steps").isArray()||patch.has("sources")||patch.has("outputs")||patch.has("bindings")||patch.has("split")
                     ||patch.path("remove").size()>(patch.path("remove").has("steps")?1:0))throw new IOException("invalid_template_edit");
@@ -457,6 +502,7 @@ class AgentTools {
             if(blocked!=null)return Map.of("ok",false,"protected",true,"error",blocked,"errorCode",RepairPrompt.errorCode(blocked),"failedStep",0);
             inspection=stages(plan);
             var preview=inspection.preview;
+            var headers=pivotHeaders(plan,preview);
             var result=json.createObjectNode().put("ok",preview.error()==null);
             var list=result.putArray("stages");
             var counts=new HashMap<String,Integer>();
@@ -468,7 +514,7 @@ class AgentTools {
                 counts.put(stage.name(),stage.count());
                 var item=list.addObject().put("name","stage"+index).put("rowCount",stage.count()).put("inputRowCount",before)
                         .put("rowDeltaRatio",before==0?0:(double)(stage.count()-before)/before);
-                item.set("fields",json.valueToTree(stage.fields()));
+                item.set("fields",json.valueToTree(headers.visible(stage)));
                 var warnings=item.putArray("warnings");
                 if(step!=null&&"filter".equals(step.op())&&stage.count()==0)warnings.add("EMPTY_FILTER_0_ROWS");
                 if(step!=null&&"join".equals(step.op())&&stage.count()>1.2*before)warnings.add("JOIN_ROW_AMPLIFICATION");
@@ -481,7 +527,60 @@ class AgentTools {
                     result.put("failedStep",Math.max(0,failed+1)).put("error",error).put("errorCode",RepairPrompt.errorCode(error));
                 }
             }
+            if(preview.error()==null)lastDryRunPatch=stepEdits(patch);
             return result;
+        }
+        // Strip prose, tool metadata and delivery sections before a patch can leave this session.
+        ObjectNode stepEdits(JsonNode patch){
+            var edits=json.createObjectNode();
+            if(patch.path("steps").isArray())edits.set("steps",patch.get("steps").deepCopy());
+            if(patch.has("stepOrder"))edits.set("stepOrder",patch.get("stepOrder"));
+            if(patch.at("/remove/steps").isArray())edits.putObject("remove").set("steps",patch.at("/remove/steps"));
+            return edits;
+        }
+        private Plan lastPlan(boolean dry){return dry&&inspection!=null?inspection.plan:attempted;}
+        void missingQuestion(ArrayNode questions,boolean dry,JsonNode failure){
+            var plan=lastPlan(dry);
+            if(plan==null)return;
+            int step=failure.path("failedStep").asInt()-1,binding=failure.path("failedBinding").asInt(-1);
+            String input,field;
+            if(step>=0&&step<plan.steps().size()){
+                var item=plan.steps().get(step);
+                input=item.input();
+                field=item.field();
+            }else if(binding>=0&&binding<plan.bindings().size()){
+                var item=plan.bindings().get(binding);
+                input=item.input();
+                field=item.field();
+            }else return;
+            if(field==null||!field.equals(RepairPrompt.safeName(field)))return;
+            // Use the filtered stage catalog, never the raw preview or local table names.
+            int n=plan.sources().size();
+            String label=null;
+            int index=-1;
+            for(int i=0;i<n;i++)if(plan.sources().get(i).name().equals(input)){index=i;label="S"+(i+1);}
+            for(int i=0;i<plan.steps().size();i++)if(plan.steps().get(i).name().equals(input)){index=n+i;label=input;}
+            var columns=new ArrayList<String>();
+            for(var col:failure.path("stages").path(index).path("fields"))if(col.isTextual())columns.add(col.asText());
+            if(!columns.isEmpty()&&!columns.contains(field))MidflightCheckpoint.missing(questions,label,field,columns,binding>=0);
+        }
+        ObjectNode verifiedPrefix(boolean dry,JsonNode patch,JsonNode failure){
+            var plan=lastPlan(dry);
+            if(!dry&&attemptedPatch==null)return json.createObjectNode();
+            var edits=stepEdits(dry?patch:attemptedPatch);
+            if(plan==null||edits.path("steps").isEmpty())return json.createObjectNode();
+            int sources=plan.sources().size();
+            int count=Math.min(failure.path("stages").size()-sources,failure.path("failedStep").asInt(Integer.MAX_VALUE)-1);
+            var passed=new HashSet<String>();
+            for(int i=0;i<count&&i<plan.steps().size();i++){
+                var step=plan.steps().get(i);
+                if("filter".equals(step.op())&&failure.path("stages").path(sources+i).path("rowCount").asInt()==0)break;
+                passed.add(step.name());
+            }
+            var steps=edits.withArray("steps");
+            for(int i=steps.size()-1;i>=0;i--)if(!passed.contains(steps.get(i).path("name").asText()))steps.remove(i);
+            if(passed.size()<plan.steps().size())edits.remove("stepOrder");
+            return edits;
         }
         private String stepError(Plan plan,Preview preview,int failed,JsonNode patch){
             if(failed>=0&&failed<plan.steps().size()){
@@ -626,6 +725,8 @@ class AgentTools {
             try{
                 Object result=switch(name){
                     case "profile_sources"->profile();
+                    case "inspect_sheet_grid"->grid(unpack(arguments));
+                    case "inspect_stage_sample"->allowSampleRows?sample(unpack(arguments)):Map.of("ok",false,"error","UNKNOWN_TOOL");
                     case "inspect_column_profile"->columns(unpack(arguments));
                     case "inspect_key_relationship"->relationship(unpack(arguments));
                     case "inspect_template_sheet"->sheet(unpack(arguments).path("sheet"));
@@ -762,7 +863,9 @@ class AgentTools {
             var preview=run.preview;
             // Imported stage and output names are often derived from business filenames.
             var stages=new ArrayList<Object>();
-            for(var s:preview.stages())stages.add(Map.of("name","stage"+(stages.size()+1),"rowCount",s.count(),"fields",s.fields()));
+            var headers=pivotHeaders(plan,preview);
+            for(var s:preview.stages())stages.add(Map.of("name","stage"+(stages.size()+1),"rowCount",s.count(),
+                    "fields",headers.visible(s)));
             var outputs=new ArrayList<Object>();
             for(var o:preview.outputs())outputs.add(Map.of("sheet",outputs.size()+1,"rowCount",o.count()));
             result.put("stages",stages);
@@ -858,7 +961,7 @@ class AgentTools {
                     for(var item:patch.path(template!=null?"bindings":"outputs"))referenced.add(item.path("input").asText());
                     for(var check:checks)if(check.missing()&&!check.primary()){
                         var stage=preview.stages().get(check.stage()-1);
-                        if(referenced.contains(stage.name()))missingSplitFields.put(stage.name(),stage.fields());
+                        if(referenced.contains(stage.name()))missingSplitFields.put(stage.name(),headers.visible(stage));
                     }
                     return result;
                 }

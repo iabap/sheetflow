@@ -1,19 +1,23 @@
 <script setup>
+import {downloadFile as download} from './flowDrafts.js'
 import {computed} from 'vue'
 import {functions,operations} from './flow.js'
 const props=defineProps({section:String,item:Object,tables:Array,fields:Object,files:Array})
 const emit=defineEmits(['rename','files','remove-file','op'])
 const left=computed(()=>props.fields[props.item.input]||[])
 const right=computed(()=>props.fields[props.item.right]||[])
+const keyLabel=computed(()=>({ffill:'填充列',pivot:'行分组列',unpivot:'标识列',dedup:'去重依据'})[props.item.op]||'分组列')
+const keyLimit=computed(()=>({ffill:64,pivot:8,unpivot:16})[props.item.op])
+const keyOptions=computed(()=>left.value.filter(f=>!props.item.keys?.includes(f)&&
+  !(props.item.op==='pivot'&&props.item.field===f)&&!(props.item.op==='unpivot'&&props.item.match?.includes(f))))
+function addField(list,event){
+  if(event.target.value)props.item[list]=[...(props.item[list]||[]),event.target.value]
+  event.target.value=''
+}
 const ledgerKeys=['流水客户代码','合同号或付款参考','总账科目','凭证类型','凭证编号','凭证日期','反记账标志（X）']
 const workpaperKeys=['底稿客户代码','底稿合同号','分组列（如询证函编号）']
 const methods=computed(()=>props.item.op==='calc'?['add','sub','mul','div','coalesce','concat']:['eq','ne','gt','gte','lt','lte','contains','in','notIn','empty','notEmpty'])
 const cols=computed(()=>props.section==='outputs'?props.item.columns:props.item.metrics)
-function download(file){
-  const link=document.createElement('a')
-  link.href=URL.createObjectURL(file);link.download=file.name;link.click()
-  setTimeout(()=>URL.revokeObjectURL(link.href),1000)
-}
 function move(list,i,d){
   if(i+d<0 || i+d>=list.length)return
   list.splice(i+d,0,list.splice(i,1)[0])
@@ -120,16 +124,48 @@ function addCol(){
         <option value="">添加求和列…</option><option v-for="field in left.filter(f=>!item.match.includes(f))" :key="field">{{field}}</option>
       </select></div>
   </template>
-  <template v-if="['ledger','group','dedup','subtotal'].includes(item.op)">
+  <template v-if="['ledger','group','dedup','subtotal','ffill','pivot','unpivot'].includes(item.op)">
     <div class="line">
-      <span>{{item.op==='dedup'?'去重依据':'分组列'}}</span>
+      <span>{{keyLabel}}</span>
       <button class="column-chip" v-for="(field,i) in item.keys" :key="i" @click="item.keys.splice(i,1)">{{field}} ×</button>
-      <select aria-label="添加分组列" value="" @change="if($event.target.value)item.keys.push($event.target.value);$event.target.value=''">
-        <option value="">添加分组列…</option>
-        <option v-for="field in left.filter(f=>!item.keys.includes(f))" :key="field">{{field}}</option>
+      <select :aria-label="'添加'+keyLabel" value="" :disabled="item.keys?.length>=keyLimit" @change="addField('keys',$event)">
+        <option value="">添加{{keyLabel}}…</option>
+        <option v-for="field in keyOptions" :key="field">{{field}}</option>
       </select>
       <select v-if="item.op==='dedup'" aria-label="重复时保留" v-model="item.fn"><option value="first">保留首行</option><option value="last">保留末行</option></select>
-      <small v-else-if="!item.keys.length">{{item.op==='group'?'当前汇总全表':'请选择分组列'}}</small>
+      <small v-else-if="!item.keys?.length">{{item.op==='group'?'当前汇总全表':item.op==='unpivot'?'可选，标识列会保留在每一行':'请选择'+keyLabel}}</small>
+    </div>
+  </template>
+  <template v-if="item.op==='ffill'">
+    <div class="line"><span>重置依据</span>
+      <select aria-label="重置依据" :value="item.field||''" @change="item.field=$event.target.value">
+        <option value="">连续填充，不重置</option><option v-for="field in left" :key="field">{{field}}</option>
+      </select>
+    </div>
+    <p>用上方最近的非空值填补空白。重置列出现不同的非空值时，从该行重新开始。</p>
+  </template>
+  <template v-if="item.op==='pivot'">
+    <div class="grid second">
+      <label>透视列<select v-model="item.field"><option value="">请选择…</option>
+        <option v-for="field in left.filter(f=>!item.keys?.includes(f))" :key="field">{{field}}</option>
+      </select></label>
+      <label>汇总方式<select v-model="item.fn"><option v-for="fn in ['sum','count','avg','max','min','first']" :key="fn" :value="fn">{{functions[fn]}}</option></select></label>
+      <label v-if="item.fn!=='count'">取值列<select v-model="item.arg"><option value="">请选择…</option><option v-for="field in left" :key="field">{{field}}</option></select></label>
+      <label>列名前缀<input v-model.trim="item.as" placeholder="可选，例如 销售额" maxlength="78"></label>
+    </div>
+    <p>透视列的每个非空值生成一列，最多 64 列。试跑后可查看实际列名。</p>
+  </template>
+  <template v-if="item.op==='unpivot'">
+    <div class="line"><span>展开列</span>
+      <button class="column-chip" v-for="(field,i) in item.match" :key="field" @click="item.match.splice(i,1)">{{field}} ×</button>
+      <select aria-label="添加展开列" value="" :disabled="item.match?.length>=64" @change="addField('match',$event)">
+        <option value="">添加展开列…</option><option v-for="field in keyOptions" :key="field">{{field}}</option>
+      </select>
+    </div>
+    <div class="grid second">
+      <label>原列名存为<input v-model.trim="item.field" maxlength="80" placeholder="项目"></label>
+      <label>单元格值存为<input v-model.trim="item.as" maxlength="80" placeholder="数值"></label>
+      <label>空白处理<select :value="item.fn||'nonEmpty'" @change="item.fn=$event.target.value"><option v-for="fn in ['nonEmpty','all']" :key="fn" :value="fn">{{functions[fn]}}</option></select></label>
     </div>
   </template>
   <template v-if="cols">

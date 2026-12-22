@@ -3,6 +3,7 @@ package com.sheetflow;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import com.sheetflow.DesignProtocol.Invalid;
+import com.sheetflow.excel.FlowEngine.*;
 import java.util.*;
 import java.util.regex.*;
 
@@ -10,6 +11,38 @@ import java.util.regex.*;
 final class DesignFields {
     private DesignFields(){}
     private static final Pattern TERMS=Pattern.compile("\"(?:[^\"\\r\\n]|\"\")*\"|\\[([^\\[\\]]+)]");
+    // Pivot headers come from data cells. Keep them out of automatic schema
+    // disclosures, including later stages that retain or qualify those headers.
+    static final class PivotHeaders {
+        private final Map<String,Set<String>> hidden=new HashMap<>();
+        void observe(Step step,List<String> fields){
+            var names=new HashSet<>(hidden.getOrDefault(step.input(),Set.of()));
+            if(step.right()!=null)for(String field:hidden.getOrDefault(step.right(),Set.of())){
+                names.add(field);names.add(step.right()+"."+field);
+            }
+            names.retainAll(fields);
+            if("pivot".equals(step.op()))names.addAll(fields.subList(step.keys().size(),fields.size()));
+            if(!names.isEmpty())hidden.put(step.name(),names);
+        }
+        List<String> visible(Sample sample){
+            var names=hidden.get(sample.name());
+            return names==null?sample.fields():sample.fields().stream().filter(f->!names.contains(f)).toList();
+        }
+        Input protect(Input input){
+            var names=hidden.get(input.name());
+            if(names==null)return input;
+            var local=new LinkedHashMap<String,String>();
+            for(String visible:input.columns()){
+                String field=input.localColumn(visible);
+                if(names.contains(field)){
+                    visible="透视结果列"+(local.size()+1);
+                    while(input.columns().contains(visible))visible="_"+visible;
+                }
+                local.put(visible,field);
+            }
+            return new Input(input.id(),input.name(),List.copyOf(local.keySet()),local);
+        }
+    }
     static final class Missing extends Invalid {
         final String input,field;
         final List<String> columns;
@@ -58,6 +91,8 @@ final class DesignFields {
         String visibleColumn(String raw,String path)throws Invalid{
             String field=raw.strip();
             if(columns.contains(field))return field;
+            // A user can explicitly request a known pivot value without us listing it.
+            for(var entry:localNames.entrySet())if(entry.getValue().equals(field))return entry.getKey();
             var aligned=ProposalReferences.resolve(columns,field);
             if(columns.contains(aligned))return aligned;
             // A qualified reference can be shortened only when its qualifier
@@ -88,12 +123,16 @@ final class DesignFields {
         }
     }
     static void prepare(ObjectNode instruction,String path,Input left,Input right)throws Invalid{
-        for(String key:List.of("column","otherColumn","amount","label"))left.column(instruction,key,path);
+        for(String key:List.of("column","otherColumn","amount","label","anchor","pivotColumn","valueColumn"))left.column(instruction,key,path);
         if("reconcile".equals(instruction.path("op").asText())){
             for(String role:DesignProtocol.RECONCILE_KEYS)left.column(instruction,role,path);
             for(String role:DesignProtocol.RECONCILE_MATCH)right.column(instruction,role,path);
         }
         for(String key:List.of("by","amounts"))left.array(instruction,key,path);
+        if("unpivot".equals(instruction.path("op").asText())){
+            left.array(instruction,"columns",path);
+            return;
+        }
         for(String key:List.of("columns","measures")){
             JsonNode list=instruction.path(key);
             for(int i=0;i<list.size();i++)left.column((ObjectNode)list.get(i),"column",path+"."+key+"["+i+"]");
