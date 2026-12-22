@@ -60,3 +60,25 @@ SHEETFLOW_SUBJECT = "DEMO"
 本地模式下工作台地址只填到 `SHEETFLOW_URL`，不要附加 `/login` 或 `/api/mcp`。连接器选择本地 stdio，使用 Node 运行下载的脚本。远程模式请使用上方的专用端点。
 
 在个人账号页下载 SheetFlow Skill，在 WorkBuddy「技能 → 添加技能 → 上传技能」导入 ZIP。源码位于 [SKILL.md](skills/sheetflow/SKILL.md)。连接器和技能需要分别配置。先发送“调用 sheetflow_get_schema，列出可用主体，不上传文件”，再用获准上传的样例试算。若只希望核对结果，请明确说“仅试算，不保存草稿”。
+
+## 明细替换与成品核对
+
+本地与远程均提供以下工具。沿用 dry_run 的 code、plan 和文件参数，分文件时传从 0 开始的 previewIndex。远程可以复用本人的 draftId。工具只读，不发布模板，不消耗正式流水号。
+
+| 工具 | 用途 |
+| --- | --- |
+| sheetflow_analyze_regions | 参数同 inspect_layout，返回连续表头与合计标记推断的候选区、可疑合计范围 |
+| sheetflow_render_preview | 按实际导出逻辑重建单份文件并预览每页前 100 行 |
+| sheetflow_validate_formulas | 渲染时重算，检查公式错误与简单 SUM 合计范围，不能证明业务口径正确 |
+| sheetflow_compare_reference | referenceFile 传单份历史 xlsx，远程也可用草稿的参考文件。按工作表名、坐标和缓存值比较，列出前 100 项及差异总数，不比较字体、公式文本和打印效果 |
+| sheetflow_export_sample | 返回一份预览用 xlsx 的 Base64，文件最多 2 MiB |
+
+原版式第 8 到 33 行为连续动态区且第 30 行为小计样式时，示例标注如下。保留原始坐标，区域覆盖整行，首行是明细样式，内部不能再标注其他位置。只支持无合并单元格的明细区。无数据保留一行。只有明确指定 replaceFormula 的标注才会覆盖该格原公式。总计应绑定到插入小计前的净额，避免重复汇总。
+
+```json
+[
+  {"sheet":"往来明细","cell":"B8","mode":"rows","input":"流水","field":"摘要","endRow":33,"subtotalRow":30},
+  {"sheet":"往来明细","cell":"E8","mode":"rows","input":"流水","field":"滚动余额","replaceFormula":true},
+  {"sheet":"往来明细","cell":"E34","mode":"sum","input":"净额明细","field":"净额","replaceFormula":true}
+]
+```

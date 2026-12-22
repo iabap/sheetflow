@@ -28,3 +28,13 @@ description: 使用 SheetFlow MCP 将 Excel 或 CSV 底稿和版式模板转换�
 2. 用 `sheetflow_dry_run` 检查 ok、错误与核对报告。核对行数、金额、未匹配项及拆分份数。局部修正后重新试算，同一错误无进展时说明卡点并询问。只要求试算时到此为止。
 3. 用户要求同步且试算通过后，用相同的 code、plan、文件或已授权更新的草稿编号调用 `sheetflow_sync_draft`。提供 title 和 400 字内的 description，总结业务用途、来源、关键计算和输出。新建省略 draftId，明确更新时使用目标 draftId，同一来源的文件需要整组替换。写入超时先核实，避免重复创建。
 4. 返回工具给出的 url、核对结论和待确认项。说明这是个人草稿，用户在网页预览后可保存为模板。不要声称已发布。
+
+## 复用含占位行的原模板
+
+先检查 tools/list 是否有以下工具。旧服务不支持时不要声称已完成渲染核对。
+
+- 调用 `sheetflow_analyze_regions` 检查候选区、公式和小计，再用 `sheetflow_inspect_layout` 确认边界。候选区是启发式推断。不要替换签章、固定条款、旁边独立表块或跨行合并区域。
+- 默认 rows 复制一行。原模板有多行占位时，在同一起始行的一处 rows 标注添加 endRow（原工作表末行，包含该行），需要时用 subtotalRow 指向区内小计样式。整行替换，其他标注仍用原模板坐标。例如 A8 设置 endRow=33、subtotalRow=30，A8:F8 同源逐列绑定，合计仍标注在原第 34 行。不能把第二段合同再绑定在第 31 行。
+- 只有用户要求的计算确实需要取代公式时，才在对应格添加 replaceFormula=true。例如滚动余额写入 E8，原 E34 若引用固定小计位置，改为从上游净额列 sum 并显式覆盖。勿对含小计的列再次求和。单行范围 SUM(E8:E8) 随区域长度扩展。
+- 有红冲时按凭证业务规则先分别算出销售、回款两列，排序后使用 ledger，fn=columns、field=销售、match=["回款"]、arg=摘要、keys=["客户","合同号"]、as=合同应收小计。负借方不可改列，贷方列按业务方向提供正值，退款可为负。核对借方、贷方和余额三项。
+- 在 dry_run 之后调用 `sheetflow_render_preview` 和 `sheetflow_validate_formulas`。有授权的单份历史 xlsx 时用 `sheetflow_compare_reference`，分文件时 previewIndex 从零开始。该工具检查单元格类型和值，使用历史公式缓存，最多展示 100 项差异，不核对样式。按坐标修正，无法推导的字段列为待补项，禁止照抄历史结果充当来源。用户需要样本时才调用 `sheetflow_export_sample`，将返回的 base64 解码为 xlsx，样本流水号不用于正式交付。

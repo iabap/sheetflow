@@ -46,7 +46,7 @@ public final class SourceReferences {
     }
     Output output(Output o){return o==null?null:new Output(o.sheet(),input(o.input()),columns(o.columns()));}
     FlowLayout.Binding binding(FlowLayout.Binding b){
-        return b==null?null:new FlowLayout.Binding(b.sheet(),b.cell(),input(b.input()),field(b.field()),b.mode());
+        return b==null?null:new FlowLayout.Binding(b.sheet(),b.cell(),input(b.input()),field(b.field()),b.mode(),b.endRow(),b.subtotalRow(),b.replaceFormula());
     }
     FlowBatch.Split split(FlowBatch.Split s){
         if(s==null)return null;

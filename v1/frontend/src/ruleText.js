@@ -104,7 +104,10 @@ function stepText(s,plan){
     case 'select':return columns(title,input,s.metrics)
     case 'subtotal':return show(title,'按'+keys.map(field).join(' → ')+'逐层小计',from,
       '每层只对原始明细的'+fields(match)+'求和，小计文字写入'+col+'。')
-    case 'ledger':return show(title,group+'，逐笔累计'+col+'并加小计',from,allKeys,
+    case 'ledger':
+      if(s.fn==='columns')return show(title,group+'，逐笔计算余额并加小计',from,allKeys,
+        '借方取'+col+'，贷方取'+field(match[0])+'。保留负数，空白按零处理。余额等于上笔余额加借方减贷方。')
+      return show(title,group+'，逐笔累计'+col+'并加小计',from,allKeys,
       '按原顺序把非负数记入借方，负数取绝对值记入贷方。滚动余额为累计借方减去累计贷方。',
       '每组末尾新增一行，小计文字写入'+field(s.arg)+'。')
     case 'reconcile':return show(title,'清理流水后按客户和合同匹配，按'+field(match[2])+'分配',

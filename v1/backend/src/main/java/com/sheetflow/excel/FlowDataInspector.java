@@ -151,7 +151,7 @@ public final class FlowDataInspector {
                 }
                 case "sort" -> fields.add(step.field());
                 case "join","dedup" -> fields.addAll(step.keys());
-                case "ledger","reconcile" -> {fields.addAll(step.keys());fields.add(step.field());fields.add(step.arg());}
+                case "ledger","reconcile" -> {fields.addAll(step.keys());fields.add(step.field());fields.add(step.arg());if("ledger".equals(step.op())&&"columns".equals(step.fn())&&step.match()!=null)fields.addAll(step.match());}
                 case "subtotal" -> {fields.addAll(step.keys());fields.add(step.field());fields.addAll(step.match());}
                 case "group" -> {
                     fields.addAll(step.keys());
@@ -270,7 +270,7 @@ public final class FlowDataInspector {
                     }
                     case "group" -> step.metrics().stream().filter(c->!Set.of("first","count").contains(c.fn()))
                             .forEach(c->numeric.add(c.field()));
-                    case "ledger","reconcile" -> numeric.add(step.field());
+                    case "ledger","reconcile" -> {numeric.add(step.field());if("ledger".equals(step.op())&&"columns".equals(step.fn())&&step.match()!=null)numeric.addAll(step.match());}
                 }
                 for(String field:numeric)engine.invalidNumber(step.input(),field).ifPresent(o->
                     add("error","数值列为空或格式错误",step.name()+" · "+o.file()+" · 第 "+o.row()+" 行",

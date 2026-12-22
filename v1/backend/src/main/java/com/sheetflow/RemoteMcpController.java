@@ -58,6 +58,11 @@ class RemoteMcpController {
                 "file draftId sourceIndex fileIndex sheetIndex header includeGrid startRow rowCount");
         tool("inspect_layout","解析 xlsx 版式，传 file 或本人 draftId","code","file draftId");
         String files="draftId sourceFiles layoutFile";
+        tool("analyze_regions","识别版式候选明细区、小计、合计和可疑公式，传 file 或 draftId","code","file draftId");
+        tool("render_preview","按实际导出逻辑渲染一个工作簿，返回前 100 行","code plan",files+" previewIndex");
+        tool("validate_formulas","重算成品公式，检查引用和简单合计范围，非完整业务审计","code plan",files+" previewIndex");
+        tool("compare_reference","与单份历史 xlsx 的缓存值逐格对比，返回前 100 处差异及总数","code plan",files+" previewIndex referenceFile");
+        tool("export_sample","导出一份样本 xlsx 的 base64，最多 2 MiB，不占用正式流水号","code plan",files+" previewIndex");
         tool("dry_run","用本人草稿或按来源分组的小文件试算。检查 ok 和 audit","code plan",files+" previewIndex");
         tool("sync_draft","新建个人草稿，传 draftId 则更新本人草稿。保留未替换的文件，有源文件时强制试算。检查 verified",
                 "code title plan",files+" description visibility referenceFile");
@@ -181,6 +186,7 @@ class RemoteMcpController {
             case "sheetflow_inspect_source":return api.inspect(actor,code,inspectFile(actor,code,a,false),
                     a.has("sheetIndex")?a.get("sheetIndex").asInt():null,a.has("header")?a.get("header").asInt():null,
                     a.path("includeGrid").asBoolean(),a.path("startRow").asInt(1),a.path("rowCount").asInt(15));
+            case "sheetflow_analyze_regions":return api.regions(actor,code,inspectFile(actor,code,a,true));
             case "sheetflow_inspect_layout":return api.layout(actor,code,inspectFile(actor,code,a,true));
         }
         var parts=new LinkedMultiValueMap<String,MultipartFile>();
@@ -198,6 +204,16 @@ class RemoteMcpController {
         }
         if(a.has("layoutFile"))parts.add("layout",inline("layout",a.get("layoutFile")));
         if(a.has("referenceFile"))parts.add("reference",inline("reference",a.get("referenceFile")));
+        if(!name.equals("sheetflow_sync_draft")&&!name.equals("sheetflow_dry_run")){
+            if(id!=null){
+                var draft=drafts.get(actor,code,id);
+                api.retain(actor,draft,count,parts);
+                var ref=draft.files().reference();
+                if(name.equals("sheetflow_compare_reference")&&!parts.containsKey("reference")&&ref!=null)
+                    parts.add("reference",drafts.lookup(actor,code,id).file("reference","reference",ref.key()));
+            }
+            return api.review(actor,code,plan.toString(),name.substring("sheetflow_".length()),a.path("previewIndex").asInt(),parts);
+        }
         if(name.equals("sheetflow_dry_run")){
             if(id!=null)api.retain(actor,drafts.get(actor,code,id),count,parts);
             return api.dryRun(actor,code,plan.toString(),a.path("previewIndex").asInt(),parts);

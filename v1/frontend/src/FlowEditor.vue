@@ -73,10 +73,13 @@ function addCol(){
     <label>排序方式<select v-model="item.fn"><option v-for="f in ['numDesc','numAsc','asc','desc']" :key="f" :value="f">{{functions[f]}}</option></select></label>
   </div>
   <div v-if="item.op==='ledger'" class="grid second">
-    <label>带正负号的金额列<input list="left-fields" v-model="item.field"></label>
+    <label>借贷方式<select :value="item.fn==='columns'?'columns':'signed'" @change="item.fn=$event.target.value;item.match=item.fn==='columns'?['']:[]"><option value="signed">按金额正负</option><option value="columns">独立借贷列（保留红冲）</option></select></label>
+    <label>{{item.fn==='columns'?'借方金额列':'带正负号的金额列'}}<input list="left-fields" v-model="item.field"></label>
+    <label v-if="item.fn==='columns'">贷方金额列<input list="left-fields" :value="item.match?.[0]" @input="item.match=[$event.target.value]"></label>
+    <label>小计后缀<input v-model="item.as" placeholder="例如 合同应收小计"></label>
     <label>摘要列<input list="left-fields" v-model="item.arg"></label>
   </div>
-  <p v-if="item.op==='ledger'">按上一张表的顺序累计，正数记借方、负数记贷方。小计显示在每组末尾，请用原始金额核对净额。</p>
+  <p v-if="item.op==='ledger'">按上一张表的顺序累计，{{item.fn==='columns'?'按借方减贷方，空白按零处理，保留原列负数。':'正数记借方、负数记贷方。'}}小计显示在每组末尾，请用原始金额核对净额。</p>
   <template v-if="item.op==='reconcile'">
     <p v-if="!item.right||item.input===item.right" class="caution">请选择两张不同的表，一张提供流水，另一张提供合同和分组。</p>
     <h3>清理流水</h3>

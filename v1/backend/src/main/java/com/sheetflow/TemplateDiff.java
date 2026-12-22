@@ -18,7 +18,9 @@ record TemplateDiff(long fromId,long toId,int fromRevision,int toRevision,String
                 changes(a.sources(),b.sources(),Source::name,s->text(s.sheet(),"第一张表")+" · 第 "+s.header()+" 行表头"),
                 changes(a.steps(),b.steps(),Step::name,TemplateDiff::step),
                 changes(a.outputs(),b.outputs(),Output::sheet,o->o.input()+" · "+text(columns(o.columns()),"全部字段")),
-                changes(a.bindings(),b.bindings(),v->v.sheet()+"!"+v.cell(),v->join(label(v.mode()),v.input(),v.field())),
+                changes(a.bindings(),b.bindings(),v->v.sheet()+"!"+v.cell(),v->join(label(v.mode()),v.input(),v.field(),
+                        v.endRow()==null?null:"整行替换至 "+v.endRow(),v.subtotalRow()==null?null:"小计样式 "+v.subtotalRow(),
+                        v.replaceFormula()?"覆盖公式":null)),
                 new SplitChange(status(a.split(),b.split()),splitSummary(a.split()),splitSummary(b.split())));
     }
     private static String status(Object a,Object b){

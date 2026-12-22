@@ -130,7 +130,13 @@ public final class TrialAudit {
             engine.checkCancelled();
             switch(step.op()){
                 case "reconcile" -> {var check=engine.cleanupChecks.get(step.name());if(check!=null)checks.add(check);}
-                case "ledger" -> aggregate(engine,step,step.field(),"滚动余额",checks,warnings);
+                case "ledger" -> {
+                    if("columns".equals(step.fn())){
+                        aggregate(engine,step,step.field(),"借方",checks,warnings);
+                        aggregate(engine,step,step.match().get(0),"贷方",checks,warnings);
+                    }
+                    aggregate(engine,step,step.field(),"滚动余额",checks,warnings);
+                }
                 case "subtotal" -> step.match().forEach(f->aggregate(engine,step,f,f,checks,warnings));
                 case "group" -> step.metrics().stream().filter(c->"sum".equals(c.fn()))
                         .forEach(c->aggregate(engine,step,c.field(),c.as(),checks,warnings));
@@ -170,7 +176,13 @@ public final class TrialAudit {
                 warnings.add("「"+step.name()+"」的输入已含小计，无法独立核对明细金额。");
                 return;
             }
-            sums.merge(key(row,step.keys()),engine.decimal(row.values().get(field),field),BigDecimal::add);
+            boolean separate="ledger".equals(step.op())&&"columns".equals(step.fn());
+            var value=separate&&FlowEngine.display(row.values().get(field)).isBlank()?BigDecimal.ZERO:engine.decimal(row.values().get(field),field);
+            if("ledger".equals(step.op())&&"columns".equals(step.fn())&&"滚动余额".equals(result)){
+                String credit=step.match().get(0);
+                if(!FlowEngine.display(row.values().get(credit)).isBlank())value=value.subtract(engine.decimal(row.values().get(credit),credit));
+            }
+            sums.merge(key(row,step.keys()),value,BigDecimal::add);
         }
         var totals=new Totals();
         for(var row:engine.auditTable(step.name()).rows()){

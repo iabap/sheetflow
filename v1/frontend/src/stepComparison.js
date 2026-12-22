@@ -38,7 +38,7 @@ export function upstreamRows(step,stages,row,inputName=step.input){
       // The engine preserves movement order within each group. Only its
       // subtotal row has no signed amount, and it does not consume an input.
       const n=output.rows.slice(0,row).filter((_,i)=>keys.every(key=>valueAt(output,i,key)===valueAt(output,row,key))).length
-      if(valueAt(output,row,step.field)==='')return indexes.length===n?indexes:[]
+      if(step.fn==='columns'?indexes.length===n:valueAt(output,row,step.field)==='')return indexes.length===n?indexes:[]
       return indexes[n]===undefined?[]:[indexes[n]]
     }
     // A join may repeat either table. Only a unique key on a complete
@@ -82,9 +82,11 @@ export function calculation(step,input,output,row){
   if(step.op==='ledger'){
     const part=label=>({label,value:amount(valueAt(output,row,label))})
     const value=part('滚动余额').value
-    if(valueAt(output,row,step.field)==='')return {terms:[part('借方'),part('贷方')],operator:'−',equals:'=',label:'本组余额',value}
+    const subtotal=step.fn==='columns'?valueAt(output,row,step.arg)===valueAt(output,row,step.keys.at(-1))+(step.as||' 小计'):valueAt(output,row,step.field)===''
+    if(subtotal)return {terms:[part('借方'),part('贷方')],operator:'−',equals:'=',label:'本组余额',value}
     const continuation=row>0&&step.keys.every(k=>valueAt(output,row-1,k)===valueAt(output,row,k))
     const previous=continuation?valueAt(output,row-1,'滚动余额'):'0'
+    if(step.fn==='columns')return {terms:[{label:'上笔余额',value:amount(previous)},{...part('借方'),field:step.field,operator:'+'},{...part('贷方'),field:step.match[0],operator:'−'}],equals:'=',label:'滚动余额',value}
     const credit=valueAt(output,row,'贷方')!==''
     const terms=[{label:'上笔余额',value:amount(previous)},{...part(credit?'贷方':'借方'),field:step.field}]
     return {terms,operator:credit?'−':'+',equals:'=',label:'滚动余额',value}

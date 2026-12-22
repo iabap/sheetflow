@@ -75,7 +75,7 @@ function metricValue(metric,i,result=false){
     <div v-if="math" class="math" :aria-label="'第 '+(row+1)+' 行计算过程'">
       <small>第 {{row+1}} 行{{step.op==='if'?' · 判断条件':''}}</small>
       <template v-for="(t,i) in math.terms" :key="i">
-        <span v-if="i">{{math.operator||'、'}}</span>
+        <span v-if="i">{{t.operator||math.operator||'、'}}</span>
         <button v-if="t.field" class="operand" :title="'查看「'+input.name+'」中的'+t.field"
           :aria-label="'查看上游 '+input.name+' 第 '+(matches[0]+1)+' 行 · '+t.label+' '+(t.value||'空')"
           @click="emit('follow',step.input,matches[0],t.field)">

@@ -55,7 +55,7 @@ test('stdio handshake, all tools, multipart files and recoverable errors',{timeo
   assert.equal((await rpc('initialize',{protocolVersion:'2024-11-05'})).protocolVersion,'2024-11-05')
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual(await rpc('ping'),{})
-  assert.equal((await rpc('tools/list')).tools.length,7)
+  assert.equal((await rpc('tools/list')).tools.length,12)
   assert.deepEqual(await success('get_schema'),{ok:true})
   await success('inspect_source',{filePath:csv,includeGrid:true,sheetIndex:0,header:1,rowCount:8,startRow:3})
   const source=requests.at(-1).data
@@ -75,6 +75,13 @@ test('stdio handshake, all tools, multipart files and recoverable errors',{timeo
   assert.deepEqual(trial.getAll('source0').map(f=>f.name),['data.csv','book.xlsx'])
   assert.equal(trial.get('source1').name,'data.csv')
   assert.equal(trial.get('previewIndex'),'0')
+  await success('analyze_regions',{filePath:xlsx})
+  assert.equal(requests.at(-1).url,'/api/mcp/analyze-regions')
+  for(const action of ['render_preview','validate_formulas','export_sample','compare_reference']){
+    await success(action,{...files,...(action==='compare_reference'?{referenceFile:xlsx}:{})})
+    assert.equal(requests.at(-1).url,'/api/mcp/review')
+    assert.equal(requests.at(-1).data.get('action'),action)
+  }
   const saved=await success('sync_draft',{...files,referenceFile:xlsx,title:'同步',verify:false,retainExisting:true})
   assert.equal(saved.url,base+'/#studio?code=DEMO&draft=id')
   assert.equal(requests.at(-1).data.get('verify'),'false')
@@ -82,13 +89,13 @@ test('stdio handshake, all tools, multipart files and recoverable errors',{timeo
   assert.equal(requests.at(-1).data.get('title'),'同步')
   await success('list_templates')
   await success('get_template',{code:'A+B',id:3})
-  assert.deepEqual(requests.map(r=>r.url),['schema','inspect-source','inspect-layout','dry-run','sync-draft',
+  assert.deepEqual(requests.map(r=>r.url),['schema','inspect-source','inspect-layout','dry-run','analyze-regions','review','review','review','review','sync-draft',
     'templates?code=DEMO','templates/3?code=A%2BB'].map(p=>'/api/mcp/'+p))
   assert.ok(requests.every(r=>r.auth==='Bearer sf_pat_test'))
   for(const filePath of [join(dir,'missing.xlsx'),csv]){
     assert.equal((await tool('inspect_layout',{filePath})).isError,true)
   }
-  assert.equal(requests.length,7)
+  assert.equal(requests.length,12)
   status=401
   const error=await tool('get_schema')
   assert.equal(error.isError,true)

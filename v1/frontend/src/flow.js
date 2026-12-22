@@ -274,7 +274,7 @@ export function projectedFields(plan,fields,proposal){
     if(!left)continue
     let names=left
     if(['calc','if','formula','reconcile'].includes(s.op))names=[...left,s.as]
-    if(s.op==='ledger')names=[...left,'借方','贷方','滚动余额']
+    if(s.op==='ledger')names=[...new Set([...left,'借方','贷方','滚动余额'])]
     if(s.op==='select'&&s.metrics?.length)names=s.metrics.map(c=>c.as||c.field)
     if(s.op==='pivot')names=fields[s.name]||[...(s.keys||[])]
     if(s.op==='unpivot')names=[...(s.keys||[]),s.field?.trim()||'项目',s.as?.trim()||'数值']
@@ -428,7 +428,7 @@ export function bindingProblem(book,b,automatic=false){
   if(!target)return '位置不在可标注范围内'
   const value=target.text.trim()
   const row=Number(b.cell.match(/\d+/)[0])-1
-  if(value.startsWith('='))return '此处已有公式，请选择空白格'
+  if(value.startsWith('=')&&(automatic||!b.replaceFormula))return '此处已有公式，请选择空白格'
   if(automatic&&value&&!placeholder(value))return '此处已有内容，如需替换请手动标注'
   if(automatic&&b.mode==='sum'){
     const column=b.cell.match(/^[A-Z]+/)[0]
@@ -455,6 +455,7 @@ export function description(s){
   if(s.op==='unpivot')return s.input+' 逆透视 '+(s.match||[]).join('、')+' → '+(s.field||'项目')+'、'+(s.as||'数值')+'，'+(fn||functions.nonEmpty)
   if(s.op==='subtotal')return s.input+' 按 '+s.keys?.join(' → ')+' 逐层小计 '+s.match?.join('、')
   if(s.op==='reconcile')return s.input+' 清理零净额重分类、清账、空摘要凭证组、反记账对与提前开票税金调整，按 '+s.keys.slice(0,2).join('、')+' 匹配 '+s.right+' 的 '+s.match.slice(0,2).join('、')+'，将 '+s.match[2]+' 写入 '+s.as+(s.fn==='fallback'?'。整组无匹配时取该客户全部有效流水，可能跨组重复':'。仅保留匹配的流水')
+  if(s.op==='ledger'&&s.fn==='columns')return s.input+' 按 '+(s.keys||[]).join('、')+' 逐笔累计借方「'+s.field+'」减贷方「'+(s.match?.[0]||'')+'」，保留红冲并分组小计'
   if(s.op==='ledger')return s.input+' 按 '+(s.keys||[]).join('、')+' 逐笔累计「'+s.field+'」，正数记借方、负数记贷方，每组末尾加小计'
   if(s.op==='dedup')return s.input+' 按 '+(s.keys||[]).join('、')+' 去重，'+(s.fn==='first'?'保留首行':fn)
   if(s.op==='group')return s.input+' 按 '+(s.keys?.join('、')||'全表')+' 汇总 '+s.metrics?.map(c=>(c.field||'行')+functions[c.fn]+' → '+c.as).join('，')

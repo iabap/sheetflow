@@ -23,6 +23,11 @@ const tools = [
     {code,filePath:text,sheetIndex:integer(0),header:{...integer(1),maximum:100},includeGrid:bool,
       startRow:{...integer(1),maximum:50},rowCount:{...integer(1),maximum:25}},['filePath']),
   tool('inspect_layout','上传并检查本地 xlsx 版式',{code,filePath:text},['filePath']),
+  tool('analyze_regions','识别候选明细区、小计、合计和可疑公式',{code,filePath:text},['filePath']),
+  tool('render_preview','真实渲染一份样本，返回前 100 行',{...inputs,previewIndex:integer(0)},['plan']),
+  tool('validate_formulas','重算样本，检查错误与简单合计漏算风险',{...inputs,previewIndex:integer(0)},['plan']),
+  tool('compare_reference','与单份历史 xlsx 逐格比较缓存值，返回前 100 处差异',{...inputs,previewIndex:integer(0),referenceFile:text},['plan','referenceFile']),
+  tool('export_sample','导出一份样本 xlsx 的 base64，最多 2 MiB，不占正式流水号',{...inputs,previewIndex:integer(0)},['plan']),
   tool('dry_run','上传文件试算，查看 ok、error、样本及核对报告，不保存',{...inputs,previewIndex:integer(0)},['plan']),
   tool('sync_draft','新建或更新个人草稿，默认保留未替换的文件并在有数据时试算。返回 Studio 链接',
     {...inputs,title:{...text,minLength:1,maxLength:80},description:{...text,maxLength:400},draftId:text,referenceFile:text,
@@ -76,9 +81,9 @@ async function call(name,args){
     await attach(form,'file',args.filePath,'source')
     return api('inspect-source',form)
   }
-  if(name==='sheetflow_inspect_layout'){
+  if(name==='sheetflow_inspect_layout'||name==='sheetflow_analyze_regions'){
     await attach(form,'layout',args.filePath,'layout')
-    return api('inspect-layout',form)
+    return api(name==='sheetflow_analyze_regions'?'analyze-regions':'inspect-layout',form)
   }
   form.set('plan',JSON.stringify(args.plan))
   const groups=args.sourceFiles??[]
@@ -92,6 +97,10 @@ async function call(name,args){
   if(args.layoutFile)await attach(form,'layout',args.layoutFile,'layout')
   if(name==='sheetflow_dry_run')return api('dry-run',form)
   if(args.referenceFile)await attach(form,'reference',args.referenceFile,'reference')
+  if(name!=='sheetflow_sync_draft'){
+    form.set('action',name.slice('sheetflow_'.length))
+    return api('review',form)
+  }
   const saved=await api('sync-draft',form)
   if(saved.url)saved.url=base+saved.url
   return saved

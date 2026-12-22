@@ -188,7 +188,7 @@ class McpIntegrationTest extends PlatformTest {
         mvc.perform(post(MCP+"rpc").header("Authorization",auth).contentType("application/json")
                 .content(json.writeValueAsBytes(Map.of("jsonrpc","2.0","method","notifications/initialized"))))
                 .andExpect(status().isAccepted()).andExpect(content().string(""));
-        assertEquals(9,call(auth,rpc("tools/list",Map.of())).at("/result/tools").size());
+        assertEquals(14,call(auth,rpc("tools/list",Map.of())).at("/result/tools").size());
         assertEquals(17,remote(auth,"get_schema",Map.of()).path("operators").size());
         assertEquals(-32602,call(auth,rpc("tools/call",Map.of("name","sheetflow_inspect_source",
                 "arguments",Map.of("code","DEMO","filePath","/local.xlsx")))).at("/error/code").asInt());
@@ -208,6 +208,17 @@ class McpIntegrationTest extends PlatformTest {
         assertEquals("示例",remote(auth,"inspect_source",ref).at("/sheets/0/sheet").asText());
         assertTrue(remote(auth,"dry_run",Map.of("code","DEMO","draftId",id,"plan",plan)).path("ok").asBoolean());
         assertTrue(remote(auth,"sync_draft",Map.of("code","DEMO","title","更新","draftId",id,"plan",plan)).path("verified").asBoolean());
+        var sample=Map.of("code","DEMO","draftId",id,"plan",plan);
+        var exported=remote(auth,"export_sample",sample);
+        assertTrue(exported.path("previewOnly").asBoolean());
+        assertEquals("结果",remote(auth,"render_preview",sample).at("/sheets/0/name").asText());
+        assertEquals(0,remote(auth,"validate_formulas",sample).get("issueCount").asInt());
+        var compare=new HashMap<String,Object>(sample);
+        compare.put("referenceFile",Map.of("name","history.xlsx","base64",exported.get("base64")));
+        assertTrue(remote(auth,"compare_reference",compare).get("valuesMatch").asBoolean());
+        var layout=file(session,"layout");
+        var data=Map.of("name","layout.xlsx","base64",Base64.getEncoder().encodeToString(layout.getBytes()));
+        assertTrue(remote(auth,"analyze_regions",Map.of("code","DEMO","file",data)).has("candidates"));
         var other=bearer(create(session,"rpc-other","DESIGNER"));
         var denied=call(other,rpc("tools/call",Map.of("name","sheetflow_get_draft","arguments",ref)));
         assertTrue(denied.at("/result/isError").asBoolean());

@@ -30,7 +30,7 @@ final class McpProtocol {
         entry("append","纵向追加列名相同的 right"),
         entry("subtotal","keys 为 1–8 层分组列，match 为求和列，field 为小计标签所在列"),
         entry("reconcile","right 为底稿。keys 依次为流水的客户、合同、科目、凭证类型、凭证编号、凭证日期、反记账，match 依次为底稿的客户、合同、分组。field 为金额列，arg 为摘要列，as 为新分组列，fn 为 matched/fallback"),
-        entry("ledger","keys 分组，field 为带符号金额列，arg 为摘要列，按输入顺序生成借方、贷方、滚动余额和小计"));
+        entry("ledger","keys 分组，arg 为摘要列，field 为带符号金额；fn=columns 时 field 为借方列、match=[贷方列]，保留红冲，空白按零计算。as 指定小计后缀。按输入顺序生成借方、贷方、滚动余额和小计"));
     private static final Map<String,String> TEXT=Map.of("type","string");
     private static Map<String,Object> array(Object items,int min,int max){
         return Map.of("type","array","items",items,"minItems",min,"maxItems",max);
@@ -49,7 +49,10 @@ final class McpProtocol {
                 entry("as",TEXT),entry("yes",TEXT),entry("no",TEXT)),"name","op","input");
         var output=object(Map.of("sheet",TEXT,"input",TEXT,"columns",columns),"sheet","input");
         var binding=object(Map.of("sheet",TEXT,"cell",Map.of("type","string","description","原版式坐标，例如 B3，前 100 行、64 列"),
-                "input",TEXT,"field",TEXT,"mode",Map.of("enum",MODES)),"sheet","cell","mode");
+                "input",TEXT,"field",TEXT,"mode",Map.of("enum",MODES),
+                "endRow",Map.of("type","integer","minimum",1,"description","rows 可选，整行替换至原模板第几行（含），同一行标一次即可"),
+                "subtotalRow",Map.of("type","integer","minimum",1,"description","替换区内的小计样式行，须与 endRow 同时提供"),
+                "replaceFormula",Map.of("type","boolean","description","仅在确认覆盖时为 true，使用绑定值替代该格公式")),"sheet","cell","mode");
         var split=object(Map.of("input",TEXT,"field",TEXT,"keys",Map.of("type","object","additionalProperties",TEXT),
                 "pattern",Map.of("type","string","description","如 {序号}_{分组}_{客户}，可用 {流水号}"),
                 "serialRule",TEXT),"input","field");

@@ -85,6 +85,52 @@ class McpController {
         try{return FlowLayout.inspect(layout.getBytes());}
         catch(IOException|RuntimeException e){throw new IllegalArgumentException("无法读取版式，请使用普通 .xlsx 文件");}
     }
+    @PostMapping("/analyze-regions")
+    Object regions(Authentication actor,@RequestParam String code,@RequestParam MultipartFile layout)throws IOException{
+        access.requirePublisher(actor,code);
+        FlowFileStore.validate("layout",layout);
+        return RenderReview.analyze(new FlowLayout(layout.getBytes()).clean());
+    }
+
+    @PostMapping("/review")
+    Object review(Authentication actor,@RequestParam String code,@RequestParam String plan,@RequestParam String action,
+                  @RequestParam(defaultValue="0") int previewIndex,@RequestParam MultiValueMap<String,MultipartFile> files)throws IOException{
+        access.requirePublisher(actor,code);
+        check(previewIndex>=0,"预览文件序号不能为负数");
+        var config=parse(plan).plan();
+        var engine=new FlowEngine();
+        var inputs=new LinkedMultiValueMap<String,MultipartFile>(files);
+        inputs.remove("reference");
+        var result=engine.run(config,FlowController.uploads(config,inputs));
+        check(result.error()==null,result.error());
+        var template=FlowController.layout(files,config);
+        byte[] bytes;
+        if(config.split()!=null){
+            var batch=new FlowBatch(engine,config,template,n->config.activeRule()==null?List.of():serials.preview(config.activeRule(),n));
+            check(previewIndex<batch.size(),"请选择有效的分文件序号");
+            bytes=batch.workbook(previewIndex);
+        }else{
+            check(previewIndex==0,"单文件预览序号必须为 0");
+            if(config.activeRule()!=null)engine.serial(serials.preview(config.activeRule(),1).get(0));
+            bytes=template==null?engine.export():template.fill(engine,config.bindings());
+        }
+        return switch(action){
+            case "render_preview" -> RenderReview.preview(bytes);
+            case "validate_formulas" -> RenderReview.analyze(bytes);
+            case "compare_reference" -> {
+                var ref=files.getFirst("reference");
+                check(ref!=null&&ref.getSize()<=20L*1024*1024&&Objects.toString(ref.getOriginalFilename(),"").toLowerCase(Locale.ROOT).endsWith(".xlsx"),
+                        "请选择对应的单份历史成品 xlsx（最多 20 MB）");
+                yield RenderReview.compare(bytes,ref.getBytes());
+            }
+            case "export_sample" -> {
+                check(bytes.length<=2*1024*1024,"样本超过 2 MiB，请在网页导出");
+                yield Map.of("filename","sample.xlsx","base64",Base64.getEncoder().encodeToString(bytes),"previewOnly",true);
+            }
+            default -> throw new IllegalArgumentException("未知的成品检查方式");
+        };
+    }
+
     private McpProtocol.Parsed parse(String text){
         var parsed=McpProtocol.parse(json,text);
         var plan=parsed.plan();

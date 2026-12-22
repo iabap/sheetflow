@@ -91,3 +91,16 @@ test('ledger follows noncontiguous movements through subtotal insertion and rese
   assert.equal(calculation(step,input,output,2).label,'本组余额')
   assert.equal(calculation(step,input,output,3).terms[0].value,'0')
 })
+
+test('separate debit and credit keep credit-only rows and negative sales distinct from totals',()=>{
+  const step={name:'流水',input:'原表',op:'ledger',keys:['合同'],field:'销售',match:['回款'],fn:'columns',arg:'摘要'}
+  const fields=['合同','销售','回款','摘要']
+  const input=sample('原表',fields,[line(['A','-30','','红冲'],2),line(['A','','20','收款'],3)])
+  const output=sample('流水',[...fields,'借方','贷方','滚动余额'],[
+    line(['A','-30','','红冲','-30','','-30'],2),line(['A','','20','收款','','20','-50'],3),
+    line(['A','','','A 小计','-30','20','-50'],2,3)])
+  assert.deepEqual(upstreamRows(step,[input,output],1),[1])
+  assert.deepEqual(upstreamRows(step,[input,output],2),[0,1])
+  assert.equal(calculation(step,input,output,1).terms[2].field,'回款')
+  assert.equal(calculation(step,input,output,2).label,'本组余额')
+})

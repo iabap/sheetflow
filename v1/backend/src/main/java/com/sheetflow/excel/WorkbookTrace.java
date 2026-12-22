@@ -48,11 +48,13 @@ public final class WorkbookTrace {
     private void bindings(String sheet,List<FlowLayout.Binding> bindings){
         var marks=bindings.stream().filter(b->sheet.equalsIgnoreCase(b.sheet())&&!"serial".equals(b.mode())).toList();
         var counts=new TreeMap<Integer,Integer>();
+        var regions=new TreeMap<Integer,FlowLayout.Binding>();
+        for(var b:marks)if(b.endRow()!=null)regions.put(new CellAddress(b.cell()).getRow(),b);
         for(var b:marks)if("rows".equals(b.mode()))
             counts.put(new CellAddress(b.cell()).getRow(),selected.auditTable(b.input()).rows().size());
         for(var b:marks){
             var at=new CellAddress(b.cell());
-            int row=FlowLayout.expandedRow(at.getRow(),counts);
+            int row=FlowLayout.placedRow(at.getRow(),counts,regions);
             String start=new CellAddress(row,at.getColumn()).formatAsString();
             add(sheet,b.cell(),start,b.input(),b.mode(),b.field());
         }

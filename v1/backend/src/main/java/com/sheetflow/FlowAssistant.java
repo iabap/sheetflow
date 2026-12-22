@@ -36,7 +36,7 @@ class FlowAssistant {
         sort: field 为排序列，fn 为 numAsc 数值升序、numDesc 数值降序、asc 文本升序或 desc 文本降序。
         dedup: keys 为去重依据的列名数组，fn 为 first 保留首行或 last 保留末行。
         ledger: 必须填写 keys、field、arg。按 keys 分组按输入顺序逐笔累计，field 为带正负号的金额列，arg 为用户指定写入小计的摘要列名，不能省略。
-        正数借方，负数贷方。自动新增三列“借方”、“贷方”、“滚动余额”和组末小计。标注这些列时，input 用 ledger 步骤名，field 必须分别写“借方”、“贷方”、“滚动余额”，切勿重复使用原金额列。净额请对流水小计前、已完成筛选的表求和。
+        默认正数借方，负数贷方。需要保留红冲方向时用 fn=columns，field 为借方列、match=[贷方列]，两列空白按零，保留各自符号；as 可指定小计后缀。自动新增三列“借方”、“贷方”、“滚动余额”和组末小计。标注这些列时，input 用 ledger 步骤名，field 必须分别写“借方”、“贷方”、“滚动余额”，切勿重复使用原金额列。净额请对流水小计前、已完成筛选的表求和。
         filter: field 为左列，fn=eq/ne/in/notIn/contains/notEmpty/empty/gt/gte/lt/lte。in 属于任一值，notIn 不属于任一值，arg 用英文或中文逗号分隔多个值。arg 必须是字符串。比较常量时 constant:true，否则 arg 为另一列名，constant:false。
         calc: 必须给出 field 和 arg 两个操作数，arg 为另一列名或 constant:true 时的固定值。fn 只允许 add/sub/mul/div/concat/coalesce，as 为新增列名。条件表达式可用 formula。
         if: 同 filter 加上 as、yes、no，yes 和 no 均为文字。

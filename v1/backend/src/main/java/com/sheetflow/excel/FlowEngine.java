@@ -492,8 +492,16 @@ public final class FlowEngine {
         distinct(s.keys).forEach(t::check);
         t.check(s.field);t.check(s.arg);
         require(!s.keys.contains(s.field)&&!s.keys.contains(s.arg)&&!s.field.equals(s.arg),"金额、摘要和分组列不能重复");
+        boolean separate="columns".equals(s.fn);
+        if(separate){
+            require(s.match!=null&&s.match.size()==1,"独立借贷模式需指定一列贷方金额");
+            t.check(s.match.get(0));
+            require(!s.match.get(0).equals(s.field)&&!s.match.get(0).equals(s.arg)&&!s.keys.contains(s.match.get(0)),"贷方列与其他列不能重复");
+        }
         var fields=new ArrayList<>(t.fields);
-        fields.addAll(List.of("借方","贷方","滚动余额"));
+        if(!separate||!"借方".equals(s.field))fields.add("借方");
+        if(!separate||!"贷方".equals(s.match.get(0)))fields.add("贷方");
+        fields.add("滚动余额");
         distinct(fields);
         var groups=new LinkedHashMap<List<String>,List<Data>>();
         for(var row:t.rows){
@@ -506,8 +514,15 @@ public final class FlowEngine {
             BigDecimal debit=BigDecimal.ZERO,credit=BigDecimal.ZERO;
             for(var line:group){
                 var values=new LinkedHashMap<>(line.values);
-                BigDecimal amount=decimal(values.get(s.field),s.field);
-                if(amount.signum()>=0){
+                BigDecimal amount=separate&&display(values.get(s.field)).isBlank()?BigDecimal.ZERO:decimal(values.get(s.field),s.field);
+                if(separate){
+                    String other=s.match.get(0);
+                    BigDecimal paid=display(values.get(other)).isBlank()?BigDecimal.ZERO:decimal(values.get(other),other);
+                    debit=debit.add(amount);
+                    credit=credit.add(paid);
+                    if(!display(values.get(s.field)).isBlank())values.put("借方",amount);
+                    if(!display(values.get(other)).isBlank())values.put("贷方",paid);
+                }else if(amount.signum()>=0){
                     debit=debit.add(amount);
                     values.put("借方",amount);
                 }else{
@@ -519,7 +534,7 @@ public final class FlowEngine {
             }
             var summary=new LinkedHashMap<String,Object>();
             for(String key:s.keys)summary.put(key,group.get(0).values.get(key));
-            summary.put(s.arg,display(summary.get(s.keys.get(s.keys.size()-1)))+" 小计");
+            summary.put(s.arg,display(summary.get(s.keys.get(s.keys.size()-1)))+(s.as==null||s.as.isBlank()?" 小计":s.as));
             summary.put("借方",debit);summary.put("贷方",credit);
             summary.put("滚动余额",debit.subtract(credit));
             result.add(derived(summary,group,true,null));
