@@ -146,7 +146,20 @@ final class DesignPlanner {
             }
         }
     }
+    private ObjectNode confirmedScope(){
+        if(!answered||grouping.hasCorrection()||groupConflict!=null||!context.path("previousIntent").isObject()
+                ||!"unknown".equals(context.at("/previousIntent/scope").asText()))return null;
+        var decision=context.at("/已确认口径/0");
+        if(!SCOPE_QUESTION.equals(decision.path("question").asText())
+                ||!"全部合并到一个 Excel 工作簿".equals(decision.path("answer").asText()))return null;
+        var prior=((ObjectNode)context.get("previousIntent")).deepCopy().put("scope","single");
+        try{DesignProtocol.check(prior,DesignProtocol.intent(true),"$");}
+        catch(Invalid incomplete){return null;}
+        return prior;
+    }
     private ObjectNode describe()throws IOException,InterruptedException,ExecutionException,Invalid{
+        var resolved=confirmedScope();
+        if(resolved!=null)return resolved;
         boolean specified=!context.path("mustFill").isEmpty()&&!context.path("onlyOutputs").isEmpty();
         boolean closed=answered||specified||singleHeader;
         var schema=singleHeader?DesignProtocol.headerIntent():DesignProtocol.intent(closed);
@@ -187,7 +200,12 @@ final class DesignPlanner {
         }
         if(facts.at("/evidence/referenceInference").isObject())instruction+=ExcelSkills.REFERENCE_RULES+(closed?"":ExcelSkills.REFERENCE_QUESTIONS);
         facts.withObject("/evidence").remove(List.of("possibleJoins","candidateRegions"));
-        var result=readIntent("理解输出目标和取数规则",instruction,providerSchema,schema,facts);
+        if(answered&&facts.has("previousIntent")){
+            instruction+="沿用 previousIntent 中已确定的目标和规则，只依据本次回答更新冲突或缺失的口径。";
+            facts.withObject("/evidence").remove(List.of("fieldMatches","candidateRegions","referenceStructure"));
+        }
+        var result=readIntent(facts.has("previousIntent")?"根据本次回答更新取数规则":"理解输出目标和取数规则",
+                instruction,providerSchema,schema,facts);
         if(grouping.hasCorrection()){
             var review=result.path("groupChange");
             groupKind=grouping.resolve(review);
@@ -234,10 +252,11 @@ final class DesignPlanner {
             case "保留一般加工" -> {if("reshape".equals(process))intent.put("process","rows");}
         }
     }
+    private static final String SCOPE_QUESTION="需要生成一个总工作簿，还是按某个字段分别导出多份文件？";
     private ObjectNode clarifyScope()throws IOException{
         var card=json.createObjectNode().put("mode","clarify").put("message","请确认输出文件范围，选择后即可继续生成方案。");
         var question=card.putArray("questions").addObject().put("id","q_scope").put("multi",false)
-                .put("question","需要生成一个总工作簿，还是按某个字段分别导出多份文件？");
+                .put("question",SCOPE_QUESTION);
         var options=question.putArray("options").add("全部合并到一个 Excel 工作簿");
         var candidates=new LinkedHashSet<String>();
         var fallback=new LinkedHashSet<String>();

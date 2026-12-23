@@ -437,6 +437,9 @@ class FlowAssistant {
     @FunctionalInterface interface Sink {
         void write(String event)throws IOException;
         default void saveProgress(ObjectNode progress)throws IOException{}
+        default AgentTools.Preparation prepared(){return null;}
+        default void remember(AgentTools.Preparation preparation){}
+        default JsonNode previousDesign(){return null;}
         default void restoreBudget(TokenBudget budget){}
         default Queue<String> notes(){return null;}
         default Map<String,Object> usage(){return Map.of();}
@@ -626,6 +629,8 @@ class FlowAssistant {
         var compiler=new DesignCompiler(json,session.ws,session.structure(),state.path("layout"),names,active.allowSampleRows());
         var context=compiler.targetCatalog(survey);
         context.set("evidence",observations);
+        if(state.path("forcePropose").asBoolean()&&!state.hasNonNull("checkpoint")&&sink.previousDesign() instanceof ObjectNode prior)
+            context.set("previousIntent",prior.deepCopy().retain("version","goal","scope","process","rules"));
         var sources=context.putObject("sources");
         int i=0;
         for(var s:session.profile().sources()){
@@ -688,6 +693,8 @@ class FlowAssistant {
         if(!supplement.isBlank())turns.add(supplement);
         String latest=clipped(decisions.path("latestSupplement"),2500);
         if(!latest.isBlank()&&supplement.endsWith("\n"+latest))supplement=latest;
+        if(!supplement.isBlank()&&"unknown".equals(context.at("/previousIntent/scope").asText()))
+            context.remove("previousIntent");
         var grouping=GroupingDecision.read(context,conflict,supplement,submitted?decisions.path("groupChoice").asText(""):"");
         if(conflict!=null&&conflict.has("repeat")){
             var main=conflict.get("countMatch");
@@ -974,26 +981,52 @@ class FlowAssistant {
         boolean python=state.path("pythonAnalysis").asBoolean()&&active.allowSampleRows()&&PythonAnalysis.enabled()
                 &&!state.hasNonNull("reviewQuestions")&&!state.hasNonNull("checkpoint");
         if(imported||ws.reference()!=null||python){
-            var profile=execute(session,"profile_sources","{}",trace,0,sink,deadline);
-            if(!profile.has("sources"))return json.createObjectNode().put("message","无法检查源表，请核对文件与表头行。草稿未修改。");
-            var survey=ws.layout()==null?null:await(session::survey,sink,deadline);
-            var reference=ws.reference()==null?null:execute(session,"inspect_layout_and_reference","{}",trace,0,sink,deadline).get("reference");
-            facts=observations(profile,survey,reference);
-            if(survey!=null){
-                var evidence=await(()->TemplateDesign.evidence(ws,session.profile(),survey),sink,deadline);
-                facts.set("fieldMatches",json.valueToTree(evidence.matches()));
-                if(evidence.truncated())facts.put("fieldMatchesTruncated",true);
-                if(!evidence.headerCombinations().isEmpty())facts.set("headerCombinations",json.valueToTree(evidence.headerCombinations()));
-            }
-            if(imported&&state.hasNonNull("designVersion")||ws.reference()!=null){
-                snapshot(sink,"核对各表行数、分组与关联关系",0,trace);
-                facts.set("analysis",ExcelAnalysis.describe(session.profile(),survey));
-                if(ws.reference()!=null&&ws.layout()!=null){
-                    if(session.referenceInference!=null)facts.set("referenceInference",session.referenceInference);
-                    else facts.putObject("referenceInference").put("partial",true);
+            TemplateDesign.Survey survey;
+            var prepared=sink.prepared();
+            boolean reuse=prepared!=null&&imported&&state.hasNonNull("designVersion")
+                    &&prepared.policy().equals(active.mask()==null?Set.of():active.mask().policy());
+            if(reuse){
+                session.restore(prepared);
+                facts=prepared.facts().deepCopy();
+                survey=prepared.survey();
+                var priorPython=facts.remove("pythonAnalysis");
+                boolean verified=priorPython!=null&&"一致".equals(priorPython.path("历史成品").asText());
+                if(priorPython!=null&&active.allowSampleRows()&&state.path("pythonAnalysis").asBoolean()){
+                    priorPython=((ObjectNode)priorPython).put("usage","上轮独立核算，仅供对照。与新回答冲突时按新回答处理，请勿硬编码。");
+                    facts.set("pythonAnalysis",priorPython);
+                    if(verified)session.pythonCheck=prepared.check();
+                    python=false;
                 }
+                String reused="沿用上轮源表和版式分析"+(ws.reference()!=null?"、成品比对":"")+
+                        (facts.has("pythonAnalysis")?"、Python 核算":"");
+                trace.add(new Trace(UUID.randomUUID().toString(),"resume","继续上轮任务",reused,"done",AgentOrchestrator.Phase.EXPLORE,0));
+                snapshot(sink,reused,0,trace);
+            }else{
+                var profile=execute(session,"profile_sources","{}",trace,0,sink,deadline);
+                if(!profile.has("sources"))return json.createObjectNode().put("message","无法检查源表，请核对文件与表头行。草稿未修改。");
+                survey=ws.layout()==null?null:await(session::survey,sink,deadline);
+                var reference=ws.reference()==null?null:execute(session,"inspect_layout_and_reference","{}",trace,0,sink,deadline).get("reference");
+                facts=observations(profile,survey,reference);
+                if(survey!=null){
+                    var evidence=await(()->TemplateDesign.evidence(ws,session.profile(),survey),sink,deadline);
+                    facts.set("fieldMatches",json.valueToTree(evidence.matches()));
+                    if(evidence.truncated())facts.put("fieldMatchesTruncated",true);
+                    if(!evidence.headerCombinations().isEmpty())facts.set("headerCombinations",json.valueToTree(evidence.headerCombinations()));
+                }
+                if(imported&&state.hasNonNull("designVersion")||ws.reference()!=null){
+                    snapshot(sink,"核对各表行数、分组与关联关系",0,trace);
+                    facts.set("analysis",ExcelAnalysis.describe(session.profile(),survey));
+                    if(ws.reference()!=null&&ws.layout()!=null){
+                        if(session.referenceInference!=null)facts.set("referenceInference",session.referenceInference);
+                        else facts.putObject("referenceInference").put("partial",true);
+                    }
+                }
+                if(imported&&state.hasNonNull("designVersion"))sink.remember(session.preparation(facts));
             }
-            if(python)analyzePython(session,active,facts,userRequest,state,sink,trace,deadline);
+            if(python){
+                analyzePython(session,active,facts,userRequest,state,sink,trace,deadline);
+                if(facts.has("pythonAnalysis")&&imported&&state.hasNonNull("designVersion"))sink.remember(session.preparation(facts));
+            }
             if(imported&&state.hasNonNull("designVersion"))return design(request,active,session,facts,survey,sink,trace,deadline);
         }
         var initial=prompt(request,facts);
@@ -1090,6 +1123,9 @@ class FlowAssistant {
             sink.restoreBudget(budget);
             budget.attach(sink.notes());
             Sink guarded=new Sink(){
+                public AgentTools.Preparation prepared(){return sink.prepared();}
+                public void remember(AgentTools.Preparation preparation){sink.remember(preparation);}
+                public JsonNode previousDesign(){return sink.previousDesign();}
                 public void saveProgress(ObjectNode progress)throws IOException{sink.saveProgress(progress);}
                 public Map<String,Object> usage(){return active.budget().snapshot();}
                 public void write(String chunk){

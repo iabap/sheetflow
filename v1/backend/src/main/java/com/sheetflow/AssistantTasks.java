@@ -25,6 +25,8 @@ class AssistantTasks {
     private final AgentWorkspaceService workspaces;
     private final FlowAssistant assistant;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private record Prepared(String workspace,JsonNode layout,JsonNode sources,long model,AgentTools.Preparation analysis,long expires){}
+    private final Map<String,Prepared> prepared=Collections.synchronizedMap(new LinkedHashMap<>());
     private final Map<String,Thread> running=new ConcurrentHashMap<>();
     private final Map<String,Queue<String>> notes=new ConcurrentHashMap<>();
 
@@ -39,6 +41,7 @@ class AssistantTasks {
     }
     @PreDestroy void stop(){worker.shutdownNow();}
     @Scheduled(fixedDelay=3600000) void expire(){
+        prepared.values().removeIf(value->value.expires()<System.nanoTime());
         db.update("DELETE FROM assistant_task WHERE status<>'running' AND updated_at<?",
                 Timestamp.from(Instant.now().minus(Duration.ofDays(7))));
     }
@@ -76,7 +79,25 @@ class AssistantTasks {
         running.put(id,Thread.currentThread());
         try{
             if(!"running".equals(db.queryForObject("SELECT status FROM assistant_task WHERE id=?",String.class,id)))return;
+            var state=request.path("state");
+            var previous=prepared.get(state.path("previousTask").asText());
+            boolean reuse=prior.has("status")&&previous!=null&&previous.expires()>System.nanoTime()
+                    &&previous.model()==state.path("modelId").asLong()&&previous.workspace().equals(workspace.id())&&previous.layout().equals(state.path("layout"))
+                    &&previous.sources().equals(state.at("/plan/sources"));
             assistant.stream(request,workspace,owner,new FlowAssistant.Sink(){
+                public JsonNode previousDesign(){return prior.at("/state/proposal/design");}
+                public AgentTools.Preparation prepared(){
+                    if(!reuse)return null;
+                    remember(previous.analysis());
+                    return previous.analysis();
+                }
+                public void remember(AgentTools.Preparation analysis){
+                    synchronized(prepared){
+                        if(prepared.size()>=8)prepared.remove(prepared.keySet().iterator().next());
+                        prepared.put(id,new Prepared(workspace.id(),state.path("layout"),state.at("/plan/sources"),state.path("modelId").asLong(),analysis,
+                                System.nanoTime()+TimeUnit.MINUTES.toNanos(30)));
+                    }
+                }
                 public void restoreBudget(TokenBudget budget){
                     boolean extend=request.at("/state/extendBudget").asBoolean()
                             &&"token_budget".equals(prior.at("/state/proposal/pauseReason").asText());

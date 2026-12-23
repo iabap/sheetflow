@@ -28,6 +28,7 @@ final class ModelMask {
         literals=Pattern.compile(words.isEmpty()?"(?!)":String.join("|",words.stream().map(Pattern::quote).toList()));
     }
     private static String escaped(String s){return new String(JsonStringEncoder.getInstance().quoteAsString(s));}
+    Set<String> policy(){return Set.copyOf(aliases.keySet());}
     String hide(String text){
         return literals.matcher(text).replaceAll(hit->{
             String original=spellings.get(hit.group());

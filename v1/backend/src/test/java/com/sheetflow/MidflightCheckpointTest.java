@@ -71,9 +71,18 @@ class MidflightCheckpointTest {
         if(!edit)state.put("imported",true).put("designVersion",1);
         else state.putObject("plan").putArray("bindings").addObject().put("sheet","登记").put("cell","B2");
     }
+    AgentTools.Preparation prepared;
+    JsonNode previousDesign;
+    String lastEvents;
     JsonNode run(ModelClient client)throws Exception{
         var events=new StringBuilder();
-        new FlowAssistant(json,client,"测试",new AgentTools(json,null)).stream(request,ws,events::append);
+        new FlowAssistant(json,client,"测试",new AgentTools(json,null)).stream(request,ws,new FlowAssistant.Sink(){
+            public void write(String event){events.append(event);}
+            public void remember(AgentTools.Preparation value){prepared=value;}
+            public AgentTools.Preparation prepared(){return previousDesign==null?null:prepared;}
+            public JsonNode previousDesign(){return previousDesign;}
+        });
+        lastEvents=events.toString();
         for(var line:events.toString().split("\n"))if(line.startsWith("data: ")){
             var value=json.readTree(line.substring(6)).at("/snapshot/proposal");
             if(value.isObject()){
@@ -110,6 +119,19 @@ class MidflightCheckpointTest {
         assertEquals(stage,card.at("/checkpoint/stage").asText());
         assertTrue(card.at("/design/stages").isArray());
         assertFalse(card.has("trialError"));
+    }
+    @Test void scopeAnswerUsesPreparedInputsAndSkipsAnotherIntentCall()throws Exception{
+        setup(true,false);
+        var card=design(DIRECT.replace("single","unknown"));
+        assertEquals("q_scope",card.at("/questions/0/id").asText(),card::toString);
+        previousDesign=card.get("design");
+        assertNotNull(prepared);
+        answer(card,"全部合并到一个 Excel 工作簿");
+        var result=design(FILLS.replace("S2","S1"));
+        assertEquals("propose",result.path("mode").asText(),result::toString);
+        assertEquals(1,calls.size());
+        assertTrue(lastEvents.contains("沿用上轮源表"));
+        assertFalse(lastEvents.contains("profile_sources"));
     }
     @Test void mixedRowResumesDeliveryWithoutReinterpretingIntent()throws Exception{
         setup(true,false);

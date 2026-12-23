@@ -674,7 +674,8 @@ async function ask(automatic=false,{manualRetry,resume,continuation}={}){
   run.onlyEdit=onlyEdit.value
   run.before=calculationPlan(previous?.plan||props.plan)
   run.previousTrial=previous?.check.trial||props.context.current
-  usage.value=null;phases.value=[]
+  if(!card&&!continuation&&!resume){usage.value=null;phases.value=[]}
+  else phases.value=[...phases.value.slice(-59),{title:resume?'重新连接后台任务':'接续上轮任务',elapsed:0}]
   route.value=reviewRoute({mode:mode.value,primary:modelId.value,advanced:advanced.value,plan:run.before,text:content,
     reference:!!props.context.referenceFile,retry:!!failedAttempt.value})
   tab.value='chat'
@@ -730,10 +731,10 @@ async function ask(automatic=false,{manualRetry,resume,continuation}={}){
     const onlyOutputs=imported?explicitOutputs(instructions,card?.onlyOutputs):undefined
     const layout=hints.map(h=>Object.hasOwn(directives,h.sheet)?{...h,directives:directives[h.sheet]}:h)
     const conversation=clone(a.messages)
-    phase.value='同步临时工作区'
+    phase.value=resume?'正在读取后台进度':card||continuation?'正在接续上轮任务':'同步临时工作区'
     workspaceId=resume?undefined:await props.context.ensureWorkspace?.(run.controller.signal,previous?plan:undefined)
     if(!current(run))return
-    phase.value=''
+    phase.value=card||continuation?'正在处理本次回答':''
     const newDesign=(workspaceId||resume)&&fresh
     const decisions=newDesign&&card?decisionTurn(card.questions,answers.value,typed):undefined
     if(decisions&&card.latestSupplement)decisions.latestSupplement=card.latestSupplement
@@ -1096,10 +1097,10 @@ watch(()=>props.requestId,id=>{
     <div v-if="route&&!busy&&!checking" class="route">{{route.deep?(route.modelReview?'深入复核':'加强本地核对'):'常规核对'}} · {{route.reason}} · {{models.find(m=>m.id===route.modelId)?.name}}</div>
     <div v-if="usage" class="route meter">
       Token {{usage.estimated?'约用':'已用'}} {{usage.used.toLocaleString()}} · 剩余 {{usage.remaining.toLocaleString()}}
-      <span v-if="!busy&&!checking"> · {{elapsed}} 秒</span>
+      <span v-if="!busy&&!checking"> · 本轮 {{elapsed}} 秒</span>
     </div>
     <details v-if="phases.length&&!busy&&!checking" class="phase-history">
-      <summary>本次处理过程 · {{phases.length}} 个阶段</summary>
+      <summary>处理记录 · {{phases.length}} 个阶段</summary>
       <div v-for="(p,i) in phases" :key="i"><time>{{p.elapsed}}s</time> {{p.title}}</div>
     </details>
     <details class="trace" v-if="!busy&&trace.length">

@@ -175,7 +175,20 @@ class AgentTools {
                 Set.of("eq","ne","in","notIn","contains").contains(s.fn())&&fed.contains(s.name())&&
                 counts.getOrDefault(s.input(),0)>0&&counts.getOrDefault(s.name(),-1)==0);
     }
+    // Only immutable input analysis is shared. Trials, access decisions and
+    // candidate plans always belong to the newly submitted answer.
+    record Preparation(SourceProfiler.Profile profile,WorkbookView view,TemplateDesign.Survey survey,
+                       JsonNode reference,ObjectNode facts,Set<String> policy,PythonAnalysis.Check check){}
     class Session {
+        Preparation preparation(ObjectNode facts){
+            return new Preparation(profile,view,survey,referenceInference,facts.deepCopy(),mask==null?Set.of():mask.policy(),pythonCheck);
+        }
+        void restore(Preparation previous){
+            profile=previous.profile();
+            view=previous.view();
+            survey=previous.survey();
+            referenceInference=previous.reference();
+        }
         final AgentWorkspaceService.Workspace ws;
         private List<WorkbookSnapshot> books;
         private Plan tested;
