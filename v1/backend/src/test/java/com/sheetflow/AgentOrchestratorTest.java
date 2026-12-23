@@ -369,7 +369,7 @@ class AgentOrchestratorTest {
             assertEquals(3,sent.size());
             assertEquals("auto",sent.get(0).path("tool_choice").asText());
             assertTrue(sent.get(0).path("enable_thinking").asBoolean());
-            assertEquals(8192,sent.get(0).path("max_tokens").asInt());
+            assertEquals(32768,sent.get(0).path("max_tokens").asInt());
             assertEquals("{\"ok\":true}",turn.content());
             assertEquals(2,turn.toolCalls().size());
             assertNotEquals(turn.toolCalls().get(0).id(),turn.toolCalls().get(1).id());

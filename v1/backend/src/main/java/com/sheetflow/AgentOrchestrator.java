@@ -19,7 +19,8 @@ final class AgentOrchestrator {
             default -> Phase.EXPLORE;
         };
     }
-    private static final int ROUNDS=10, CALLS=6, REFLECTIONS=2;
+    private final int maxRounds;
+    private static final int CALLS=6, REFLECTIONS=2;
     private final FlowAssistant host;
     private final ObjectMapper json;
     private final ModelClient client;
@@ -45,6 +46,7 @@ final class AgentOrchestrator {
                       Model active,JsonNode request,Sink sink,List<Trace> trace,long deadline,
                       List<Map<String,Object>> definitions,List<Map<String,String>> initial,boolean editing){
         this.host=host;this.json=json;this.client=client;this.session=session;this.active=active;
+        maxRounds=active.budget().limits.maxRounds();
         this.request=request;this.sink=sink;this.trace=trace;this.deadline=deadline;
         this.definitions=definitions;this.initial=initial;this.editing=editing;
         var state=request.path("state");
@@ -83,7 +85,7 @@ final class AgentOrchestrator {
     }
     private ObjectNode parse(String raw)throws IOException{
         String content=ModelClient.stripJson(raw);
-        if(content.length()>24000)throw new IOException("response_too_long");
+        if(content.length()>ModelLimits.MAX_REPLY_CHARS)throw new IOException("response_too_long");
         var value=json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(content);
         if(!(value instanceof ObjectNode answer))throw new IOException("invalid_json");
         return answer;
@@ -156,7 +158,7 @@ final class AgentOrchestrator {
     }
     private boolean reflect()throws IOException{
         var findings=session.qualityFindings();
-        if(findings.isEmpty()||reflectedRevision==trialRevision||reflections>=REFLECTIONS||round>=ROUNDS)return false;
+        if(findings.isEmpty()||reflectedRevision==trialRevision||reflections>=REFLECTIONS||round>=maxRounds)return false;
         reflectedRevision=trialRevision;
         mark(Phase.REFLECT,"reflect","复核试算质量","第 "+(++reflections)+" 次复核");
         user("本地试算通过，仍有待核对项："+findings+"。可进一步探查并提交改进后的完整补丁，保留已确认规则。无可靠改进时直接返回原方案。");
@@ -182,11 +184,11 @@ final class AgentOrchestrator {
         }
         if(!checked||!session.complete)return true;
         if(session.ws.reference()!=null&&session.comparison==null){
-            if(round<ROUNDS&&session.qualityFindings().isEmpty())return true;
+            if(round<maxRounds&&session.qualityFindings().isEmpty())return true;
             compare();
         }
         if(!session.qualityFindings().isEmpty())return reflect();
-        return session.comparison!=null&&round<ROUNDS;
+        return session.comparison!=null&&round<maxRounds;
     }
     private boolean ready(){
         return session.complete&&session.comparison!=null&&session.comparison.path("readyToPropose").asBoolean()
@@ -194,7 +196,7 @@ final class AgentOrchestrator {
     }
     private void resume()throws IOException,InterruptedException,ExecutionException{
         var edits=session.stepEdits(checkpoint.saved().path("edits"));
-        if(edits.path("steps").isEmpty()||edits.toString().length()>24000)return;
+        if(edits.path("steps").isEmpty()||edits.toString().length()>ModelLimits.MAX_REPLY_CHARS)return;
         var result=host.execute(session,"dry_run_steps",edits.toString(),trace,0,sink,deadline);
         if(result.path("ok").asBoolean()){
             messages.add(messages.size()-1,Map.of("role","user","content",
@@ -248,7 +250,7 @@ final class AgentOrchestrator {
         resume();
         if(session.blocked)return host.failedTrial("已锁定的规则不能修改");
         try{
-            while(round<ROUNDS&&System.nanoTime()<deadline){
+            while(round<maxRounds&&System.nanoTime()<deadline){
                 if(switchRound==round&&round>0){
                     user(SWITCH);
                     progress("切换策略并核对失败原因");
@@ -317,7 +319,7 @@ final class AgentOrchestrator {
                 }
                 var test=dispatch(new ToolCall("local","test_plan",result.toString()));
                 if(stop)break;
-                if(requestedKeys<2&&round<ROUNDS&&result.hasNonNull("split")&&("SPLIT_KEYS".equals(test.path("errorCode").asText())
+                if(requestedKeys<2&&round<maxRounds&&result.hasNonNull("split")&&("SPLIT_KEYS".equals(test.path("errorCode").asText())
                         ||"DUPLICATE_CALL".equals(test.path("errorCode").asText())&&previous!=null&&"SPLIT_KEYS".equals(previous.code))
                         &&!session.missingSplitFields.isEmpty()){
                     requestedKeys++;

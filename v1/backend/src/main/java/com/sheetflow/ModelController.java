@@ -24,16 +24,16 @@ class ModelController {
         this.db=db;this.client=client;this.access=access;
     }
     record View(long id,String name,String provider,String baseUrl,String modelName,boolean hasApiKey,String apiKeyMask,
-                boolean isDefault,boolean enabled,String createdBy,Instant createdAt,boolean allowSampleRows,boolean pythonAnalysis){}
+                boolean isDefault,boolean enabled,String createdBy,Instant createdAt,boolean allowSampleRows,boolean pythonAnalysis,ModelLimits limits){}
     record Edit(String name,String provider,String baseUrl,String modelName,String apiKey,boolean clearApiKey,
-                boolean isDefault,Boolean enabled,boolean allowSampleRows){}
+                boolean isDefault,Boolean enabled,boolean allowSampleRows,ModelLimits limits){}
     @GetMapping Object list(Authentication actor,@RequestParam(defaultValue="false") boolean all){
         boolean admin=access.isAdmin(actor);
         String filter=all&&admin?"":" WHERE enabled=TRUE";
-        return db.query("SELECT id,name,provider,base_url,model_name,api_key IS NOT NULL,is_default,enabled,created_by,created_at,allow_sample_rows FROM ai_model_config"
+        return db.query("SELECT id,name,provider,base_url,model_name,api_key IS NOT NULL,is_default,enabled,created_by,created_at,allow_sample_rows,model_limits FROM ai_model_config"
                 +filter+" ORDER BY is_default DESC,id",(r,i)->new View(r.getLong(1),r.getString(2),r.getString(3),admin?r.getString(4):"",
                 r.getString(5),r.getBoolean(6),r.getBoolean(6)?"••••••••":"",r.getBoolean(7),r.getBoolean(8),admin?r.getString(9):"",
-                r.getTimestamp(10).toInstant(),r.getBoolean(11),r.getBoolean(11)&&PythonAnalysis.enabled()));
+                r.getTimestamp(10).toInstant(),r.getBoolean(11),r.getBoolean(11)&&PythonAnalysis.enabled(),ModelLimits.decode(r.getString(3),r.getString(12))));
     }
     @Transactional
     @PostMapping public Object create(Authentication actor,@RequestBody Edit e){return save(actor,null,e);}
@@ -71,6 +71,7 @@ class ModelController {
             db.update("UPDATE ai_model_config SET name=?,provider=?,base_url=?,model_name=?,api_key=?,is_default=?,enabled=?,allow_sample_rows=? WHERE id=?",
                     e.name.strip(),e.provider,url,e.modelName.strip(),secrets.encrypt(key),preferred,enabled,e.allowSampleRows,id);
         }
+        if(e.limits!=null)db.update("UPDATE ai_model_config SET model_limits=? WHERE id=?",e.limits.encode(),id);
         promote();
         audit.record(actor,null,creating?"MODEL_CREATE":"MODEL_UPDATE",id.toString(),e.provider);
         return Map.of("id",id);

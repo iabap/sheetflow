@@ -13,6 +13,7 @@ import java.util.regex.Pattern;
 final class DesignPlanner {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(DesignPlanner.class);
     interface Host {
+        default boolean staged(){return true;}
         default void backtrack()throws IOException{}
         String generate(String phase,List<Map<String,String>> messages,ObjectNode schema)
                 throws IOException,InterruptedException,ExecutionException;
@@ -112,7 +113,7 @@ final class DesignPlanner {
     private ObjectNode ask(String phase,String instructions,ObjectNode schema,ObjectNode facts)
             throws IOException,InterruptedException,ExecutionException,Invalid{
         String input=json.writeValueAsString(facts);
-        if(input.length()>42000)throw new Invalid("$","表头或版式信息过多，请缩小本次处理范围");
+        if(input.length()>3_000_000)throw new Invalid("$","表头或版式信息过多，请缩小本次处理范围");
         var system=COMMON+instructions+"\n本轮返回格式\n"+DesignProtocol.signature(schema);
         var messages=List.of(Map.of("role","system","content",system),Map.of("role","user","content",input));
         return DesignProtocol.parse(json,host.generate(phase,messages,schema));
@@ -607,6 +608,77 @@ final class DesignPlanner {
             corrections.add(cells.get(0).at()+" 所在明细行统一取自「"+from+"」");
         });
     }
+    // Keep a sheet together so row bindings are decided in one turn. The combined
+    // delivery still goes through the compiler and a whole-workbook trial.
+    static Map<String,ObjectNode> pageFacts(ObjectNode facts){
+        var pages=new LinkedHashMap<String,ObjectNode>();
+        var targets=facts.path("targets");
+        if(!targets.isObject())return pages;
+        var names=new LinkedHashSet<String>();
+        targets.fieldNames().forEachRemaining(at->names.add(at.split("!",2)[0]));
+        if(names.size()<2)return pages;
+        for(String page:names){
+            // Large table catalogs are read-only and shared across the page prompts.
+            ObjectNode part=JsonNodeFactory.instance.objectNode().setAll(facts);
+            for(String key:List.of("pages","targets","mustFill","mustKeep","previousDelivery"))
+                if(facts.has(key))part.set(key,facts.get(key).deepCopy());
+            var prefix=page+"!";
+            part.withObject("/pages").retain(page);
+            var fields=part.withObject("/targets").fieldNames();
+            while(fields.hasNext())if(!fields.next().startsWith(prefix))fields.remove();
+            for(String key:List.of("mustFill","mustKeep"))if(part.get(key) instanceof ArrayNode entries)
+                for(int i=entries.size()-1;i>=0;i--)if(!entries.get(i).asText().startsWith(prefix))entries.remove(i);
+            if(part.at("/previousDelivery/fills") instanceof ArrayNode marks)
+                for(int i=marks.size()-1;i>=0;i--)if(!marks.get(i).path("at").asText().startsWith(prefix))marks.remove(i);
+            pages.put(page,part);
+        }
+        return pages;
+    }
+    ObjectNode fillPages(String phase,String instructions,ObjectNode schema,ObjectNode facts,boolean mapped)
+            throws IOException,InterruptedException,ExecutionException,Invalid{
+        if(!host.staged()||!facts.path("targets").isObject())return ask(phase,instructions,schema,facts);
+        if(facts.path("targets").size()<=32||facts.path("pages").size()<2){
+            try{return ask(phase,instructions,schema,facts);}
+            catch(IOException|ExecutionException failure){
+                Throwable cause=failure instanceof ExecutionException?failure.getCause():failure;
+                if(cause==null||!("truncated".equals(cause.getMessage())||"response_too_long".equals(cause.getMessage()))
+                        ||facts.path("pages").size()<2)throw failure;
+            }
+        }
+        var parts=pageFacts(facts);
+        if(parts.isEmpty())return ask(phase,instructions,schema,facts);
+        var merged=json.createObjectNode().put("version",1);
+        if(mapped)merged.putObject("fills");
+        else {merged.putArray("outputs");merged.putArray("fills");}
+        int n=0;
+        for(var entry:parts.entrySet()){
+            var part=entry.getValue();
+            var pageSchema=mapped?DesignProtocol.cellMap(projection.results().keySet(),part.get("targets")):schema.deepCopy();
+            String hint="仅处理本页 targets，保留页码。";
+            if(!mapped){
+                pageSchema.withObject("/properties/fills").put("minItems",0);
+                hint+="本页无可填写位置时 fills 返回 []。";
+                if(n>0){
+                    hint+="额外输出已由首页处理，outputs 必须为 []。";
+                    pageSchema.withObject("/properties/outputs").put("maxItems",0);
+                    part.remove("onlyOutputs");
+                }
+            }
+            var page=ask(phase+" · "+(++n)+"/"+parts.size()+" "+entry.getKey(),instructions+hint,pageSchema,part);
+            DesignProtocol.check(page,pageSchema,"$");
+            if(mapped)merged.withObject("/fills").setAll((ObjectNode)page.get("fills"));
+            else{
+                if(n==1)merged.set("outputs",page.get("outputs"));
+                for(var fill:page.path("fills")){
+                    if(!part.path("targets").has(fill.path("at").asText()))
+                        throw new Invalid("$.fills","标注位置不在当前页的候选范围内");
+                    merged.withArray("fills").add(fill);
+                }
+            }
+        }
+        DesignProtocol.check(merged,schema,"$");
+        return merged;
+    }
     private ObjectNode deliver(JsonNode pairs,boolean split,ObjectNode calculation,List<String> operations,JsonNode previousDelivery)
             throws IOException,InterruptedException,ExecutionException,Invalid{
         var facts=deliveryFacts(pairs);
@@ -638,15 +710,17 @@ final class DesignPlanner {
             inputs.remove(List.of("sourceResults","possibleSplitKeys","processing","grouping","terminalSteps","sources"));
             var tables=inputs.putObject("tables");
             projection.results().forEach((id,stage)->tables.set(id,facts.path("tables").get(stage)));
-            spec=inputs.get("targets").isEmpty()?json.createObjectNode().put("version",1).set("fills",json.createObjectNode()):ask("逐格核对明细和合计", """
+            spec=inputs.get("targets").isEmpty()?json.createObjectNode().put("version",1).set("fills",json.createObjectNode()):fillPages("逐格核对明细和合计", """
                 阶段三，按 targets 的实际标签逐格选取 tables 中的列。fills 每个位置都要回答。from 为表编号，column 为对应 columns 中的真实列名。优先使用与目标含义一致的列。
                 明细使用 rows，同一行必须来自同一张表。日期对应日期，摘要对应描述，数值对应数值。留意标题的完整含义和明细与合计的区别，不能把后面的金额列挪到前面的日期列。
                 仅文本抬头或明确要求取第一条时用 first。分类金额、分组金额和合计格均用 sum。用户要求留空或没有对应列时填 mode=keep 并省略 from 和 column，不能编造新列。只做本模板的填格，不返回 outputs 或 split。
-                """+resume,mapping,inputs);
+                """+resume,mapping,inputs,true);
             DesignProtocol.check(spec,mapping,"$");
             projection.expand(spec,facts.get("targets"),work);
         }else{
-            spec=ask("匹配试算结果和输出位置",instructionText+resume,schema,facts);
+            spec=compiler.hasLayout()&&!split&&!singleHeader
+                    ?fillPages("匹配试算结果和输出位置",instructionText+resume,schema,facts,false)
+                    :ask("匹配试算结果和输出位置",instructionText+resume,schema,facts);
             if(singleHeader)DesignProtocol.check(spec,schema,"$");
         }
         if(projection!=null&&split){

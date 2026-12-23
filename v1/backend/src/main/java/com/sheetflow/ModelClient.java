@@ -14,14 +14,18 @@ import org.springframework.stereotype.Component;
 class ModelClient {
     enum ThinkingMode { DEFAULT, DEEP }
     record Model(String provider,String baseUrl,String modelName,@JsonIgnore String key,@JsonIgnore ModelMask mask,
-                 @JsonIgnore ThinkingMode thinking,boolean allowSampleRows){
+                 @JsonIgnore ThinkingMode thinking,boolean allowSampleRows,@JsonIgnore TokenBudget budget){
+        Model(String provider,String url,String name,String key,ModelMask mask,ThinkingMode thinking,boolean samples){
+            this(provider,url,name,key,mask,thinking,samples,new TokenBudget(ModelLimits.decode(provider,null)));
+        }
+        Model withBudget(TokenBudget b){return new Model(provider,baseUrl,modelName,key,mask,thinking,allowSampleRows,b);}
         Model(String provider,String baseUrl,String modelName,String key,ModelMask mask){
             this(provider,baseUrl,modelName,key,mask,ThinkingMode.DEFAULT,false);
         }
-        Model thinking(ThinkingMode mode){return new Model(provider,baseUrl,modelName,key,mask,mode,allowSampleRows);}
+        Model thinking(ThinkingMode mode){return new Model(provider,baseUrl,modelName,key,mask,mode,allowSampleRows,budget);}
         Model(String provider,String baseUrl,String modelName,String key){this(provider,baseUrl,modelName,key,null);}
         Model masked(List<String> terms){
-            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms),thinking,allowSampleRows);
+            return terms.isEmpty()?this:new Model(provider,baseUrl,modelName,key,new ModelMask(terms),thinking,allowSampleRows,budget);
         }
         String restore(String reply){return mask==null?reply:mask.restore(reply);}
     }
@@ -35,7 +39,8 @@ class ModelClient {
     ModelClient(ObjectMapper json,JdbcTemplate db,SecretBox secrets,UrlSafety safety){
         this.json=json;this.db=db;this.safety=safety;
         read=(r,i)->new Model(r.getString("provider"),r.getString("base_url"),
-            r.getString("model_name"),secrets.decrypt(r.getString("api_key")),null,ThinkingMode.DEFAULT,r.getBoolean("allow_sample_rows"));
+            r.getString("model_name"),secrets.decrypt(r.getString("api_key")),null,ThinkingMode.DEFAULT,r.getBoolean("allow_sample_rows"),
+            new TokenBudget(ModelLimits.decode(r.getString("provider"),r.getString("model_limits"))));
     }
     Model active(long id,String fallback){
         if(db==null)return new Model("OLLAMA","http://127.0.0.1:11434",fallback,null);
@@ -108,15 +113,13 @@ class ModelClient {
         payload.put("model",m.modelName);
         payload.put("messages",messages);
         payload.put("stream",false);
-        int limit=test?8:(ollama?4000:8192);
+        var limits=m.budget.limits;
         if(ollama){
             payload.put("think",false);
             payload.put("format",schema==null?"json":schema);
             payload.put("keep_alive","3m");
-            payload.put("options",Map.of("num_ctx",16384,"num_predict",limit,"temperature",0));
         }else{
             payload.put("temperature",0);
-            payload.put("max_tokens",limit);
             payload.put("response_format",Map.of("type","json_object"));
             if(m.thinking==ThinkingMode.DEEP||m.baseUrl.toLowerCase(Locale.ROOT).contains("aliyuncs.com")||m.modelName.toLowerCase(Locale.ROOT).startsWith("qwen3"))
                 payload.put("enable_thinking",m.thinking==ThinkingMode.DEEP);
@@ -128,14 +131,23 @@ class ModelClient {
             if(!ollama)payload.put("tool_choice","auto");
         }
         if(m.mask()!=null)m.mask().protect(json,payload);
-        boolean triedThinkingToggle=false;
-        long deadline=System.nanoTime()+Duration.ofSeconds(test?15:120).toNanos();
+        boolean triedThinkingToggle=false,compactRetry=false;
+        long deadline=test?System.nanoTime()+Duration.ofSeconds(15).toNanos():m.budget.deadline;
         while(true){
             var timeout=Duration.ofNanos(deadline-System.nanoTime());
             if(timeout.isNegative()||timeout.isZero())throw new HttpTimeoutException("timeout");
+            int inputTokens=TokenBudget.estimate(json.writeValueAsString(payload))+32;
+            int limit=test?8:m.budget.allowance(inputTokens);
+            if(ollama)payload.put("options",Map.of("num_ctx",limits.contextTokens(),"num_predict",limit,"temperature",0));
+            else payload.put("max_tokens",limit);
             var post=request(m.provider,m.baseUrl+path,m.key,timeout).header("Content-Type","application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(payload))).build();
             var res=http.send(post,HttpResponse.BodyHandlers.ofString());
+            if(!test&&!ollama&&Set.of(400,422).contains(res.statusCode())
+                    &&res.body().matches("(?is).*(max_tokens|max_completion_tokens|token limit|context.length|maximum context).*")){
+                m.budget.reduce(limit);
+                continue;
+            }
             if(ollama&&payload.get("format") instanceof JsonNode&&Set.of(400,422).contains(res.statusCode())
                     &&res.body().matches("(?is).*(format|schema|grammar).*")){
                 payload.put("format","json");
@@ -153,13 +165,32 @@ class ModelClient {
             if(!tools.isEmpty()&&Set.of(400,404,422).contains(res.statusCode()))return new ChatTurn("",List.of(),true);
             if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());
             var data=json.readTree(res.body());
+            if(!test)m.budget.record(data,inputTokens);
             var choice=ollama?data:data.path("choices").path(0);
             // The last brace can belong to a nested object. Honor explicit token
             // limits before parsing structured output, even when content is absent.
-            boolean lengthLimit="length".equals(choice.path("finish_reason").asText());
-            if(schema!=null&&(lengthLimit||ollama&&"length".equals(choice.path("done_reason").asText())))
-                throw new IOException("truncated");
+            boolean lengthLimit="length".equals(choice.path("finish_reason").asText())
+                    ||ollama&&"length".equals(choice.path("done_reason").asText());
             var content=choice.path("message").path("content");
+            boolean hasCalls=!tools.isEmpty()&&!choice.at("/message/tool_calls").isEmpty();
+            boolean oversized=(hasCalls?choice.at("/message/tool_calls").toString().length():content.asText("").length())>limits.outputTokens()*6;
+            if(!test&&(lengthLimit||oversized)){
+                // Regenerate just this turn from the already masked input. Never replay
+                // partial output, including apparently valid tool calls or nested JSON.
+                if(compactRetry||!limits.retryTruncated())throw new IOException(lengthLimit?"truncated":"response_too_long");
+                compactRetry=true;
+                var input=json.<com.fasterxml.jackson.databind.node.ArrayNode>valueToTree(payload.get("messages"));
+                String hint="上次输出超长。只重新生成当前阶段的完整结果。用紧凑 JSON，不复述输入、样例、推理或格式定义。保留必填字段和全部业务条件，说明限一句。";
+                if(!input.isEmpty()&&"system".equals(input.get(0).path("role").asText())){
+                    var first=(com.fasterxml.jackson.databind.node.ObjectNode)input.get(0);
+                    first.put("content",first.path("content").asText()+"\n"+hint);
+                }else input.insertObject(0).put("role","system").put("content",hint);
+                payload.put("messages",input);
+                if(!ollama){
+                    if(payload.containsKey("enable_thinking"))payload.put("enable_thinking",false);
+                }
+                continue;
+            }
             var calls=new ArrayList<ToolCall>();
             var ids=new HashSet<String>();
             if(!tools.isEmpty())for(var call:choice.path("message").path("tool_calls")){

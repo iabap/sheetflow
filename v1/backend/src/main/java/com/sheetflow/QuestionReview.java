@@ -107,7 +107,7 @@ final class QuestionReview {
     List<Map<String,String>> messages(){
         String input=facts.toString();
         if(input.length()>30000){facts.remove("sourceFacts");input=facts.toString();}
-        if(input.length()>42000)return List.of();
+        if(input.length()>3_000_000)return List.of();
         return List.of(Map.of("role","system","content",INSTRUCTION+"\n返回格式\n"+DesignProtocol.signature(schema)),
                 Map.of("role","user","content",input));
     }

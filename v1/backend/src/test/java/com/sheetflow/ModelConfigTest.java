@@ -18,11 +18,18 @@ class ModelConfigTest extends PlatformTest {
         long id=ok(actor,post("/api/models"),data).get("id").asLong();
         try{
             assertFalse(client.byId(id).allowSampleRows());
+            assertEquals(16384,client.byId(id).budget().limits.contextTokens());
+            var limits=new ModelLimits(1000000,65536,900000,600,22,true,false,true);
+            data.put("limits",limits);
+            ok(actor,put("/api/models/"+id),data);
+            data.remove("limits");
             for(boolean allowed:List.of(true,false)){
                 data.put("allowSampleRows",allowed);
                 ok(actor,put("/api/models/"+id),data);
                 var listed=ok(actor,get("/api/models"),null).get(0);
                 assertEquals(id,listed.get("id").asLong());
+                assertEquals(limits,client.byId(id).budget().limits);
+                assertEquals(1000000,listed.at("/limits/contextTokens").asInt());
                 assertEquals(allowed,listed.get("allowSampleRows").asBoolean());
                 assertEquals(allowed,client.active(id,"").masked(List.of("隐私")).thinking(ModelClient.ThinkingMode.DEEP).allowSampleRows());
             }
@@ -69,6 +76,8 @@ class ModelConfigTest extends PlatformTest {
                 var response=send(a,post("/api/flows/agent?code=DEMO"),Map.of("state",Map.of("modelId",id),
                         "messages",List.of(Map.of("content","test")))).andReturn().getResponse().getContentAsString();
                 assertTrue(response.contains("mock-ok"));
+                assertTrue(response.contains("\"budget\":1000000"));
+                assertTrue(response.contains("\"estimated\":true"));
                 assertTrue(response.contains("\"generatedBy\":\"mock\""));
                 var body=requests.get(0);
                 assertEquals("mock",body.path("model").asText());
@@ -78,7 +87,7 @@ class ModelConfigTest extends PlatformTest {
                     assertEquals("qwen",ok(a,get("/api/models/ollama/tags").param("baseUrl",base),null).get(0).asText());
                 }else{
                     assertEquals("json_object",body.at("/response_format/type").asText());
-                    assertEquals(8192,body.path("max_tokens").asInt());
+                    assertEquals(32768,body.path("max_tokens").asInt());
                     assertEquals(2,requests.size());
                     assertFalse(requests.get(1).has("response_format"));
                 }

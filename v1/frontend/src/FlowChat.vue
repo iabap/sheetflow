@@ -25,12 +25,13 @@ const emit=defineEmits(['apply','close','unauthorized'])
 const models=ref([]),modelId=ref(null)
 const unavailable=computed(()=>!!modelId.value&&!models.value.some(m=>m.id===modelId.value))
 const unavailableHint='上次选择的模型已不可用，请先选择模型再发送。'
-let loading,loaded=false
+let loading
+const loaded=ref(false)
 function loadModels(){
   if(loading)return loading
   const request=api.models().then(list=>{
     if(closed||loading!==request)return false
-    loaded=true
+    loaded.value=true
     models.value=list
     const previous=props.context.chatModelId||restored?.modelId
     modelId.value=previous||(list.find(m=>m.isDefault)||list[0])?.id||null
@@ -69,9 +70,17 @@ const thread=ref(null),candidate=ref(null)
 const tab=ref('chat'),mode=ref('auto'),advanced=ref(null),route=ref(null),onlyEdit=ref(null)
 const pythonAnalysis=ref(false)
 const supportsAnalysis=id=>!!models.value.find(m=>m.id===id)?.pythonAnalysis
-const analysisAvailable=computed(()=>mode.value==='auto'
-  ?supportsAnalysis(modelId.value)||supportsAnalysis(advanced.value)
-  :supportsAnalysis(mode.value==='deep'&&advanced.value?advanced.value:modelId.value))
+const analysisModel=computed(()=>busy.value&&route.value?route.value.modelId:
+  mode.value==='deep'&&advanced.value?advanced.value:modelId.value)
+const analysisAvailable=computed(()=>supportsAnalysis(analysisModel.value)||
+  (!busy.value&&mode.value==='auto'&&supportsAnalysis(advanced.value)))
+const analysisHint=computed(()=>{
+  if(!loaded.value)return '正在读取模型配置…'
+  if(!analysisAvailable.value)return models.value.find(m=>m.id===analysisModel.value)?.allowSampleRows
+    ?'核算服务暂不可用':'当前模型未授权，请切换模型或联系管理员。'
+  const partial=!busy.value&&mode.value==='auto'&&advanced.value&&supportsAnalysis(modelId.value)!==supportsAnalysis(advanced.value)
+  return (partial?'仅授权模型执行。':'')+'沙箱读取全表，仅替换脱敏词。模型可见核算数值。'
+})
 const sampleAccess=computed(()=>{
   const allowed=id=>!!models.value.find(m=>m.id===id)?.allowSampleRows
   if(busy.value&&route.value)return allowed(route.value.modelId)
@@ -102,6 +111,7 @@ function onComposerKey(event){
   if(event.repeat||props.locked||busy.value||checking.value)return
   if(question.value.trim()||clarification.value)ask()
 }
+const usage=ref(null)
 const phases=ref([]),healHistory=ref([]),phase=ref(''),elapsed=ref(0),waiting=ref(false)
 const healing=computed(()=>busy.value&&healHistory.value.length>0)
 const progress=computed(()=>{
@@ -157,7 +167,7 @@ function clearChat(){
   editingSupplement.value=false
   trace.value=[]
   committed.value=messages.value=[];understood.value=[...savedNotes.value];healHistory.value=[]
-  phases.value=[];onlyEdit.value=null;route.value=null;tab.value='chat';clearInspection()
+  usage.value=null;phases.value=[];onlyEdit.value=null;route.value=null;tab.value='chat';clearInspection()
   answers.value={};clarification.value=null;proposal.value=null;check.value=null
   question.value='';failure.value=''
   saveChat(props.context.chatKey,null)
@@ -288,7 +298,7 @@ onBeforeUnmount(()=>{
     failed:failedAttempt.value,onlyEdit:onlyEdit.value,mode:mode.value,advanced:advanced.value,route:route.value}
 })
 watch(previewKey,()=>{
-  onlyEdit.value=null;clearInspection();phases.value=[];route.value=null
+  onlyEdit.value=null;clearInspection();usage.value=null;phases.value=[];route.value=null
   verified.value=null
   if(!clarification.value)failedAttempt.value=null
 },{flush:'sync'})
@@ -303,7 +313,7 @@ function restoreVerified(){
   if(!last||busy.value||checking.value||outdated.value)return
   proposal.value=last.proposal;check.value=last.check;columns.value=last.columns
   replace.value=last.replace;oneClick.value=last.oneClick
-  onlyEdit.value=null;phases.value=[];route.value=null
+  onlyEdit.value=null;usage.value=null;phases.value=[];route.value=null
   displayMessages(last.history,true)
   understood.value=clone(last.confirmed)
   clarification.value=null;answers.value={};trace.value=[];healHistory.value=[]
@@ -311,7 +321,7 @@ function restoreVerified(){
   showLatest()
 }
 function dismiss(){
-  clearInspection();onlyEdit.value=null;route.value=null;phases.value=[]
+  clearInspection();onlyEdit.value=null;route.value=null;usage.value=null;phases.value=[]
   if(verified.value&&check.value?.error){restoreVerified();return}
   proposal.value=null;check.value=null
   verified.value=null;failedAttempt.value=null
@@ -447,7 +457,7 @@ function keepTrialError(run){
 function stopRun(timedOut=false){
   const run=activeRun
   if(!run)return
-  if(!loaded)loading=null
+  if(!loaded.value)loading=null
   run.controller.abort()
   if(!run.reviewOnly){
     if(busy.value)proposal.value=null
@@ -497,18 +507,18 @@ watch([phase,checking,()=>JSON.stringify(trace.value)],()=>{
 watch(waiting,value=>{if(value)showLatest()})
 watch(()=>busy.value||checking.value,active=>{
   clearInterval(timer)
-  elapsed.value=0
   waiting.value=false
   if(active){
+    elapsed.value=0
     const start=Date.now()
     lastProgress=start
     timer=setInterval(()=>{
       const now=Date.now()
       elapsed.value=Math.floor((now-start)/1000)
       waiting.value=now-lastProgress>=30000
-      // The backend allows 150 seconds per design. Leave time for delivery
-      // and release the composer on a stalled connection without resending.
-      if(now-lastProgress>=180000)stopRun(true)
+      const selected=activeRun?.reviewOnly?modelId.value:route.value?.modelId
+      const seconds=models.value.find(m=>m.id===selected)?.limits?.timeoutSeconds??900
+      if(now-lastProgress>=(seconds+30)*1000)stopRun(true)
     },1000)
   }
 })
@@ -553,7 +563,7 @@ async function useSplitSuggestion(){
       {role:'user',id:crypto.randomUUID(),content:failed.splitAction},
       {role:'assistant',id:crypto.randomUUID(),content:'已按你选择的方式重新试算，请核对后应用。'}],true)
     confirmAnswers(combineRules(attempt.confirmed,[failed.splitAction]),failed.design?.updatedGroup)
-    trace.value=[];route.value=null;phases.value=[];healHistory.value=[]
+    trace.value=[];route.value=null;usage.value=null;phases.value=[];healHistory.value=[]
     rememberVerified(run)
     onlyEdit.value=null
   }catch(e){
@@ -565,6 +575,7 @@ async function reviewMissing(){
   const card=clarification.value,key=previewKey.value
   const pending=pendingReview(card.questions,answers.value)
   const run=startRun()
+  usage.value=null
   run.reviewOnly=true
   busy.value=true
   failure.value=reviewNotice.value=''
@@ -583,6 +594,7 @@ async function reviewMissing(){
     a.setState(clone({workspaceId,designVersion:1,imported:true,fullLayout:card.fullLayout,modelId:modelId.value,
       layout,plan:calculationPlan(props.plan),reviewQuestions:pending,confirmed:understood.value,lockedNotes:pinned.value}))
     await a.runAgent({abortController:run.controller},{onStateChanged:({state})=>{
+      if(current(run)&&state?.usage?.budget)usage.value=state.usage
       if(current(run)&&state?.progress?.phase)phase.value=state.progress.phase
     }})
     if(!current(run)||card!==clarification.value||key!==previewKey.value)return
@@ -630,7 +642,7 @@ async function ask(automatic=false,{manualRetry}={}){
   run.onlyEdit=onlyEdit.value
   run.before=calculationPlan(previous?.plan||props.plan)
   run.previousTrial=previous?.check.trial||props.context.current
-  phases.value=[]
+  usage.value=null;phases.value=[]
   route.value=reviewRoute({mode:mode.value,primary:modelId.value,advanced:advanced.value,plan:run.before,text:content,
     reference:!!props.context.referenceFile,retry:!!failedAttempt.value})
   tab.value='chat'
@@ -704,7 +716,7 @@ async function ask(automatic=false,{manualRetry}={}){
     while(current(run)&&!outdated.value){
       a.setMessages(clone(conversation))
       // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
-      a.setState(clone({workspaceId:repair?undefined:workspaceId,fullLayout,imported,
+      a.setState(clone({taskId:id,workspaceId:repair?undefined:workspaceId,fullLayout,imported,
         pythonAnalysis:pythonAnalysis.value&&!repair&&supportsAnalysis(route.value.modelId),
         allowCheckpoints:true,checkpoint:card?.checkpoint,
         designVersion:newDesign&&!repair?1:undefined,
@@ -715,6 +727,7 @@ async function ask(automatic=false,{manualRetry}={}){
         confirmed,forcePropose:forcePropose||!!repair,repair}))
       await a.runAgent({abortController:run.controller}, {onStateChanged:({state})=>{
         if(!current(run))return
+        if(state?.usage?.budget)usage.value=state.usage
         if(state?.progress?.steps||state?.trace){
           trace.value=state.trace||state.progress.steps
           showLatest()
@@ -897,11 +910,22 @@ watch(()=>props.requestId,id=>{
     <span v-if="context.referenceFile" :title="context.referenceFile.name">{{context.referenceFile.name}}</span>
     <button v-if="context.referenceFile" class="link" :disabled="busy||checking" aria-label="清除参考成品" @click="context.setReferenceFile(null)">×</button>
   </div>
-  <label v-if="tab==='chat'&&analysisAvailable" class="tools">
-    <input type="checkbox" v-model="pythonAnalysis" :disabled="busy||checking"/>
-    Python 辅助核算（仅支持的模型执行，沙箱读取全表，仅替换脱敏词，模型可见核算数值）
-  </label>
-  <small v-show="tab==='chat'">模型可见配置、表头、短标签、统计、部分代码值及对话，{{sampleAccess?'当前模型可读取脱敏样本':'不发送源表数据行'}}。<template v-if="!busy&&mode==='auto'&&advanced&&advanced!==modelId">复杂任务模型{{models.find(m=>m.id===advanced)?.allowSampleRows?'可读取脱敏样本':'不读取样本'}}。</template> <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/></small>
+  <div v-show="tab==='chat'" class="analysis-control">
+    <label class="analysis-toggle">
+      <span>Python 辅助核算</span>
+      <input type="checkbox" role="switch" aria-describedby="analysis-hint"
+        :checked="pythonAnalysis&&analysisAvailable" :disabled="!analysisAvailable||busy||checking"
+        @change="pythonAnalysis=$event.target.checked"/>
+    </label>
+    <small id="analysis-hint">{{analysisHint}}</small>
+  </div>
+  <div v-show="tab==='chat'" class="data-access">
+    <details>
+      <summary>{{sampleAccess?'模型可读脱敏样本':'模型不读取源表行'}}</summary>
+      模型可见配置、表头、短标签、统计、部分代码值及对话。<template v-if="!busy&&mode==='auto'&&advanced&&advanced!==modelId">复杂任务模型{{models.find(m=>m.id===advanced)?.allowSampleRows?'可读取脱敏样本':'不读取样本'}}。</template>
+    </details>
+    <MaskingRules :disabled="busy||checking" @unauthorized="emit('unauthorized',$event)"/>
+  </div>
   <details v-show="tab==='chat'"><summary>长期规则与核对设置</summary>
     <label v-if="models.length>1||advanced">复杂任务模型
       <select aria-label="复杂任务模型" v-model="advanced" :disabled="busy||checking">
@@ -983,6 +1007,10 @@ watch(()=>props.requestId,id=>{
     </div>
     <button v-else-if="clarification" :disabled="busy||checking" @click="submitAnswers(true)">按当前理解直接生成方案</button>
     <div v-if="route&&!busy&&!checking" class="route">{{route.deep?(route.modelReview?'深入复核':'加强本地核对'):'常规核对'}} · {{route.reason}} · {{models.find(m=>m.id===route.modelId)?.name}}</div>
+    <div v-if="usage" class="route meter">
+      Token {{usage.estimated?'约用':'已用'}} {{usage.used.toLocaleString()}} · 剩余 {{usage.remaining.toLocaleString()}}
+      <span v-if="!busy&&!checking"> · {{elapsed}} 秒</span>
+    </div>
     <details v-if="phases.length&&!busy&&!checking" class="phase-history">
       <summary>本次处理过程 · {{phases.length}} 个阶段</summary>
       <div v-for="(p,i) in phases" :key="i"><time>{{p.elapsed}}s</time> {{p.title}}</div>
@@ -1123,6 +1151,7 @@ watch(()=>props.requestId,id=>{
 .trial-actions button.link,.trial-alert button.link{padding:0}
 .audit-scroll .impact-details{margin:14px 4px 0}
 .impact-details summary{cursor:pointer;color:var(--green)}
+.meter{font-variant-numeric:tabular-nums}
 .phase-history{line-height:1.8}
 .phase-history time{display:inline-block;font-variant-numeric:tabular-nums;min-width:34px}
 .route{font-size:12px;color:var(--secondary);margin:8px 0}
@@ -1142,6 +1171,19 @@ watch(()=>props.requestId,id=>{
 .row .clear{font-size:12px;color:var(--secondary)}
 .reference span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .reference button{flex:none}
+.analysis-control{border-top:var(--edge);padding-top:7px}
+.assistant .analysis-toggle,.data-access{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.analysis-toggle{min-height:28px;font-weight:550;cursor:pointer}
+.analysis-toggle input[type=checkbox]{appearance:none;flex:none;width:34px;height:20px;border-radius:12px;margin:0;padding:3px;border:0;background:#939f99;cursor:pointer}
+.analysis-toggle input::before{content:"";display:block;background:white;border-radius:50%;width:14px;height:14px;box-shadow:0 1px 2px #0002}
+.analysis-toggle input:checked{background:var(--green)}
+.analysis-toggle input:checked::before{transform:translateX(14px)}
+.analysis-toggle input:disabled{cursor:not-allowed;opacity:.55}
+.analysis-control small{display:block;margin-top:2px;line-height:1.55}
+.data-access{align-items:baseline}
+.data-access details{min-width:0}
+.data-access summary{cursor:pointer}
+@media(prefers-reduced-motion:no-preference){.analysis-toggle input::before{transition:transform .15s}}
 .trace{font-size:12px;line-height:1.8;color:var(--green)}
 .trace .earlier,.trace.earlier{color:#805000}
 .live{display:flex;align-items:center;gap:8px;padding:10px;background:var(--soft);border-radius:8px;font-size:12px;color:#0f6b48}

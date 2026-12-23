@@ -252,7 +252,7 @@ final class RepairPrompt {
             case "invalid_op"->"未知步骤 op";
             case "invalid_comparison_fn"->"filter/if 比较方式 fn 无效";
             case "invalid_group_metric"->"group 需提供 metrics 和有效聚合 fn";
-            case "response_too_long"->"方案超过 24000 字符";
+            case "response_too_long"->"方案超过当前模型输出限制";
             case "missing_message"->"缺少 message";
             default->null;
         };
@@ -376,7 +376,7 @@ final class RepairPrompt {
                 +(enums.isEmpty()?"":"。各数据源真实代码枚举（fieldEnums，仅可使用其中真实存在的值，勿凭空编造科目/编码）："+enums)
                 +"。请只修复导致报错的步骤、关联、拆分或标注，严格使用实际存在的列名与阶段名，返回完整可执行的 propose JSON。"
                 +"必须返回 mode=\"propose\"，不要继续追问。保留原有步骤和输出。";
-        if(prompt.length()>26000)throw new IOException();
+        if(prompt.length()>3_000_000)throw new IOException();
         return prompt;
     }
 }

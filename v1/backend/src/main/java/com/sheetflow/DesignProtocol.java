@@ -367,7 +367,7 @@ final class DesignProtocol {
         };
     }
     static ObjectNode parse(ObjectMapper json,String content)throws Invalid{
-        if(content==null||content.length()>48000)throw new ReplyFormat("$","size","模型输出为空或过长");
+        if(content==null||content.length()>ModelLimits.MAX_REPLY_CHARS)throw new ReplyFormat("$","size","模型输出为空或过长");
         try(var parser=json.createParser(ModelClient.unfence(content))){
             parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
             var value=json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(parser);

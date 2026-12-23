@@ -57,9 +57,15 @@ watch(tab,()=>{
   list.value=[];storage.value=null;error.value='';notice.value='';password.value={}
   run('load',load)
 },{immediate:true})
+function modelLimits(provider){
+  const local=provider==='OLLAMA'
+  return {contextTokens:local?16384:128000,outputTokens:local?4000:32768,taskTokens:1000000,
+    timeoutSeconds:900,maxRounds:30,autoContext:true,retryTruncated:true,staged:true}
+}
 function edit(item,resetOnly=false){
   error.value='';notice.value='';tags.value=[];reset.value=resetOnly
   draft.value={...(item||defaults[tab.value]),apiKey:'',password:''}
+  if(tab.value==='models')draft.value.limits={...modelLimits(draft.value.provider),...item?.limits}
   if(tab.value==='users')draft.value.subjectCodes=[...draft.value.subjectCodes]
   if(tab.value==='serials'){
     const current=item?.usedInRange?item.rangeStart+item.usedInRange-1:0
@@ -69,6 +75,7 @@ function edit(item,resetOnly=false){
 }
 function preset([name,baseUrl,modelName]){
   Object.assign(draft.value,{name,baseUrl,modelName,provider:name==='本机 Ollama'?'OLLAMA':'OPENAI_COMPAT',apiKey:'',allowSampleRows:false})
+  draft.value.limits=modelLimits(draft.value.provider)
   tags.value=[]
 }
 function readTags(){
@@ -229,7 +236,7 @@ function close(){draft.value={};error.value='';tags.value=[]}
       </template>
       <template v-if="tab==='models'">
         <div class="tools"><button v-for="p in presets" :key="p[0]" type="button" @click="preset(p)">{{p[0]}}</button></div>
-        <label>接口类型<select v-model="draft.provider"><option value="OPENAI_COMPAT">OpenAI 兼容 API</option><option value="OLLAMA">本机 Ollama</option></select></label>
+        <label>接口类型<select v-model="draft.provider" @change="draft.limits=modelLimits(draft.provider)"><option value="OPENAI_COMPAT">OpenAI 兼容 API</option><option value="OLLAMA">本机 Ollama</option></select></label>
         <label>显示名称<input v-model.trim="draft.name" required maxlength="80"></label>
         <label>API Base URL<input type="url" v-model.trim="draft.baseUrl" required maxlength="512" placeholder="https://example.com/v1" @input="tags=[]"></label>
         <label>模型名称 (Model ID)<input v-model.trim="draft.modelName" required maxlength="128"></label>
@@ -239,6 +246,22 @@ function close(){draft.value={};error.value='';tags.value=[]}
         </div>
         <div class="tools"><label><input type="checkbox" v-model="draft.allowSampleRows">允许读取脱敏样本行（最多 15 行，建议仅本机或私有化模型开启）</label></div>
         <small v-if="draft.allowSampleRows">原表网格每次最多展示 25 行。仅匹配脱敏规则的内容会被替换。</small>
+        <details v-if="draft.limits" class="limits">
+          <summary>高级参数 · Token 预算与恢复</summary>
+          <div class="field-grid">
+            <label>上下文上限<input type="number" required min="4096" max="1000000" v-model.number="draft.limits.contextTokens"></label>
+            <label>单次输出上限<input type="number" required min="256" :max="Math.min(131072,draft.limits.contextTokens-1)" v-model.number="draft.limits.outputTokens"></label>
+            <label>任务总预算<input type="number" required :min="draft.limits.outputTokens" max="1000000" v-model.number="draft.limits.taskTokens"></label>
+            <label>超时（秒）<input type="number" required min="15" max="1800" v-model.number="draft.limits.timeoutSeconds"></label>
+            <label>工具对话轮数<input type="number" required min="1" max="60" v-model.number="draft.limits.maxRounds"></label>
+          </div>
+          <small>上下文含输入和输出，请按模型能力填写，最多 100 万。任务预算累计各阶段与重试用量，缺少用量时按估算值计算。</small>
+          <div class="tools">
+            <label><input type="checkbox" v-model="draft.limits.autoContext">按剩余上下文缩减输出</label>
+            <label><input type="checkbox" v-model="draft.limits.retryTruncated">截断后重试当前阶段</label>
+            <label><input type="checkbox" v-model="draft.limits.staged">大模板按工作表生成标注</label>
+          </div>
+        </details>
         <label>API Key<input type="password" autocomplete="new-password" v-model="draft.apiKey" :disabled="draft.clearApiKey" maxlength="512" :placeholder="draft.hasApiKey?'留空则保持原 Key 不变':'无需认证可留空'"></label>
         <div class="tools">
           <label v-if="draft.hasApiKey"><input type="checkbox" v-model="draft.clearApiKey">清除原 Key</label>
@@ -284,6 +307,12 @@ function close(){draft.value={};error.value='';tags.value=[]}
 </section>
 </template>
 <style scoped>
+.limits{padding:12px;background:var(--soft);border-radius:8px}
+.limits summary{font-weight:600;cursor:pointer}
+.limits .field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}
+.limits small{display:block;color:var(--secondary);line-height:1.6;margin-bottom:10px}
+.limits .tools{flex-wrap:wrap}
+.limits input[type=checkbox]{width:auto}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:18px 0 28px}
 .stats div{background:#f5f9f7;border-radius:9px;padding:16px;display:grid;align-content:space-between;gap:10px}
 .stats dt,.storage p{color:var(--secondary)}
