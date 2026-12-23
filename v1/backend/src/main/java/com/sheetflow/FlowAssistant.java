@@ -436,6 +436,9 @@ class FlowAssistant {
     }
     @FunctionalInterface interface Sink {
         void write(String event)throws IOException;
+        default void saveProgress(ObjectNode progress)throws IOException{}
+        default void restoreBudget(TokenBudget budget){}
+        default Queue<String> notes(){return null;}
         default Map<String,Object> usage(){return Map.of();}
     }
     String run(JsonNode request)throws IOException {
@@ -699,6 +702,7 @@ class FlowAssistant {
         boolean allowExpansion=session.confirmedRepeat;
         var host=new DesignPlanner.Host(){
             int turn=0;
+            @Override public void saveProgress(ObjectNode progress)throws IOException{sink.saveProgress(progress);}
             @Override public boolean staged(){return active.budget().limits.staged();}
             @Override public void backtrack()throws IOException{
                 trace.add(new Trace(UUID.randomUUID().toString(),"backtrack","回退修正加工步骤",
@@ -1083,7 +1087,10 @@ class FlowAssistant {
         else try {
             var active=taskModel(request,actorId);
             budget=active.budget();
+            sink.restoreBudget(budget);
+            budget.attach(sink.notes());
             Sink guarded=new Sink(){
+                public void saveProgress(ObjectNode progress)throws IOException{sink.saveProgress(progress);}
                 public Map<String,Object> usage(){return active.budget().snapshot();}
                 public void write(String chunk){
                     try{sink.write(chunk);}
@@ -1105,6 +1112,7 @@ class FlowAssistant {
             String code=failureCode(root);
             log.warn("FlowAssistant failed: {}",code);
             result=json.createObjectNode().put("message",failureMessage(code));
+            if(Set.of("token_budget","timeout").contains(code))((ObjectNode)result).put("pauseReason",code);
         } finally {slot.release();}
         var finalState=new LinkedHashMap<String,Object>();
         finalState.put("proposal",result);

@@ -13,6 +13,7 @@ import java.util.regex.Pattern;
 final class DesignPlanner {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(DesignPlanner.class);
     interface Host {
+        default void saveProgress(ObjectNode progress)throws IOException{}
         default boolean staged(){return true;}
         default void backtrack()throws IOException{}
         String generate(String phase,List<Map<String,String>> messages,ObjectNode schema)
@@ -637,7 +638,8 @@ final class DesignPlanner {
     ObjectNode fillPages(String phase,String instructions,ObjectNode schema,ObjectNode facts,boolean mapped)
             throws IOException,InterruptedException,ExecutionException,Invalid{
         if(!host.staged()||!facts.path("targets").isObject())return ask(phase,instructions,schema,facts);
-        if(facts.path("targets").size()<=32||facts.path("pages").size()<2){
+        var completed=checkpoint==null?MissingNode.getInstance():checkpoint.saved().path("completedPages");
+        if(completed.isEmpty()&&(facts.path("targets").size()<=32||facts.path("pages").size()<2)){
             try{return ask(phase,instructions,schema,facts);}
             catch(IOException|ExecutionException failure){
                 Throwable cause=failure instanceof ExecutionException?failure.getCause():failure;
@@ -650,6 +652,7 @@ final class DesignPlanner {
         var merged=json.createObjectNode().put("version",1);
         if(mapped)merged.putObject("fills");
         else {merged.putArray("outputs");merged.putArray("fills");}
+        var pageResults=json.createObjectNode();
         int n=0;
         for(var entry:parts.entrySet()){
             var part=entry.getValue();
@@ -664,7 +667,15 @@ final class DesignPlanner {
                     part.remove("onlyOutputs");
                 }
             }
-            var page=ask(phase+" · "+(++n)+"/"+parts.size()+" "+entry.getKey(),instructions+hint,pageSchema,part);
+            String title=phase+" · "+(++n)+"/"+parts.size()+" "+entry.getKey();
+            ObjectNode page=null;
+            if(completed.get(entry.getKey()) instanceof ObjectNode prior){
+                try{
+                    DesignProtocol.check(prior,pageSchema,"$");
+                    page=prior;
+                }catch(Invalid stale){/* A changed template needs fresh bindings. */}
+            }
+            if(page==null)page=ask(title,instructions+hint,pageSchema,part);
             DesignProtocol.check(page,pageSchema,"$");
             if(mapped)merged.withObject("/fills").setAll((ObjectNode)page.get("fills"));
             else{
@@ -674,6 +685,12 @@ final class DesignPlanner {
                         throw new Invalid("$.fills","标注位置不在当前页的候选范围内");
                     merged.withArray("fills").add(fill);
                 }
+            }
+            pageResults.set(entry.getKey(),page);
+            if(checkpoint!=null&&checkpoint.canPause()&&processing!=null){
+                var progress=savePoint(true,-1);
+                progress.set("completedPages",pageResults.deepCopy());
+                host.saveProgress(progress);
             }
         }
         DesignProtocol.check(merged,schema,"$");
@@ -1064,6 +1081,11 @@ final class DesignPlanner {
         var details=design(null,null);
         if(!details.has("stages"))details.putArray("stages");
         result.set("design",details);
+        var saved=savePoint(delivery,index);
+        result.set("checkpoint",saved);
+        return result;
+    }
+    private ObjectNode savePoint(boolean delivery,int index){
         var saved=checkpoint.next().put("stage",delivery?"delivery":"processing").put("groupKind",groupKind)
                 .put("failedStepIndex",delivery?-1:Math.max(0,index));
         saved.set("intent",intent.deepCopy().retain("version","goal","scope","process","rules"));
@@ -1077,8 +1099,7 @@ final class DesignPlanner {
         }
         saved.set("instructions",program);
         saved.set("partialDelivery",partialDelivery);
-        result.set("checkpoint",saved);
-        return result;
+        return saved;
     }
     ObjectNode run()throws IOException,InterruptedException,ExecutionException{
         try{
@@ -1122,6 +1143,7 @@ final class DesignPlanner {
                 if(resume)resumeProcessing(facts,saved,operations);
                 work=calculate(facts,operations);
             }
+            if(checkpoint.canPause()&&processing!=null&&!saved.has("completedPages"))host.saveProgress(savePoint(true,-1));
             return deliver(pairs,split,calculation,operations,delivery?saved.path("partialDelivery"):MissingNode.getInstance());
         }catch(IOException|ExecutionException unavailable){
             if(failedTrial){

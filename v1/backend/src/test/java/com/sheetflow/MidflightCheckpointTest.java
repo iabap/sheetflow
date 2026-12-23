@@ -150,7 +150,7 @@ class MidflightCheckpointTest {
         assertEquals("propose",result.path("mode").asText(),result::toString);
         assertEquals("编号",result.at("/split/keys/@sf_source_2").asText());
     }
-    @Test void missingDeliveryColumnAndBoundedRetries()throws Exception{
+    @Test void missingDeliveryColumnResumesBeyondTenRounds()throws Exception{
         setup(true,false);
         var bad=FILLS.replace("S2","S1").replace("金额","金额值");
         var fix="{\"version\":1,\"fills\":["+json.readTree(bad).at("/fills/1")+"]}";
@@ -161,14 +161,12 @@ class MidflightCheckpointTest {
         answer(card,"金额");
         var result=design(FILLS.replace("S2","S1"));
         assertEquals("金额",result.at("/bindings/1/field").asText(),result::toString);
-        for(int round=2;round<=3;round++){
+        for(int round=2;round<=12;round++){
             card=design(bad,fix);
             check(card,"delivery",round);
             answer(card,"金额");
         }
-        var stopped=design(bad,fix);
-        assertFalse(stopped.has("checkpoint"));
-        assertEquals("DESIGN_INVALID",stopped.path("errorCode").asText());
+        assertEquals("金额",design(FILLS.replace("S2","S1")).at("/bindings/1/field").asText());
     }
     @Test void cancellingSplitChangesScopeWithoutRegeneratingSteps()throws Exception{
         setup(false,false);

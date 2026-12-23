@@ -13,6 +13,12 @@ ERRORS = {"SyntaxError", "KeyError", "ValueError", "TypeError", "NameError",
 
 
 def execute(body):
+    if body.startswith(b"ROUTE "):
+        try:
+            repeated, stalled = map(int, body[6:64].split())
+            return {"action": policy.invoke({"repeated": repeated, "stalled": stalled})["action"]}
+        except (ValueError, KeyError):
+            return {"error": "INVALID_ROUTE"}
     # A bounded regular file avoids buffering untrusted stdout in the broker.
     with tempfile.TemporaryFile() as out:
         try:
@@ -53,4 +59,6 @@ def serve():
 
 
 if __name__ == "__main__":
+    import runpy
+    policy = runpy.run_path(os.path.join(os.path.dirname(__file__), "routing.py"))["policy"]
     serve()

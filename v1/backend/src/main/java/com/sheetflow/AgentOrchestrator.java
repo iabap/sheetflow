@@ -103,6 +103,22 @@ final class AgentOrchestrator {
     private Failure previous;
     private int trialRevision,stageRevision,duplicates;
     private boolean stop;
+    private int stalledAttempts,repeatedErrors;
+    private boolean needsDecision;
+    private void trackProgress(boolean repeated)throws IOException{
+        if(!checkpoint.canPause())return;
+        stalledAttempts++;
+        repeatedErrors=repeated?repeatedErrors+1:1;
+        String action=stalledAttempts>=5?"pause":repeatedErrors==3?"switch":"continue";
+        if(PythonAnalysis.enabled()){
+            try{
+                byte[] counters=("ROUTE "+repeatedErrors+" "+stalledAttempts).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                action=PythonAnalysis.exchange(json,PythonAnalysis.socket(),counters).path("action").asText(action);
+            }catch(IOException unavailable){/* Older sandbox images use the local decision. */}
+        }
+        if("switch".equals(action)&&repeatedErrors==3)switchRound=round;
+        if("pause".equals(action)||stalledAttempts>=5){stop=true;needsDecision=true;}
+    }
     private void stalled(){
         if(switchRound==0)switchRound=round;
         else if(round>switchRound)stop=true;
@@ -130,7 +146,8 @@ final class AgentOrchestrator {
         };
         var key=new CallKey(name,args,revision);
         if(!history.add(key)){
-            if(++duplicates>=2||previous!=null&&previous.patch.equals(key))stalled();
+            if(checkpoint.canPause())trackProgress(true);
+            else if(++duplicates>=2||previous!=null&&previous.patch.equals(key))stalled();
             return json.createObjectNode().put("ok",false).put("errorCode","DUPLICATE_CALL")
                     .put("error","相同参数已检查，请使用已有结果，调整参数或提交方案。");
         }
@@ -143,9 +160,18 @@ final class AgentOrchestrator {
             if(data.has("error"))session.lastError=data.path("error").asText();
         }
         if("test_plan".equals(name))trialRevision++;
+        if(checkpoint.canPause()&&data.path("ok").asBoolean()&&session.lastDryRunPatch!=null){
+            ObjectNode saved=checkpoint.next();
+            saved.set("edits",session.publicPatch(session.lastDryRunPatch));
+            sink.saveProgress(saved);
+        }
         if("test_plan".equals(name)||"dry_run_steps".equals(name)){
             var failure=code.isEmpty()?null:new Failure(key,code,data.path("failedStep").asText()+":"+data.path("error").asText(),session.numericAttempt);
             if(session.blocked){session.lastError=data.path("error").asText();stop=true;}
+            else if(checkpoint.canPause()){
+                if(failure==null){stalledAttempts=0;repeatedErrors=0;switchRound=0;}
+                else trackProgress(failure.repeated(previous));
+            }
             else if(failure!=null&&failure.repeated(previous)||data.path("repeatedFailure").asBoolean())stalled();
             else if(failure!=null||"test_plan".equals(name))switchRound=0;
             previous=failure;
@@ -284,8 +310,8 @@ final class AgentOrchestrator {
                     if(ready()||!batch(calls))break;
                     continue;
                 }
-                if(checkpoint.canPause()&&session.lastDryRunPatch!=null&&"clarify".equals(result.path("mode").asText())
-                        &&!result.path("questions").isEmpty())return pause((ObjectNode)result,session.lastDryRunPatch);
+                if(checkpoint.canPause()&&"clarify".equals(result.path("mode").asText())&&!result.path("questions").isEmpty())
+                    return pause((ObjectNode)result,session.lastDryRunPatch==null?json.createObjectNode():session.lastDryRunPatch);
                 if(previous!=null&&!"propose".equals(result.path("mode").asText())){
                     stalled();
                     if(stop)break;
@@ -346,6 +372,13 @@ final class AgentOrchestrator {
         if(session.blocked)return host.failedTrial(session.lastError);
         if(checkpoint.canPause()&&previous!=null&&Set.of("JOIN_CONFIRMATION","EMPTY_FILTER_0_ROWS","FIELD_NOT_FOUND","SPLIT_KEYS").contains(previous.code))
             return clarifyFailure();
+        if(checkpoint.canPause()&&session.bestVerified==null&&(needsDecision||round>=maxRounds)){
+            var questions=json.createArrayNode();
+            MidflightCheckpoint.question(questions,needsDecision?"连续 5 次尝试未取得进展，请确认如何继续？":"本批工具调用已完成，是否继续核验？",
+                    "调整策略继续核验","按补充说明修改取数规则");
+            var edits=session.lastDryRunPatch==null?json.createObjectNode():session.lastDryRunPatch;
+            return pause(MidflightCheckpoint.card(json,questions),edits);
+        }
         if(session.bestVerified==null){
             var result=host.recover(session,request.path("state"),trace,round,sink,deadline,
                     formatFailure&&session.lastError==null?"新方案格式无效，请核对尚需修改的规则":null);

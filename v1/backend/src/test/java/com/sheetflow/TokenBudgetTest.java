@@ -24,6 +24,16 @@ class TokenBudgetTest {
         assertEquals(true,budget.snapshot().get("estimated"));
         assertEquals(3,budget.snapshot().get("calls"));
     }
+    @Test void budgetCarriesOverBetweenAnswersAndCanBeExtended()throws Exception{
+        var limits=new ModelLimits(4096,2048,6000,120,5,true,true,true);
+        var previous=json.readTree("{\"used\":5900,\"budget\":6000,\"calls\":2}");
+        var next=new TokenBudget(limits);
+        next.resume(previous,false);
+        assertThrows(IOException.class,()->next.allowance(150));
+        next.resume(previous,true);
+        assertEquals(2048,next.allowance(150));
+        assertEquals(6100L,next.snapshot().get("remaining"));
+    }
     @Test void strictContextAndInvalidSettingsAreRejected(){
         var budget=new TokenBudget(new ModelLimits(4096,2048,6000,120,5,false,false,false));
         assertEquals("context_limit",assertThrows(IOException.class,()->budget.allowance(3000)).getMessage());

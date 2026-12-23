@@ -5,9 +5,9 @@ import com.fasterxml.jackson.databind.node.*;
 import java.io.IOException;
 import java.util.*;
 
-/** Request-local continuation budget. Only instructions cross the boundary, never trial results. */
+/** User-driven continuation. Only instructions cross the boundary, never trial results. */
 record MidflightCheckpoint(String engine, int round, JsonNode saved) {
-    static final int MAX_CHECKPOINT_ROUNDS=3;
+    private static final int DISABLED=-1;
     static final String SINGLE="不按该列拆分（改为导出单个工作簿）";
     static final String JOIN="两表按当前键关联存在多对多匹配，会重复放大明细行数，应如何处理？";
     static final String ALLOW_JOIN="允许一对多/多对多关联并保留全部匹配行";
@@ -15,11 +15,11 @@ record MidflightCheckpoint(String engine, int round, JsonNode saved) {
         if(enabled&&(value.isMissingNode()||value.isNull()))return new MidflightCheckpoint(engine,0,MissingNode.getInstance());
         var n=value.path("round");
         if(enabled&&engine.equals(value.path("engine").asText())&&n.isIntegralNumber()&&n.canConvertToInt()
-                &&n.asInt()>=1&&n.asInt()<=MAX_CHECKPOINT_ROUNDS)
+                &&n.asInt()>=1&&n.asInt()<Integer.MAX_VALUE)
             return new MidflightCheckpoint(engine,n.asInt(),value);
-        return new MidflightCheckpoint(engine,MAX_CHECKPOINT_ROUNDS,MissingNode.getInstance());
+        return new MidflightCheckpoint(engine,DISABLED,MissingNode.getInstance());
     }
-    boolean canPause(){return round<MAX_CHECKPOINT_ROUNDS;}
+    boolean canPause(){return round>=0;}
     ObjectNode next(){return JsonNodeFactory.instance.objectNode().put("engine",engine).put("round",round+1);}
     static ObjectNode card(ObjectMapper json,ArrayNode questions)throws IOException{
         var card=json.createObjectNode().put("mode","clarify").put("message","方案在核验中遇到需要确认的规则，选择后将从当前进度继续完成。");

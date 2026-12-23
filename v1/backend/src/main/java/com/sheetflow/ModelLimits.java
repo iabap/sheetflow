@@ -15,7 +15,7 @@ record ModelLimits(int contextTokens,int outputTokens,int taskTokens,int timeout
     static ModelLimits decode(String provider,String value){
         if(value==null){
             boolean local="OLLAMA".equals(provider);
-            return new ModelLimits(local?16384:128000,local?4000:32768,1_000_000,900,30,true,true,true);
+            return new ModelLimits(local?16384:128000,local?4000:32768,1_000_000,1800,30,true,true,true);
         }
         try{return JSON.readValue(value,ModelLimits.class);}
         catch(java.io.IOException e){throw new IllegalArgumentException("模型预算配置无效",e);}

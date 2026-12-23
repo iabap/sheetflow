@@ -108,10 +108,33 @@ function editLast(){
 function onComposerKey(event){
   if(!composerEnter(event))return
   event.preventDefault()
-  if(event.repeat||props.locked||busy.value||checking.value)return
+  if(event.repeat||props.locked||checking.value)return
+  if(busy.value){if(background.value)appendNote();return}
   if(question.value.trim()||clarification.value)ask()
 }
 const usage=ref(null)
+const background=ref(props.context.pendingChat?.background||null)
+const noteStatus=ref('')
+const paused=ref(props.context.pendingChat?.paused||null)
+function keepProgress(task,result){
+  paused.value={...task,checkpoint:result.resume,reason:result.state?.proposal?.pauseReason}
+  background.value=null
+}
+function continueTask(){
+  const task=paused.value
+  if(task)ask(task.automatic,{manualRetry:task.typed,continuation:task})
+}
+async function appendNote(){
+  const task=background.value,text=question.value.trim()
+  if(!task||!text)return
+  try{
+    await api.addAssistantNote(props.context.code,task.id,text)
+    if(task!==background.value)return
+    task.notes.push(text)
+    if(question.value.trim()===text)question.value=''
+    noteStatus.value='补充要求已排队，将在下一次模型调用时读取。'
+  }catch(e){failure.value=e.message}
+}
 const phases=ref([]),healHistory=ref([]),phase=ref(''),elapsed=ref(0),waiting=ref(false)
 const healing=computed(()=>busy.value&&healHistory.value.length>0)
 const progress=computed(()=>{
@@ -158,6 +181,7 @@ watch([messages,committed,understood,clarification,answers,modelId,decisionTurns
     answers:answers.value,modelId:modelId.value,decisions:decisionTurns.value})
 },{deep:true})
 function clearChat(){
+  background.value=null;paused.value=null;noteStatus.value=''
   agent.setMessages([])
   agent.setState({})
   automaticIds.clear()
@@ -458,12 +482,19 @@ function stopRun(timedOut=false){
   const run=activeRun
   if(!run)return
   if(!loaded.value)loading=null
+  if(background.value&&!timedOut){
+    const task=background.value
+    api.pauseAssistant(props.context.code,task.id).then(async()=>{
+      const status=await api.assistantStatus(props.context.code,task.id)
+      if(background.value===task&&status.status==='paused')keepProgress(task,status)
+    }).catch(e=>{failure.value=e.message})
+  }
   run.controller.abort()
   if(!run.reviewOnly){
     if(busy.value)proposal.value=null
     keepTrialError(run)
   }
-  failure.value=timedOut?'连续 3 分钟没有新进度，已停止等待。草稿未修改。':'已停止本次请求，草稿未修改。'
+  failure.value=timedOut?'超过任务等待时限，已停止等待。草稿未修改。':'已停止本次请求，草稿未修改。'
   finish(run)
 }
 async function verify(run){
@@ -517,7 +548,7 @@ watch(()=>busy.value||checking.value,active=>{
       elapsed.value=Math.floor((now-start)/1000)
       waiting.value=now-lastProgress>=30000
       const selected=activeRun?.reviewOnly?modelId.value:route.value?.modelId
-      const seconds=models.value.find(m=>m.id===selected)?.limits?.timeoutSeconds??900
+      const seconds=models.value.find(m=>m.id===selected)?.limits?.timeoutSeconds??1800
       if(now-lastProgress>=(seconds+30)*1000)stopRun(true)
     },1000)
   }
@@ -609,9 +640,10 @@ async function reviewMissing(){
     failure.value=assistantError(e)
   }finally{finish(run)}
 }
-async function ask(automatic=false,{manualRetry}={}){
+async function ask(automatic=false,{manualRetry,resume,continuation}={}){
+  if(background.value&&!resume){if(busy.value)await appendNote();return}
   if(busy.value||checking.value)return
-  if(unchangedReply.value){showLatest();return}
+  if(!resume&&!continuation&&unchangedReply.value){showLatest();return}
   const card=clarification.value
   if(automatic===true&&card){showLatest();return}
   if(card&&unanswered.value.length){
@@ -661,7 +693,7 @@ async function ask(automatic=false,{manualRetry}={}){
     const a=agent.clone()
     const history=requestHistory(a.messages,card)
     a.setMessages(history)
-    const id=crypto.randomUUID()
+    const id=resume?.turn||crypto.randomUUID()
     if(automatic===true)automaticIds.add(id)
     if(card?.questions.length){
       card.submittedId=id
@@ -699,10 +731,10 @@ async function ask(automatic=false,{manualRetry}={}){
     const layout=hints.map(h=>Object.hasOwn(directives,h.sheet)?{...h,directives:directives[h.sheet]}:h)
     const conversation=clone(a.messages)
     phase.value='同步临时工作区'
-    workspaceId=await props.context.ensureWorkspace?.(run.controller.signal,previous?plan:undefined)
+    workspaceId=resume?undefined:await props.context.ensureWorkspace?.(run.controller.signal,previous?plan:undefined)
     if(!current(run))return
     phase.value=''
-    const newDesign=workspaceId&&fresh
+    const newDesign=(workspaceId||resume)&&fresh
     const decisions=newDesign&&card?decisionTurn(card.questions,answers.value,typed):undefined
     if(decisions&&card.latestSupplement)decisions.latestSupplement=card.latestSupplement
     if(decisions&&card.groupChoice)decisions.groupChoice=card.groupChoice
@@ -711,6 +743,7 @@ async function ask(automatic=false,{manualRetry}={}){
     function commit(){
       displayMessages(a.messages,true)
       if(card)confirmAnswers(confirmed,proposal.value?.design?.updatedGroup)
+      else if(confirmed.length)understood.value=combineRules(understood.value,confirmed)
     }
     let repair
     while(current(run)&&!outdated.value){
@@ -718,14 +751,16 @@ async function ask(automatic=false,{manualRetry}={}){
       // AG-UI uses structuredClone, which rejects nested Vue proxies from the card.
       a.setState(clone({taskId:id,workspaceId:repair?undefined:workspaceId,fullLayout,imported,
         pythonAnalysis:pythonAnalysis.value&&!repair&&supportsAnalysis(route.value.modelId),
-        allowCheckpoints:true,checkpoint:card?.checkpoint,
+        allowCheckpoints:true,checkpoint:continuation?.checkpoint||card?.checkpoint,
+        resumedNotes:continuation?.notes,previousTask:continuation?.id||card?.taskId,extendBudget:continuation?.reason==='token_budget',
         designVersion:newDesign&&!repair?1:undefined,
         reviewMissing:(newDesign&&!repair&&!forcePropose)||undefined,decisions,
         plan,fields,fieldEnums:props.context.fieldEnums,modelId:route.value.modelId,layout,onlyOutputs,
         locks:locks.value,lockedNotes:pinned.value,onlyEdit:run.onlyEdit||undefined,
         deepReview:route.value.deep,modelReview:route.value.modelReview,
         confirmed,forcePropose:forcePropose||!!repair,repair}))
-      await a.runAgent({abortController:run.controller}, {onStateChanged:({state})=>{
+      let completedTask
+      const update=({state})=>{
         if(!current(run))return
         if(state?.usage?.budget)usage.value=state.usage
         if(state?.progress?.steps||state?.trace){
@@ -733,7 +768,53 @@ async function ask(automatic=false,{manualRetry}={}){
           showLatest()
         }
         if(state?.progress?.phase)phase.value=state.progress.phase
-      }})
+      }
+      if(!repair&&!previous&&(workspaceId||resume)&&props.context.code){
+        if(!resume){
+          const code=props.context.code
+          const started=await api.startAssistant(code,{state:a.state,messages:conversation,runId:id,threadId:id})
+          if(!current(run)){
+            if(!closed)await api.pauseAssistant(code,started.id)
+            return
+          }
+          paused.value=null
+          background.value={id:started.id,turn:id,typed,automatic:automatic===true,notes:continuation?.notes||[],started:Date.now()}
+          noteStatus.value=''
+        }
+        const task=background.value
+        while(current(run)){
+          const result=await api.assistantStatus(props.context.code,task.id)
+          if(!current(run))return
+          if(outdated.value){
+            background.value=null
+            failure.value='草稿已改变，原任务结果不会应用到新文件。'
+            return
+          }
+          update(result)
+          if(result.status!=='running'){
+            completedTask=task.id
+            background.value=null
+            if(!result.state?.proposal||result.state.proposal.pauseReason){
+              keepProgress(task,result)
+              if(result.state?.proposal?.message){failure.value=result.state.proposal.message;return}
+              failure.value='任务已暂停，已保留上次要求。可从最近的确认步骤重试。'
+              return
+            }
+            a.setState(result.state)
+            for(const text of task.notes.slice(0,result.state.usage?.notesApplied||0)){
+              confirmed.push(text)
+              a.addMessage({role:'user',content:text,id:crypto.randomUUID()})
+            }
+            const pending=task.notes.slice(result.state.usage?.notesApplied||0)
+            if(pending.length)question.value=[...pending,question.value].filter(Boolean).join('\n')
+            a.addMessage({role:'assistant',content:result.state.proposal.message||'已完成本轮核对',id:crypto.randomUUID()})
+            noteStatus.value=''
+            resume=null
+            break
+          }
+          await new Promise(resolve=>setTimeout(resolve,1200))
+        }
+      }else await a.runAgent({abortController:run.controller},{onStateChanged:update})
       if(!current(run))return
       if(outdated.value){failure.value='草稿已改变，请重新提问。';return}
       const res=a.state?.proposal
@@ -748,9 +829,10 @@ async function ask(automatic=false,{manualRetry}={}){
       }
       const hasPatch=hasEdits(res)
       if(res.mode==='clarify'||!hasPatch){
-        const canClarify=res.mode==='clarify'&&res.questions?.length&&
-          (!forcePropose||!!res.checkpoint||(res.design?.version===1&&res.questions.length===1&&res.questions[0].id==='q_scope'))
-        const questions=remainingQuestions(res.questions||[],confirmed)
+        const canClarify=res.mode==='clarify'&&res.questions?.length
+        const freshQuestions=remainingQuestions(res.questions||[],confirmed)
+        const repeated=canClarify&&!freshQuestions.length&&forcePropose
+        const questions=forcePropose&&canClarify?res.questions:freshQuestions
         if(res.trialError){
           check.value={error:trialMessage(res.trialError)}
           replace.value=false
@@ -763,7 +845,7 @@ async function ask(automatic=false,{manualRetry}={}){
             continue
           }
           commit()
-          showQuestions({message:res.message,questions,checkpoint:res.checkpoint,generatedBy:res.generatedBy,understood:res.understood,design:res.design,referenceReview:res.referenceReview,fullLayout,directives,onlyOutputs})
+          showQuestions({message:res.message,taskId:completedTask,repeated,questions,checkpoint:res.checkpoint,generatedBy:res.generatedBy,understood:res.understood,design:res.design,referenceReview:res.referenceReview,fullLayout,directives,onlyOutputs})
           return
         }else{
           keepTrialError(run)
@@ -825,6 +907,10 @@ async function ask(automatic=false,{manualRetry}={}){
   }catch(e){
     if(!current(run))return
     if(e.status===401)emit('unauthorized',e.message)
+    if(e.status===403&&resume){
+      background.value=null
+      question.value=resume.typed||question.value
+    }
     if(e.status===403&&workspaceId)props.context.forgetWorkspace?.(workspaceId)
     keepTrialError(run)
     failure.value=assistantError(e)
@@ -842,17 +928,17 @@ function accept(){
 }
 // Persist only the proposal and conversation. Trial rows, previews and temporary
 // server handles are rebuilt from the draft files.
-watch([()=>busy.value||checking.value,committed,understood,clarification,answers,decisionTurns,question,modelId,mode,advanced,proposal,replace],
+watch([()=>busy.value||checking.value,background,paused,committed,understood,clarification,answers,decisionTurns,question,modelId,mode,advanced,proposal,replace],
   ([running],[wasRunning])=>{
     if(closed)return
     const finished=wasRunning&&!running
     const candidate=!outdated.value&&(verified.value?.proposal||proposal.value)
     props.context.chatChanged({
-      modelId:modelId.value,mode:mode.value,advanced:advanced.value,
+      paused:paused.value?clone(paused.value):null,background:background.value?clone(background.value):null,modelId:modelId.value,mode:mode.value,advanced:advanced.value,
       question:question.value||(busy.value?activeRun?.attempt?.typed:failedAttempt.value?.typed)||'',
       proposal:candidate&&hasEdits(candidate)?clone(candidate):null,
       replace:replace.value,oneClick:oneClick.value
-    },finished)
+    },finished||!!background.value)
   },{deep:true,flush:'post'})
 watch(()=>props.requestId,id=>{
   if(!id||busy.value||checking.value)return
@@ -965,6 +1051,7 @@ watch(()=>props.requestId,id=>{
       </section>
     </details>
     <div v-if="clarification?.questions.length" class="clarify-card">
+      <p v-if="clarification.repeated" class="waiting">上次回答后仍未通过核验。请核对下方选项，或补充具体取数规则。</p>
       <span v-if="clarification.checkpoint" class="checkpoint-progress">第 {{clarification.checkpoint.round+1}} 轮确认 · 已保留{{checkpointProgressText}}</span>
       <small v-if="clarification.generatedBy" class="model-origin">{{clarification.questions.some(q=>q.localEvidence)?'本地统计与 '+clarification.generatedBy+' 分析':'由 '+clarification.generatedBy+' 生成'}}</small>
       <div class="clarify-head">
@@ -1123,6 +1210,9 @@ watch(()=>props.requestId,id=>{
   </dialog>
   <form v-show="tab==='chat'" @submit.prevent="!locked&&ask()">
     <small v-if="onlyEdit">限改{{titleFor(onlyEdit)}} <button type="button" class="link" @click="onlyEdit=null">取消限制</button></small>
+    <button v-if="paused&&!busy&&!checking" type="button" @click="continueTask">{{paused.reason==='token_budget'?'追加一份模型预算并继续':paused.checkpoint?'从已保存的加工步骤继续':'继续上次要求'}}</button>
+    <button v-if="background&&!busy&&!checking" type="button" @click="ask(background.automatic,{manualRetry:background.typed,resume:background})">查看后台任务进度和结果</button>
+    <small v-if="background&&busy">{{noteStatus||'任务在后台执行，保存草稿后可重新打开查看。'}}</small>
     <small id="assistant-requirements" class="requirement-hint">{{requirementHint}}</small>
     <button v-if="retry&&failedAttempt.typed&&!busy&&!checking" class="link edit-last" type="button" @click="editLast">{{clarification?'重新编辑补充说明':'重新编辑上次要求'}}</button>
     <small v-if="editingSupplement">正在修改已提交的补充说明，发送后替换原文。</small>
@@ -1132,8 +1222,9 @@ watch(()=>props.requestId,id=>{
     <div class="composer-foot">
       <button v-if="retry&&!replyFailed&&!groupIssue&&!splitIssue&&!unavailable&&!busy&&!checking" type="button" class="retry" :disabled="locked||!!unanswered.length" @click="retryLast">{{retry==='answers'?'重试本次回答':'重试上次要求'}}</button>
       <small v-else>Enter 发送 · Shift+Enter 换行</small>
+      <button v-if="background&&busy&&question.trim()" type="button" @click="appendNote">追加要求</button>
       <button v-if="busy||checking" type="button" @click="stopRun()">停止</button>
-      <button v-else class="primary" :disabled="locked||!question.trim()">发送要求</button>
+      <button v-else-if="!background" class="primary" :disabled="locked||!question.trim()">发送要求</button>
     </div>
   </form>
 </aside>

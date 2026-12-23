@@ -111,6 +111,12 @@ class ModelClient {
         String path=ollama?"/api/chat":m.baseUrl.endsWith("/chat/completions")?"":"/chat/completions";
         var payload=new LinkedHashMap<String,Object>();
         payload.put("model",m.modelName);
+        String extra=m.budget.additions();
+        if(!extra.isEmpty()){
+            var turns=json.<com.fasterxml.jackson.databind.node.ArrayNode>valueToTree(messages);
+            turns.addObject().put("role","user").put("content","用户追加要求，请在本阶段格式和权限范围内处理：\n"+extra);
+            messages=turns;
+        }
         payload.put("messages",messages);
         payload.put("stream",false);
         var limits=m.budget.limits;

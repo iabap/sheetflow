@@ -51,7 +51,19 @@ class AgentWorkspaceService {
             for(var p:paths.toList())if(valid(p.getFileName().toString()))FileSystemUtils.deleteRecursively(p);
         }
     }
+    private final Set<String> leased=new HashSet<>();
+    private final Set<String> retired=new HashSet<>();
+    synchronized Workspace lease(Authentication actor,String code,String id)throws IOException{
+        var workspace=get(actor,code,id);
+        if(!leased.add(id))throw new IllegalArgumentException("工作区仍在计算，请等待或停止上一任务");
+        return workspace;
+    }
+    synchronized void release(String id)throws IOException{
+        leased.remove(id);
+        if(retired.remove(id))drop(id);
+    }
     private void drop(String id)throws IOException{
+        if(leased.contains(id)){retired.add(id);return;}
         if(valid(id))FileSystemUtils.deleteRecursively(root.resolve(id));
         active.remove(id);
     }
@@ -78,8 +90,8 @@ class AgentWorkspaceService {
         int references=ref==null?0:ReferenceComparator.read(filename,ref).size();
         clean();
         var own=active.values().stream().filter(w->w.ownerUsername.equals(owner)).toList();
-        if(own.size()>=3)drop(own.get(0).id);
-        if(active.size()>=24)drop(active.keySet().iterator().next());
+        if(own.size()>=3)drop(own.stream().filter(w->!leased.contains(w.id)).findFirst().orElseThrow(()->new IllegalArgumentException("工作区均在运行")).id);
+        if(active.size()>=24)drop(active.keySet().stream().filter(id->!leased.contains(id)).findFirst().orElseThrow(()->new IllegalArgumentException("工作区繁忙")));
         String id=UUID.randomUUID().toString();
         Path dir=Files.createDirectory(root.resolve(id));
         try{
@@ -99,7 +111,7 @@ class AgentWorkspaceService {
     synchronized Workspace get(Authentication actor,String code,String id)throws IOException{
         clean();
         var w=active.get(id);
-        if(w==null||!w.ownerUsername.equals(access.username(actor))||!w.subjectCode.equals(code))throw new AccessDeniedException("工作区不可用");
+        if(retired.contains(id)||w==null||!w.ownerUsername.equals(access.username(actor))||!w.subjectCode.equals(code))throw new AccessDeniedException("工作区不可用");
         active.put(id,w.touch());
         return active.get(id);
     }

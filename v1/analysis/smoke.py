@@ -3,6 +3,20 @@ import json
 import socket
 
 
+def route(repeated, stalled):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect("/run/analysis/probe.sock")
+        client.sendall(f"ROUTE {repeated} {stalled}".encode())
+        client.shutdown(socket.SHUT_WR)
+        return json.loads(client.makefile("rb").read())["action"]
+
+
+assert route(1, 1) == "continue"
+assert route(3, 3) == "switch"
+assert route(1, 5) == "pause"
+
+
 def run(code, rows=None):
     data = {"tables": {"S1": {"fields": ["客户", "金额"],
                               "rows": rows or [["甲", "10.25"], ["乙", "1"], ["甲", "20.50"]]}},

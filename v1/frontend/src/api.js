@@ -181,6 +181,10 @@ export const api = {
     const response=await request('/api/flows/layout/'+id+'?'+new URLSearchParams({code}),{accept:xlsx})
     return new File([await response.blob()],'已保存版式.xlsx',{type:xlsx})
   },
+  startAssistant:(code,body)=>mutate('flows/agent/tasks?'+new URLSearchParams({code}),'POST',body),
+  assistantStatus:(code,id)=>get('/api/flows/agent/tasks/'+encodeURIComponent(id)+'?'+new URLSearchParams({code})),
+  pauseAssistant:(code,id)=>mutate('flows/agent/tasks/'+encodeURIComponent(id)+'?'+new URLSearchParams({code}),'DELETE'),
+  addAssistantNote:(code,id,text)=>mutate('flows/agent/tasks/'+encodeURIComponent(id)+'/note?'+new URLSearchParams({code}),'POST',{text}),
   createAgentWorkspace:body=>post('/api/flows/agent/workspace',body),
   deleteAgentWorkspace:id=>mutate('flows/agent/workspace/'+encodeURIComponent(id),'DELETE'),
   flowTrial: body => post('/api/flows/trial',body),

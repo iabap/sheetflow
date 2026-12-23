@@ -60,7 +60,7 @@ watch(tab,()=>{
 function modelLimits(provider){
   const local=provider==='OLLAMA'
   return {contextTokens:local?16384:128000,outputTokens:local?4000:32768,taskTokens:1000000,
-    timeoutSeconds:900,maxRounds:30,autoContext:true,retryTruncated:true,staged:true}
+    timeoutSeconds:1800,maxRounds:30,autoContext:true,retryTruncated:true,staged:true}
 }
 function edit(item,resetOnly=false){
   error.value='';notice.value='';tags.value=[];reset.value=resetOnly
